@@ -1,0 +1,160 @@
+/// One prompt from several queued prompts for the same repository: a short shared goal and done
+/// condition, then one section per item. A section that an earlier item already holds word for
+/// word is named, not repeated.
+namespace core.copilot_task_queue
+
+/// Sections shorter than this, in UTF-16 code units, are repeated rather than replaced by a
+/// pointer: the pointer would save next to nothing.
+priv const MIN_SHARED_UTF16: u64 = 200
+/// The deepest Markdown heading.
+priv const MAX_HEADING: u64 = 6
+
+/// The prompt a batch becomes.
+@derive(Eq, Show)
+pub struct Combined {
+    pub repo: str
+    pub prompt: str
+    /// The prompt's length in UTF-16 code units.
+    pub chars: u64
+    /// How many repeated sections became a pointer to an earlier item.
+    pub shared: u64
+}
+
+/// Why a batch cannot become one prompt.
+@derive(Eq)
+pub enum CombineError {
+    Empty
+    /// One task works in one repository. These are the repositories the selection spans.
+    MixedRepositories { repos: Vec<str> }
+    TooLong { chars: u64, limit: u64 }
+}
+
+impl std.Show for CombineError {
+    fn show(e: Self, mut s: str) {
+        match e {
+            .Empty => s.push("Select at least one queued prompt."),
+            .MixedRepositories(repos) => s.push(
+                "One task works in one repository. The selection spans ${std.text.join(repos, ", ")}. Select items from one repository.",
+            ),
+            .TooLong { chars, limit } => s.push(
+                "The combined prompt is $chars characters; a task takes at most $limit. Select fewer items, or send them as smaller batches.",
+            ),
+        }
+    }
+}
+
+/// Combines `items`, in their order, into one prompt for one task, no longer than `limit` UTF-16
+/// code units. A single prompt needs no batch wrapper.
+pub fn combine(items: [QueuedPrompt], limit: u64) -> Combined fails { CombineError } {
+    if items.len() == 0 { fail .Empty }
+    let repo = items[0].repo.clone()
+    if items.len() == 1 { return finish(repo, items[0].prompt.clone(), 0, limit)? }
+    let repos = repositories(items)
+    if repos.len() > 1 { fail .MixedRepositories(repos.clone()) }
+    let shared: u64 = 0
+    let seen = std.BTreeMap.new<str, u64>()
+    let prompt = preamble(items, repo)
+    for i in 0..items.len() {
+        let number = i + 1
+        let (body, repeated) = item_body(items[i], number, mut seen)
+        shared += repeated
+        prompt.push("\n\n# Item $number of ${items.len()}: ${label(items[i])}\n\n${core.text.trim_end(body)}")
+    }
+    prompt.push("\n")
+    finish(repo, prompt, shared, limit)?
+}
+
+priv fn finish(repo: str, prompt: str, shared: u64, limit: u64) -> Combined fails { CombineError } {
+    let chars = utf16_len(prompt)
+    if chars > limit { fail .TooLong { chars, limit } }
+    Combined { repo: repo.clone(), prompt: prompt.clone(), chars, shared }
+}
+
+/// The distinct repositories, ignoring case, in first-seen order.
+priv fn repositories(items: [QueuedPrompt]) -> Vec<str> {
+    let repos: Vec<str> = []
+    for item in items {
+        if !repos.any({ repo => std.text.eq_ignore_ascii_case(repo, item.repo) }) { repos.push(item.repo.clone()) }
+    }
+    repos
+}
+
+priv fn label(item: QueuedPrompt) -> str { "${item.source} · ${item.title}" }
+
+/// The title, the shared goal and done condition, and the item list.
+priv fn preamble(items: [QueuedPrompt], repo: str) -> str {
+    let list = ""
+    for i in 0..items.len() { list.push("${i + 1}. ${label(items[i])}\n") }
+    let head = "# Copilot task: ${items.len()} queued items in $repo\n\n"
+    let goal = "## Goal\n\nComplete each item below in $repo, as one task. Each item keeps its own goal, scope, authority and report; follow them for that item. When two items hold the same section word for word, the later item names the earlier one instead of repeating it.\n\n"
+    let done = "The work is done when each item has a verified outcome or a stated blocker, and one report covers every item in order.\n\n"
+    core.text.trim_end("$head$goal$done## Items\n\n$list")
+}
+
+/// The item's prompt with its headings one level deeper, so they sit under the item's own
+/// heading. Returns the text and how many sections became a pointer to an earlier item.
+priv fn item_body(item: QueuedPrompt, number: u64, mut seen: std.BTreeMap<str, u64>) -> (str, u64) {
+    let out = ""
+    let repeated: u64 = 0
+    for section in sections(item.prompt) {
+        let key = "${section.heading ?? ""}\n${core.text.trim(section.body)}"
+        let earlier = seen.get_cloned(key.clone())
+        if section.heading is .Some(heading) && earlier is .Some(first) && first != number
+            && utf16_len(section.body) >= MIN_SHARED_UTF16 {
+            out.push("${demote(heading)}\n\nSame as this section in item $first.\n\n")
+            repeated += 1
+            continue
+        }
+        if earlier is .None { seen.insert(key.clone(), number) }
+        if section.heading is .Some(heading) { out.push("${demote(heading)}\n") }
+        out.push(section.body)
+    }
+    (out.clone(), repeated)
+}
+
+/// A heading line and the text up to the next heading of any level.
+priv struct Section {
+    heading: Option<str>,
+    body: str,
+}
+
+/// Splits Markdown at its ATX headings, outside fenced code.
+priv fn sections(text: str) -> Vec<Section> {
+    let sections: Vec<Section> = [Section { heading: .None, body: "" }]
+    let fence: Option<str> = .None
+    let lines: Vec<str> = text.split("\n")
+    for i in 0..lines.len() {
+        let line = if i + 1 < lines.len() { "${lines[i]}\n" } else { lines[i].clone() }
+        let start = core.text.trim(line).clone()
+        if fence is .Some(marker) {
+            if start.starts_with(marker) { fence = .None }
+        } else if start.starts_with("```") || start.starts_with("~~~") {
+            fence = .Some(start[0..3].clone())
+        } else if heading_level(line) is .Some(_) {
+            sections.push(Section { heading: .Some(core.text.trim_end(line)), body: "" })
+            continue
+        }
+        let last = sections.len() - 1
+        sections[last].body.push(line)
+    }
+    sections.filter { section => section.heading.is_some() || !core.text.trim(section.body).is_empty() }
+}
+
+/// The level of an ATX heading line: one to six `#` at the start of the line, then a space or the
+/// end of the line.
+priv fn heading_level(line: str) -> Option<u64> {
+    let bytes: [u8] = line
+    let hashes: u64 = 0
+    while hashes < bytes.len() && bytes[hashes] == '#' { hashes += 1 }
+    if hashes == 0 || hashes > MAX_HEADING { return .None }
+    let rest = line[hashes..line.len()].clone()
+    if core.text.trim(rest).is_empty() || rest.starts_with(" ") { .Some(hashes) } else { .None }
+}
+
+/// The heading one level deeper, at most level six.
+priv fn demote(heading: str) -> str {
+    match heading_level(heading) {
+        .Some(level) => if level < MAX_HEADING { "#$heading" } else { heading.clone() },
+        .None => heading.clone(),
+    }
+}

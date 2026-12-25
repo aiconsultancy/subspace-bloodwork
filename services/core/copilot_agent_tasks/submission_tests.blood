@@ -1,0 +1,109 @@
+namespace core.copilot_agent_tasks
+
+priv const UNAUTHORIZED: u16 = 401
+
+priv fn dispatch(s: Submission) -> Result<std.time.Duration, SubmissionTimeout> needs { std.sys.Clock } {
+    try s.begin_dispatch()
+}
+
+test "expiry blocks late dispatch and preserves an already admitted outcome" {
+    provide { std.sys.Clock.Test } {
+        let before = Submission.start()
+        defer before.close()
+        let copy = before.share()
+        defer copy.close()
+        assert !copy.was_dispatched()
+        assert before.expire() == .NotSent
+        assert !copy.was_dispatched()
+        assert dispatch(copy) is .Err(.NotSent)
+        let after = Submission.start()
+        defer after.close()
+        assert dispatch(after) is .Ok(_)
+        let again = after.share()
+        defer again.close()
+        assert again.was_dispatched()
+        assert after.expire() == .Unknown
+        assert after.was_dispatched()
+        assert dispatch(after) is .Err(.Unknown)
+    }
+}
+
+test "the absolute deadline also blocks dispatch without a ui timer" {
+    provide { std.sys.Clock.Test } {
+        std.sys.Clock.TestControl.advance(std.time.seconds(5))
+        let submission = Submission.new(std.sys.Clock.now() - 1_000_000_000)
+        defer submission.close()
+        assert dispatch(submission) is .Err(.NotSent)
+        assert (try submission.remaining()) is .Err(_)
+        let fresh = Submission.start()
+        defer fresh.close()
+        assert fresh.deadline() > std.sys.Clock.now()
+        assert (try fresh.remaining()) is .Ok(_)
+    }
+}
+
+test "a rejected task creation keeps its status and cannot be dispatched again" {
+    provide { std.sys.Clock.Test } {
+        let submission = Submission.start()
+        defer submission.close()
+        assert dispatch(submission) is .Ok(_)
+        submission.reject(UNAUTHORIZED)
+
+        assert submission.rejection_status() == .Some(UNAUTHORIZED)
+        assert submission.was_dispatched()
+        assert dispatch(submission) is .Err(.NotSent)
+
+        let late_response = Submission.start()
+        defer late_response.close()
+        assert dispatch(late_response) is .Ok(_)
+        assert late_response.expire() == .Unknown
+        late_response.reject(UNAUTHORIZED)
+        assert late_response.rejection_status() == .Some(UNAUTHORIZED)
+    }
+}
+
+test "version fallback is unknown only after its own admission" {
+    provide { std.sys.Clock.Test } {
+        let first = Submission.start()
+        defer first.close()
+        assert dispatch(first) is .Ok(_)
+        first.reject_api_version(400)
+        assert first.rejection_status() == .Some(400)
+        assert dispatch(first) is .Ok(_)
+        assert first.rejection_status() == .None
+        assert first.expire() == .Unknown
+
+        let second = Submission.start()
+        defer second.close()
+        assert dispatch(second) is .Ok(_)
+        second.reject_api_version(400)
+        assert second.expire() == .NotSent
+        assert second.rejection_status() == .Some(400)
+        assert dispatch(second) is .Err(.NotSent)
+    }
+}
+
+test "late version rejection preserves evidence without renewing the deadline" {
+    provide { std.sys.Clock.Test } {
+        let submission = Submission.start()
+        defer submission.close()
+        assert dispatch(submission) is .Ok(_)
+        assert submission.expire() == .Unknown
+        submission.reject_api_version(400)
+        assert submission.rejection_status() == .Some(400)
+        // Expiration is terminal even when the definitive response arrives late.
+        assert dispatch(submission) is .Err(.NotSent)
+    }
+}
+
+test "version fallback uses the original absolute deadline" {
+    provide { std.sys.Clock.Test } {
+        let submission = Submission.new(std.sys.Clock.now() + 200_000_000)
+        defer submission.close()
+        assert dispatch(submission) is .Ok(_)
+        submission.reject_api_version(400)
+        std.sys.Clock.TestControl.advance(std.time.millis(220))
+        assert dispatch(submission) is .Err(.NotSent)
+        assert submission.rejection_status() == .Some(400)
+    }
+}

@@ -42,3 +42,14 @@ pub fn trim(text: str) -> str {
     }
     if to == 0 { "" } else { text[from..to].clone() }
 }
+
+/// `text` without trailing Unicode white space.
+pub fn trim_end(text: str) -> str {
+    let end = text.len()
+    while end > 0 {
+        let start = text.floor_char_boundary(end - 1)
+        if !std.text.is_whitespace(text.decode_char(start).c) { break }
+        end = start
+    }
+    text[0..end].clone()
+}

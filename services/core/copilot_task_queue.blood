@@ -1,0 +1,263 @@
+/// Prompts queued for one Copilot cloud task, and the one prompt a batch of them becomes.
+///
+/// A Space that writes Copilot prompts can queue a prompt instead of starting a task. The Copilot
+/// Agents Space lists the queue and sends a selection from one repository as one task. The file
+/// holds prompts, repositories and local subject keys, never credentials. It is written
+/// owner-only, beside the state file.
+namespace core.copilot_task_queue
+
+/// The file beside the state file.
+priv const FILE_NAME: str = "copilot-task-queue.json"
+priv const FILE_VERSION: u32 = 3
+/// The most prompts the queue keeps. Adding one more fails.
+pub const MAX_QUEUED: u64 = 200
+/// The longest prompt one item may hold, in UTF-16 code units, as GitHub counts them. The same
+/// limit applies to a combined prompt.
+pub const MAX_PROMPT_UTF16: u64 = 60_000
+/// An id is 16 hexadecimal digits; allow some room.
+priv const MAX_ID_BYTES: u64 = 32
+priv const MAX_REPO_BYTES: u64 = 140
+priv const MAX_SOURCE_CHARS: u64 = 64
+priv const MAX_TITLE_CHARS: u64 = 300
+priv const MAX_SUBJECT_CHARS: u64 = 265
+
+pub enum Error {
+    /// A claim was asked for prompts that the queue no longer offers as given.
+    Changed
+    InvalidPrompt
+    Held
+    Full
+    Random { error: std.os.Errno }
+    Tasks { error: core.copilot_agent_tasks.Error }
+    Io { error: std.sys.IoError }
+    File { error: core.state.VersionError }
+}
+
+impl std.Show for Error {
+    fn show(e: Self, mut s: str) {
+        match e {
+            .Changed => s.push(
+                "The queue changed or a prompt is already held. Close this confirmation and refresh the Queue.",
+            ),
+            .InvalidPrompt => s.push(
+                "The prompt cannot be queued: it is empty, too long or has no valid repository.",
+            ),
+            .Held => s.push("A queued prompt with this identity or subject is already held."),
+            .Full => s.push("The queue holds $MAX_QUEUED prompts. Send or remove some first."),
+            .Random(error) => s.push("$error"),
+            .Tasks(error) => s.push("$error"),
+            .Io(error) => s.push("$error"),
+            .File(error) => s.push("$error"),
+        }
+    }
+}
+
+/// One queued prompt.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct QueuedPrompt {
+    /// Local and random; never sent to GitHub.
+    pub id: str
+    /// `owner/name`, as the queuing Space validated it.
+    pub repo: str
+    /// What kind of item it came from, in words, such as "Code scanning alert".
+    pub source: str
+    /// The task store's subject key (`kind:id`), so a sent task can be linked back to the item.
+    /// `.None` when the item has no subject.
+    pub subject: Option<str> = .None
+    pub title: str
+    pub prompt: str
+    /// RFC 3339.
+    pub queued_at: str
+}
+
+/// What a Space gives to [[TaskQueue.add]].
+@derive(Eq, Show)
+pub struct NewPrompt {
+    pub repo: str
+    pub source: str
+    pub subject: Option<str> = .None
+    pub title: str
+    pub prompt: str
+}
+
+@derive(std.Json)
+priv struct Contents {
+    version: u32
+    items: Vec<QueuedPrompt>
+    @std.Json(omit_empty: true)
+    claimed: Vec<str> = []
+    @std.Json(omit_empty: true)
+    confirmed: Vec<ConfirmedBatch> = []
+}
+
+/// The queue file. Each call reads the file again, so separate handles agree.
+pub struct TaskQueue {
+    pub file: str
+}
+
+/// A durable claim, made only by [[TaskQueue.claim]]. Dropping it keeps the prompts held, since
+/// the outcome may be unknown. Only a confirmed result ([[QueueClaim.confirm]]) or a proven
+/// non-dispatch ([[QueueClaim.release]]) advances it, and each takes the claim.
+pub struct QueueClaim {
+    priv file: str,
+    priv ids: Vec<str>,
+}
+
+/// Makes the prompts eligible again after a proven non-dispatch.
+pub fn QueueClaim.release(move claim: QueueClaim) needs { std.sys.Fs } fails { Error } {
+    let guard = lock(claim.file)?
+    defer std.sys.Fs.close_quiet(move guard)
+    let contents = read(claim.file)?
+    let held = contents.claimed.filter { id => !claim.ids.contains(id) }
+    contents.claimed = held
+    save(claim.file, contents)?
+}
+
+/// `copilot-task-queue.json` beside the state file; `.None` without one.
+pub fn TaskQueue.from_system() -> Option<TaskQueue> needs { product.Naming, std.sys.Env } {
+    core.state.sibling(FILE_NAME).map { move file => TaskQueue { file } }
+}
+
+/// Eligible prompts, oldest first. Invalid or held entries are left out.
+pub fn TaskQueue.items(queue: TaskQueue) -> Vec<QueuedPrompt> needs { std.sys.Fs } fails { Error } {
+    let contents = read(queue.file)?
+    contents.items.filter { item => !contents.claimed.contains(item.id) }
+}
+
+/// Claims the exact prompts shown in a confirmation, or leaves the queue unchanged. The claim is
+/// saved before any external request is attempted.
+pub fn TaskQueue.claim(queue: TaskQueue, expected: [QueuedPrompt]) -> QueueClaim needs { std.sys.Fs } fails {
+    Error,
+} {
+    let guard = lock(queue.file)?
+    defer std.sys.Fs.close_quiet(move guard)
+    let contents = read(queue.file)?
+    if expected.len() == 0 || !expected.all({ item => contents.is_available(item) }) { fail .Changed }
+    let ids: Vec<str> = []
+    for item in expected {
+        ids.push(item.id.clone())
+        contents.claimed.push(item.id.clone())
+    }
+    save(queue.file, contents)?
+    QueueClaim { file: queue.file.clone(), ids }
+}
+
+/// Queues a prompt, replacing an eligible prompt for the same subject and repository. A held
+/// prompt cannot be replaced.
+pub fn TaskQueue.add(queue: TaskQueue, prompt: NewPrompt) -> QueuedPrompt needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { Error } {
+    let random = try { std.sys.Random.bytes(8)? } catch { e => fail Error.Random(e) }
+    let now = std.time.format_rfc3339(std.sys.Clock.wall())
+    let utc = std.text.strip_suffix(now, "Z") ?? now
+    let item = QueuedPrompt {
+        id: std.enc.hex_str(random),
+        repo: prompt.repo.clone(),
+        source: prompt.source.clone(),
+        subject: prompt.subject.clone(),
+        title: prompt.title.clone(),
+        prompt: prompt.prompt.clone(),
+        queued_at: "$utc+00:00",
+    }
+    if !valid_item(item) { fail .InvalidPrompt }
+    let guard = lock(queue.file)?
+    defer std.sys.Fs.close_quiet(move guard)
+    let contents = read(queue.file)?
+    let held = contents.items.any { old =>
+        old.id == item.id || (contents.claimed.contains(old.id) && same_subject(old, item))
+    }
+    if held { fail .Held }
+    let kept = contents.items.filter { old => !same_subject(old, item) }
+    if kept.len() >= MAX_QUEUED { fail .Full }
+    kept.push(item.clone())
+    contents.items = kept
+    save(queue.file, contents)?
+    item
+}
+
+/// Removes eligible items with these ids. Held items are left untouched.
+pub fn TaskQueue.remove(queue: TaskQueue, ids: [str]) -> u64 needs { std.sys.Fs } fails { Error } {
+    let guard = lock(queue.file)?
+    defer std.sys.Fs.close_quiet(move guard)
+    let contents = read(queue.file)?
+    let kept = contents.items.filter { item => !ids.any({ id => id == item.id }) || contents.claimed.contains(item.id) }
+    let removed = contents.items.len() - kept.len()
+    if removed > 0 {
+        contents.items = kept
+        save(queue.file, contents)?
+    }
+    removed
+}
+
+priv fn lock(file: str) -> std.os.Fd needs { std.sys.Fs } fails { Error } {
+    try { core.state.lock_private_json(file)? } catch { e => fail Error.Io(e.clone()) }
+}
+
+priv fn read(file: str) -> Contents needs { std.sys.Fs } fails { Error } {
+    let found = try {
+        core.state.read_versioned_json<Contents>(
+            file,
+            { c => c.version },
+            FILE_VERSION,
+            "Unknown Copilot task queue file version.",
+        )?
+    } catch {
+        core.state.VersionError.Malformed(message) => fail Error.File(.Malformed(message.clone())),
+        core.state.VersionError.Unknown(message) => fail Error.File(.Unknown(message.clone())),
+        e => fail Error.Io(e.clone()),
+    }
+    let contents = match found {
+        .Some(contents) => contents.clone(),
+        .None => Contents { version: FILE_VERSION, items: [] },
+    }
+    contents.version = FILE_VERSION
+    let valid = contents.items.filter { item => valid_item(item) }
+    contents.items = valid
+    contents
+}
+
+priv fn save(file: str, contents: Contents) needs { std.sys.Fs } fails { Error } {
+    try { core.state.write_private_json(file, contents)? } catch { e => fail Error.Io(e.clone()) }
+}
+
+priv fn Contents.is_available(contents: Contents, item: QueuedPrompt) -> bool {
+    !contents.claimed.contains(item.id) && contents.items.any { other => other == item }
+}
+
+/// Both name the same subject in the same repository.
+priv fn same_subject(old: QueuedPrompt, new: QueuedPrompt) -> bool {
+    old.subject.is_some() && old.subject == new.subject && std.text.eq_ignore_ascii_case(old.repo, new.repo)
+}
+
+priv fn valid_item(item: QueuedPrompt) -> bool {
+    item.repo.len() <= MAX_REPO_BYTES
+        && core.config.is_repo(item.repo)
+        && !item.id.is_empty()
+        && item.id.len() <= MAX_ID_BYTES
+        && bounded(item.source, MAX_SOURCE_CHARS)
+        && bounded(item.title, MAX_TITLE_CHARS)
+        && valid_subject(item.subject)
+        && !core.text.trim(item.prompt).is_empty()
+        && utf16_len(item.prompt) <= MAX_PROMPT_UTF16
+}
+
+priv fn valid_subject(subject: Option<str>) -> bool {
+    match subject {
+        .Some(text) => bounded(text, MAX_SUBJECT_CHARS) && text.contains(":"),
+        .None => true,
+    }
+}
+
+/// Non-empty, one line and no longer than `max` characters.
+priv fn bounded(text: str, max: u64) -> bool {
+    !core.text.trim(text).is_empty() && text.char_count() <= max && !text.contains("\n") && !text.contains("\r")
+}
+
+priv fn utf16_len(text: str) -> u64 {
+    let units: u64 = 0
+    for c in text.chars() { units += if c >= 0x10000 { 2 } else { 1 } }
+    units
+}

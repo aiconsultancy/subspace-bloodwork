@@ -1,0 +1,49 @@
+/// App-owned subject kind registration, shared by every store in the process.
+namespace core.copilot_agent_tasks
+
+priv const MAX_KIND_BYTES: u64 = 64
+
+/// The kinds the app registered. Provide [[SubjectKinds.Live]] once, in `main`.
+pub shareable service SubjectKinds {
+    fn add(kind: str)
+    fn contains(kind: str) -> bool
+}
+
+pub layer SubjectKinds.Live: SubjectKinds {
+    let held: Shared<Mutex<std.BTreeMap<str, bool>>> = no_kinds()
+
+    fn add(kind: str) {
+        held.with_mutex { mut h => h.insert(kind.clone(), true) }
+    }
+    fn contains(kind: str) -> bool {
+        held.with_mutex { mut h => h.contains(kind.clone()) }
+    }
+}
+
+priv fn no_kinds() -> Shared<Mutex<std.BTreeMap<str, bool>>> {
+    Shared.new_mutex<std.BTreeMap<str, bool>>(std.BTreeMap.new<str, bool>())
+}
+
+/// Registers an app-owned kind before loading tasks or starting Spaces. Names are 1-64 ASCII
+/// characters, start with a lower-case letter, and contain only lower-case letters, digits and
+/// hyphens. Registration is idempotent and lasts for the process; `chat` and `other` are always
+/// registered.
+pub fn register_subject_kind(kind: str) needs { SubjectKinds } fails { Error } {
+    if !valid_kind(kind) { fail .InvalidSubjectKind }
+    SubjectKinds.add(kind)
+}
+
+/// Whether the built-in kinds or the app's registration permit this kind.
+pub fn is_registered_subject_kind(kind: str) -> bool needs { SubjectKinds } {
+    kind == "chat" || kind == "other" || SubjectKinds.contains(kind)
+}
+
+priv fn valid_kind(kind: str) -> bool {
+    let bytes: [u8] = kind
+    !bytes.is_empty()
+        && bytes.len() <= MAX_KIND_BYTES
+        && is_lower(bytes[0])
+        && bytes.all { b => is_lower(b) || std.text.is_ascii_digit(b) || b == '-' }
+}
+
+priv fn is_lower(b: u8) -> bool { b >= 'a' && b <= 'z' }

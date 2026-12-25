@@ -1,0 +1,152 @@
+/// One cloud-task attempt: a shared deadline and atomic dispatch admission.
+namespace core.copilot_agent_tasks
+
+pub const SUBMISSION_TIMEOUT_SECONDS: i64 = 60
+
+/// Whether a request had left when the attempt ran out of time.
+@derive(Copy, Eq)
+pub enum SubmissionTimeout {
+    NotSent
+    Unknown
+}
+
+impl std.Show for SubmissionTimeout {
+    fn show(e: Self, mut s: str) {
+        match e {
+            .NotSent => s.push("The submission expired before task creation dispatch"),
+            .Unknown => s.push("The submission timed out after task creation dispatch began"),
+        }
+    }
+}
+
+@derive(Copy)
+priv enum Stage {
+    Preflight
+    Dispatched
+    VersionRejected { status: u16 }
+    Rejected { status: u16 }
+    Expired { outcome: SubmissionTimeout }
+}
+
+/// The handles made with [[Submission.share]] see one stage. Close each handle.
+pub linear struct Submission {
+    priv deadline: u64,
+    priv stage: Shared<Mutex<Stage>>,
+}
+
+/// An attempt that ends at `deadline`, a `std.sys.Clock.now` reading in nanoseconds.
+pub fn Submission.new(deadline: u64) -> Submission {
+    Submission { deadline, stage: Shared.new_mutex<Stage>(Stage.Preflight) }
+}
+
+/// An attempt that ends [[SUBMISSION_TIMEOUT_SECONDS]] from now.
+pub fn Submission.start() -> Submission needs { std.sys.Clock } {
+    Submission.new(std.sys.Clock.now() + SUBMISSION_TIMEOUT_SECONDS.to_u64() * 1_000_000_000)
+}
+
+pub fn Submission.share(s: Submission) -> Submission {
+    Submission { deadline: s.deadline, stage: s.stage.share() }
+}
+
+pub fn Submission.close(move s: Submission) {
+    let Submission { deadline: _, stage } = s
+    Shared.release_mutex(move stage)
+}
+
+pub fn Submission.deadline(s: Submission) -> u64 { s.deadline }
+
+pub fn Submission.remaining(s: Submission) -> std.time.Duration needs { std.sys.Clock } fails { SubmissionTimeout } {
+    let deadline = s.deadline
+    let now = std.sys.Clock.now()
+    let admitted: Result<std.time.Duration, SubmissionTimeout> = s.stage.with_mutex({ mut stage => budget(deadline, now, mut stage) })
+    admitted?
+}
+
+/// Serialises the last dispatch gate with expiration. Once admitted, a request may have reached
+/// GitHub; expiration must then report unknown. Explicit API-version rejection may use the gate
+/// again, never a blind retry.
+pub fn Submission.begin_dispatch(s: Submission) -> std.time.Duration needs { std.sys.Clock } fails {
+    SubmissionTimeout,
+} {
+    let deadline = s.deadline
+    let now = std.sys.Clock.now()
+    let admitted: Result<std.time.Duration, SubmissionTimeout> = s.stage.with_mutex({ mut stage => admit(deadline, now, mut stage) })
+    admitted?
+}
+
+pub fn Submission.expire(s: Submission) -> SubmissionTimeout {
+    s.stage.with_mutex { mut stage => expire_stage(mut stage) }
+}
+
+/// Whether dispatch began, even if this attempt later expired with an unknown outcome. `true` is
+/// not proof that GitHub created a task.
+pub fn Submission.was_dispatched(s: Submission) -> bool {
+    s.stage.with_mutex { mut stage =>
+        match stage {
+            .Dispatched | .VersionRejected(_) | .Rejected(_) | .Expired(.Unknown) => true,
+            .Preflight | .Expired(.NotSent) => false,
+        }
+    }
+}
+
+/// The HTTP status that authoritatively rejected task creation, if any.
+pub fn Submission.rejection_status(s: Submission) -> Option<u16> {
+    s.stage.with_mutex { mut stage =>
+        match stage {
+            .VersionRejected(status) | .Rejected(status) => Option<u16>.Some(status),
+            .Preflight | .Dispatched | .Expired(_) => Option<u16>.None,
+        }
+    }
+}
+
+/// Records a definitive client rejection after the final POST response.
+pub fn Submission.reject(s: Submission, status: u16) {
+    s.stage.with_mutex { mut stage =>
+        match stage {
+            .Dispatched | .VersionRejected(_) | .Expired(.Unknown) => stage = Stage.Rejected(status),
+            .Preflight | .Rejected(_) | .Expired(.NotSent) => {},
+        }
+    }
+}
+
+/// An explicit version refusal proves the last POST did not create a task. That evidence stays
+/// until the fallback passes its own dispatch gate.
+pub fn Submission.reject_api_version(s: Submission, status: u16) {
+    s.stage.with_mutex { mut stage =>
+        match stage {
+            .Dispatched => stage = Stage.VersionRejected(status),
+            .Expired(.Unknown) => stage = Stage.Rejected(status),
+            .Preflight | .VersionRejected(_) | .Rejected(_) | .Expired(.NotSent) => {},
+        }
+    }
+}
+
+priv fn admit(deadline: u64, now: u64, mut stage: Stage) -> Result<std.time.Duration, SubmissionTimeout> {
+    let remaining = budget(deadline, now, mut stage)
+    if remaining is .Ok(_) { stage = .Dispatched }
+    remaining
+}
+
+priv fn budget(deadline: u64, now: u64, mut stage: Stage) -> Result<std.time.Duration, SubmissionTimeout> {
+    match stage {
+        .Expired(outcome) => return .Err(outcome),
+        .Rejected(_) => return .Err(.NotSent),
+        .Preflight | .Dispatched | .VersionRejected(_) => {},
+    }
+    if deadline > now { .Ok(std.time.nanos(deadline - now)) } else { .Err(expire_stage(mut stage)) }
+}
+
+priv fn expire_stage(mut stage: Stage) -> SubmissionTimeout {
+    let outcome: SubmissionTimeout = match stage {
+        .Preflight => .NotSent,
+        .Dispatched => .Unknown,
+        .VersionRejected(status) => {
+            stage = .Rejected(status)
+            return .NotSent
+        },
+        .Rejected(_) => return .NotSent,
+        .Expired(outcome) => outcome,
+    }
+    stage = .Expired(outcome)
+    outcome
+}
