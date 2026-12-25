@@ -4,6 +4,15 @@ namespace shell
 @derive(Copy, Eq, Show)
 priv enum Win { Main }
 
+/// Scrolls as `a` asked. Gives the control that came into view and now needs the focus.
+priv fn scroll_and_reveal<S, M: std.Storable>(mut a: App<S, M>, mut scene: ui.Scene<Msg<M>>) -> Option<ui.Id> {
+    if std.mem.replace(mut a.to_scroll, .None) is .Some(down) { dashboard.scroll_page(mut scene, down) }
+    let .Some(id) = a.to_reveal else { return .None }
+    if !dashboard.reveal(mut scene, id) { return .None }
+    a.to_reveal = .None
+    .Some(id)
+}
+
 /// Opens the window and runs until it closes. Sends [[Msg.Start]] first.
 ///
 /// Returns 0 on a clean exit and 2 when the window could not open.
@@ -27,14 +36,12 @@ pub fn run<S: dashboard.SpaceSet<M> + std.Storable, M: std.Clone + std.Storable>
         let revealed: Option<ui.Id> = .None
         if (a.to_reveal is .Some(_) || a.to_scroll is .Some(_)) && r.find_slot(.Main) is .Some(ix) {
             if r.take_slot(ix) is .Some(slot) {
-                if std.mem.replace(mut a.to_scroll, .None) is .Some(down) { dashboard.scroll_page(mut slot.session.scene, down) }
-                if a.to_reveal is .Some(id) && dashboard.reveal(mut slot.session.scene, id) { revealed = .Some(id) }
+                revealed = scroll_and_reveal(mut a, mut slot.session.scene)
                 r.restore_slot(ix, move slot)
             }
             r.wake_now()
         }
         if revealed is .Some(id) {
-            a.to_reveal = .None
             let _ = r.send(mut a, .Main, .FocusSoon { id }, { mut a, move m, mut cmds => update(mut a, move m, mut cmds) })
         }
         if std.mem.replace(mut a.to_copy, .None) is .Some(text) {
