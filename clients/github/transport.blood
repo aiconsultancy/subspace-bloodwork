@@ -14,8 +14,10 @@ priv const MAX_GRAPHQL_BYTES: u64 = 10 * 1024 * 1024
 /// GitHub's message is read from a failed answer of at most this size.
 priv const MAX_ERROR_BYTES: u64 = 64 * 1024
 /// For one call with all its redirects.
-priv const TIMEOUT_MS: u64 = 30_000
+pub const TIMEOUT_MS: u64 = 30_000
 priv const MAX_REDIRECTS: u64 = 10
+/// How much [[exchange_partial]] reads at once.
+priv const CHUNK_BYTES: u64 = 16 * 1024
 
 /// What a request to GitHub needs.
 pub bundle Online = { http.Client, client_github.Credentials, std.sys.Clock }
@@ -29,6 +31,10 @@ pub struct Call {
     pub body: Option<str> = .None
     pub max_bytes: u64 = MAX_BODY_BYTES
     pub api: Api = .Rest
+    /// How many redirects a GET follows. With 0 the caller gets the redirect itself.
+    pub redirects: u64 = MAX_REDIRECTS
+    /// For the call with all its redirects.
+    pub timeout_ms: u64 = TIMEOUT_MS
 }
 
 pub fn Call.get(url: str, accept: str = JSON, version: str = API_VERSION) -> Call {
@@ -113,16 +119,18 @@ priv fn redirect_target(from: str, headers: http.ClientHeaders) -> str fails { c
 }
 
 /// Follows the redirects of a GET, without the credential.
-priv fn follow(call: Call, move first: Received, deadline: u64) -> Received needs { http.Client, std.sys.Clock } fails { client_github.Error } {
+priv fn follow(call: Call, move first: Received, started: u64) -> Received needs { http.Client, std.sys.Clock } fails { client_github.Error } {
     let current = move first
+    if call.redirects == 0 { return current }
     let url = call.url.clone()
     let hops: u64 = 0
     while call.method == .Get && http.is_redirect(current.status) {
-        if hops == MAX_REDIRECTS { fail unreachable() }
+        if hops == call.redirects { fail unreachable() }
         hops += 1
         url = redirect_target(url, current.headers)?
-        let left = std.u64.saturating_sub(deadline, std.sys.Clock.now()) / 1_000_000
-        if left == 0 { fail unreachable() }
+        let spent = (std.sys.Clock.now() - started) / 1_000_000
+        if spent >= call.timeout_ms { fail unreachable() }
+        let left = call.timeout_ms - spent
         let next = request(call, url, .None, left) ?? fail unreachable()
         current = received(try http.Client.execute(next))?
     }
@@ -164,20 +172,69 @@ pub fn Received.checked(move received: Received, credential: client_github.Crede
 /// `calls`.
 pub fn exchange(credential: client_github.Credential, calls: [Call]) -> Vec<Result<Received, client_github.Error>>
     needs { http.Client, std.sys.Clock } {
-    let deadline = std.sys.Clock.now() + TIMEOUT_MS * 1_000_000
+    let started = std.sys.Clock.now()
     let requests: Vec<http.ClientRequest> = []
     for call in calls {
         // Only a credential or an address with a control character makes a bad header.
-        let ready = request(call, call.url, .Some(credential.authorization()), TIMEOUT_MS) ?? return [.Err(unreachable()) for _ in calls]
+        let ready = request(call, call.url, .Some(credential.authorization()), call.timeout_ms) ?? return [.Err(unreachable()) for _ in calls]
         requests.push(ready)
     }
     let answers: Vec<Result<Received, client_github.Error>> = []
     let at: u64 = 0
     for result in move http.Client.execute_all(requests, 0) {
-        answers.push(try { follow(calls[at], received(move result)?, deadline)? })
+        answers.push(try { follow(calls[at], received(move result)?, started)? })
         at += 1
     }
     answers
+}
+
+/// Where reading a body stopped.
+@derive(Copy, Eq, Show)
+pub enum BodyEnd {
+    Complete
+    /// There is more than the call allows.
+    Cut
+    /// The connection failed after the status came.
+    Broken
+}
+
+/// An answer whose status is known even if its body is not complete.
+pub struct Partial {
+    pub status: u16
+    pub headers: http.ClientHeaders
+    /// At most `max_bytes` of the call.
+    pub body: Vec<u8>
+    pub end: BodyEnd
+}
+
+/// Sends `call` once with `credential` and keeps what came of the body. No redirect is followed. It
+/// fails only when no status came.
+pub fn exchange_partial(credential: client_github.Credential, call: Call) -> Partial
+    needs { http.Client }
+    fails { client_github.Error } {
+    let ready = request(call, call.url, .Some(credential.authorization()), call.timeout_ms) ?? fail unreachable()
+    // One byte more shows that there is more.
+    let limit = call.max_bytes + 1
+    let opened = http.Client.open(ready.with_max_response_bytes(limit)) ?? fail unreachable()
+    let (status, headers, handle) = http.OpenedResponse.into_parts(move opened)
+    defer http.Client.close_body_quiet(move handle)
+    let body: Vec<u8> = []
+    let end: BodyEnd = .Complete
+    loop {
+        let read = try http.Client.read_body(mut handle, std.num.min(CHUNK_BYTES, limit - body.len()))
+        let .Ok(chunk) = move read else {
+            end = .Broken
+            break
+        }
+        body.push_bytes(chunk.data.view_of())
+        if body.len() == limit {
+            body.truncate(call.max_bytes)
+            end = .Cut
+            break
+        }
+        if chunk.done { break }
+    }
+    Partial { status, headers, body, end }
 }
 
 /// Sends `call` once with `credential`. Nothing is retried.

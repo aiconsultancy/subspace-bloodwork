@@ -106,3 +106,35 @@ test "the next page comes from the link with rel next" {
     assert next_link(headers) == .None
     assert join_url("https://a.test/x?page=1", "?page=2")? == "https://a.test/x?page=2"
 }
+priv fn token() -> client_github.Credential { client_github.Credential { value: core.Secret.new("t"), source: .Environment("GH_TOKEN") } }
+
+test "a partial read keeps the status when the body is cut or breaks" {
+    let call = Call { max_bytes: 4, ..Call.get("https://api.github.test/log") }
+    let bodies: Vec<(str, str, BodyEnd)> = [("", "", .Complete), ("four", "four", .Complete), ("fives", "five", .Cut)]
+    for (text, kept, end) in bodies {
+        provide { http.Client.Stub(.empty()) } {
+            http.ClientStubCtrl.on_get("/log", 202, text)
+            let got = exchange_partial(token(), call)?
+            assert got.status == 202
+            assert std.text.from_utf8_slice(got.body.view_of())? == kept
+            assert got.end == end
+            assert http.ClientStubCtrl.open_body_count() == 0
+        }
+    }
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.set_default_reply(.Some(.BodyErr { status: 201, prefix: std.bytes.of_str("ab"), kind: .Transport("gone") }))
+        let got = exchange_partial(token(), call)?
+        assert got.status == 201
+        assert got.end == .Broken
+        http.ClientStubCtrl.set_default_reply(.Some(.Err(.Transport("gone"))))
+        assert (try exchange_partial(token(), call)) is .Err(_)
+    }
+}
+
+test "a call without redirects gets the redirect itself" {
+    provide { http.Client.Stub(.empty()), client_test_support.Mock, Redirects("/moved"), std.sys.Clock.Fixed } {
+        let results = exchange(token(), [Call { redirects: 0, ..Call.get("https://api.github.test/x") }])
+        assert results[0] is .Ok(received) && received.status == 302
+        assert client_test_support.requests().len() == 1
+    }
+}
