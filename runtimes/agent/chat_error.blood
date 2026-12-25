@@ -1,0 +1,92 @@
+/// What the engine tells a chat when a command or the agent fails.
+namespace agent
+
+@derive(Copy, Eq)
+priv enum StoredFile { Tabs, Library, Export }
+
+/// `message(agent)` is the text for the panel.
+@derive(Eq)
+pub enum ChatError {
+    NotOpen
+    TooManyChats
+    StillAnswering
+    StillStarting
+    NoImages
+    ModelNotListed
+    NoModelChoice
+    NoCanvas
+    InvalidSession
+    NotInLibrary
+    NotExportable
+    EmptyName
+    LongName
+    EmptyMessage
+    LongMessage
+    SecretMessage
+    SecretContext
+    /// A record for the agent is larger than 1 MiB.
+    LongRecord
+    InputClosed
+    NoSessionId
+    Version { found: Option<u64> }
+    /// The agent answered a request with an error. `sign_in` says how to sign in.
+    Refused { request: Pending, error: RpcError, sign_in: Option<str> }
+    CannotStart { detail: str }
+    CannotRestart { detail: str }
+    Workspace { error: WorkspaceError }
+    NotFound { install: str }
+    NoRelay
+    Tools { message: str }
+    Storage { what: StoredFile }
+}
+
+pub fn ChatError.message(e: ChatError, agent: str) -> str {
+    match e {
+        .NotOpen => "That chat is no longer open.",
+        .TooManyChats => "At most $MAX_CHATS chats are open at once. Close a tab first.",
+        .StillAnswering => "$agent is still answering. Wait for it, or press Stop.",
+        .StillStarting => "$agent is still starting. Try again shortly.",
+        .NoImages => "$agent does not accept images.",
+        .ModelNotListed => "Choose a model $agent listed.",
+        .NoModelChoice => "$agent offers no model choice.",
+        .NoCanvas => "Native canvases need Copilot chat, which this build of Subspace does not include.",
+        .InvalidSession => "That ACP session id is invalid.",
+        .NotInLibrary => "That chat is not in Subspace's library.",
+        .NotExportable => "Open the chat in a tab to export it.",
+        .EmptyName => "Enter a chat name.",
+        .LongName => "A chat name is at most 100 characters.",
+        .EmptyMessage => "Enter a message before sending.",
+        .LongMessage => "Message and context exceed 256 KiB.",
+        .SecretMessage => "Message or context contains credential-like data. Remove it before sending.",
+        .SecretContext => "Context contains credential-like data. Remove it before sending.",
+        .LongRecord => "A message for $agent exceeds 1 MiB.",
+        .InputClosed => "$agent's input closed unexpectedly.",
+        .NoSessionId => "$agent did not report a session id.",
+        .Version { found: .Some(version) } => "The agent speaks ACP version $version; Subspace supports version $PROTOCOL_VERSION.",
+        .Version { found: .None } => "The agent speaks ACP version unknown; Subspace supports version $PROTOCOL_VERSION.",
+        .Refused { request, error, sign_in } => refused_message(agent, request, error, sign_in),
+        .CannotStart { detail } => "$agent could not start: $detail.",
+        .CannotRestart { detail } => "$agent couldn't restart. Send another message to try again. $detail",
+        .Workspace { error } => error.message(),
+        .NotFound { install } => "$agent was not found. $install, or set chat.acp.command in the config file, then restart Subspace.",
+        .NoRelay => "Cannot find this app's executable for the MCP relay.",
+        .Tools { message } => message.clone(),
+        .Storage { what: .Tabs } => "Cannot save the open chats.",
+        .Storage { what: .Library } => "Cannot save the chat library.",
+        .Storage { what: .Export } => "Cannot write the export file.",
+    }
+}
+
+priv fn refused_message(agent: str, request: Pending, error: RpcError, sign_in: Option<str>) -> str {
+    let opens = request is .NewSession | .LoadSession
+    if error.needs_sign_in() && (opens || request is .Authenticate | .Prompt) {
+        let how = sign_in ?? "Sign in with the agent's own command line, then restart Subspace"
+        return "$agent needs you to sign in: ${error.message} $how."
+    }
+    if opens { return "$agent did not open a session: ${error.message}" }
+    match request {
+        .Initialize => "$agent did not start: ${error.message}",
+        .Authenticate => "$agent could not sign in: ${error.message}",
+        _ => "$agent rejected the request: ${error.message}",
+    }
+}

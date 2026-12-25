@@ -1,0 +1,85 @@
+/// Which program each agent preset runs, and with which environment.
+namespace agent
+
+/// The program that starts one agent's ACP server.
+@derive(Eq)
+pub struct Launch {
+    pub executable: str
+    pub args: Vec<str> = []
+    /// The whole environment of the process, as `NAME=value`.
+    pub environment: Vec<str> = []
+}
+
+/// Service tokens that an agent must not inherit.
+priv const PRIVATE_VARIABLES: [str; 4] = ["COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN", core.mcp_token.TOKEN_VARIABLE]
+
+priv struct Candidate {
+    program: str
+    args: Vec<str>
+}
+
+/// A preset's programs in order. An installed adapter comes first, then `npx`, which gets the published
+/// adapter on first use.
+priv fn candidates(agent: core.config.AcpAgent) -> Vec<Candidate> {
+    match agent {
+        .OpenCode => [Candidate { program: "opencode", args: ["acp"] }],
+        .Claude => [
+            Candidate { program: "claude-agent-acp", args: [] },
+            Candidate { program: "npx", args: ["-y", "@agentclientprotocol/claude-agent-acp"] },
+        ],
+        .Codex => [
+            Candidate { program: "codex-acp", args: [] },
+            Candidate { program: "npx", args: ["-y", "@agentclientprotocol/codex-acp"] },
+        ],
+        .Gemini => [Candidate { program: "gemini", args: ["--acp"] }],
+        .Custom => [],
+    }
+}
+
+priv fn install_help(agent: core.config.AcpAgent) -> str {
+    match agent {
+        .OpenCode => "Install OpenCode so `opencode` is on your PATH",
+        .Claude => "Install Node.js for `npx`, or run `npm install -g @agentclientprotocol/claude-agent-acp`",
+        .Codex => "Install Node.js for `npx`, or run `npm install -g @agentclientprotocol/codex-acp`",
+        .Gemini => "Install Gemini CLI with `npm install -g @google/gemini-cli`",
+        .Custom => "Set chat.acp.command to the agent's executable",
+    }
+}
+
+/// The program and the arguments for the configured agent. `command` replaces the preset's program, and
+/// `args` its arguments. Each argument stays one argument; no shell reads them.
+priv fn resolve_launch(config: core.config.AcpConfig, find: str -> Option<str>) -> Launch fails { ChatError } {
+    let presets = candidates(config.agent)
+    if config.command is .Some(command) {
+        if find(command) is .Some(executable) {
+            let args = if presets.is_empty() { [] } else { presets[0].args.clone() }
+            return Launch { executable, args: config.args.clone() ?? args }
+        }
+    } else {
+        for preset in presets {
+            if find(preset.program) is .Some(executable) {
+                return Launch { executable, args: config.args.clone() ?? preset.args.clone() }
+            }
+        }
+    }
+    fail .NotFound { install: install_help(config.agent) }
+}
+
+/// The environment of an agent: `inherited` without Subspace's tokens, then `patch`, then `configured`.
+/// The folder of the executable comes first in `PATH`, so a Node launcher finds the runtime beside it.
+priv fn agent_environment(inherited: [(str, str)], patch: [(str, str)], configured: std.BTreeMap<str, str>, executable: str) -> Vec<str> {
+    let all: std.BTreeMap<str, str> = std.BTreeMap.new()
+    for (name, value) in inherited { all.insert(variable_key(name), value.clone()) }
+    for (name, value) in patch { all.insert(variable_key(name), value.clone()) }
+    for name in PRIVATE_VARIABLES { let _ = all.remove(name.clone()) }
+    let folder = std.path.parent(executable) ?? ""
+    if !folder.is_empty() {
+        let separator = if std.os.target() is .Windows { ";" } else { ":" }
+        all.insert("PATH", match all.get_cloned("PATH") { .Some(path) => "$folder$separator$path", .None => folder })
+    }
+    for (name, value) in configured.entries_cloned() { all.insert(variable_key(name), value.clone()) }
+    ["${entry.0}=${entry.1}" for entry in all.entries_cloned()]
+}
+
+/// Windows does not tell `Path` and `PATH` apart.
+priv fn variable_key(name: str) -> str { if std.os.target() is .Windows { std.text.ascii_upper_str(name) } else { name.clone() } }

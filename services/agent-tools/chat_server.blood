@@ -2,19 +2,31 @@
 /// endpoint for each chat session. The app implements it; a chat runtime only opens it.
 namespace agent_tools
 
-pub shareable service ChatToolServer {
+pub shareable service ChatToolServer default ChatToolServer.None {
+    /// Whether the app serves tools to chats at all.
+    fn is_available() -> bool
     /// Starts an endpoint whose calls have the caller `Caller.Chat { chat }`, so every write asks that
     /// chat. It serves until [[ChatToolServer.close]].
     fn open(chat: u64) -> ChatToolEndpoint fails { Error }
-    fn close(move endpoint: ChatToolEndpoint)
+    /// Ends the endpoint with this lease. Its token opens nothing after that.
+    fn close(lease: u64)
     /// What the endpoints serve, as their MCP `instructions` say it.
     fn instructions() -> str
 }
 
 /// One open endpoint: Streamable HTTP at `url`, which needs `Authorization: Bearer <token>`.
-pub linear struct ChatToolEndpoint {
+@derive(Eq)
+pub struct ChatToolEndpoint {
     pub url: str
     pub token: core.Secret
-    /// How the server finds the endpoint again when it closes.
+    /// Names the endpoint for [[ChatToolServer.close]].
     pub lease: u64
+}
+
+/// An app that serves no tools to its chats.
+pub layer ChatToolServer.None: ChatToolServer {
+    fn is_available() -> bool { false }
+    fn open(_chat: u64) -> ChatToolEndpoint fails { Error } { fail Error.Service { message: "This app serves no tools to chats." } }
+    fn close(_lease: u64) {}
+    fn instructions() -> str { "" }
 }

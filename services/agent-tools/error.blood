@@ -10,6 +10,7 @@ pub enum Error {
     /// The preview of a write has text that looks like a credential.
     CredentialLike
     NotApproved { tool: str }
+    TooManyApprovals
     ReadCancelled
     WriteCancelled
     RefreshCancelled
@@ -34,6 +35,7 @@ pub fn Error.message(e: Error) -> str {
         .BatchSize => "Batch requires 1..20 operations.",
         .CredentialLike => "The proposed operation includes credential-like data and cannot be approved.",
         .NotApproved { tool } => "$tool was not approved",
+        .TooManyApprovals => "Too many pending approval requests.",
         .ReadCancelled => "The read was cancelled before it started.",
         .WriteCancelled => "The call was cancelled before this operation started.",
         .RefreshCancelled => "The refresh was cancelled.",

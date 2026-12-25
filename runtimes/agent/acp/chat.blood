@@ -1,0 +1,447 @@
+/// One chat: an agent process and the one session that it runs.
+namespace agent
+
+/// How long Stop lets the agent finish before the turn ends here.
+priv const CANCEL_GRACE_NS: u64 = 3_000_000_000
+
+/// What a request was for, so that its answer can be read.
+@derive(Eq)
+priv enum Pending {
+    Initialize
+    Authenticate
+    NewSession
+    LoadSession
+    Prompt
+    SetModel { model: str }
+    Config
+    RestoreSelection
+}
+
+/// One `session/request_permission` that waits for the approval card. The agent may use its id again, so
+/// `generation` tells two requests apart.
+@derive(Eq)
+priv struct PermissionAsk {
+    request: std.json.Value
+    generation: u64
+    options: std.json.Value
+    summary: str
+}
+
+/// A permission request that still needs a reply.
+@derive(Eq)
+priv struct OpenPermission {
+    request: std.json.Value
+    generation: u64
+}
+
+pub struct AcpChat {
+    id: ChatId
+    process: u64
+    agent: str
+    directory: str
+    version: str
+    /// This app's executable, for an agent that needs the stdio relay.
+    relay: Option<str>
+    /// The endpoint of the app's tools for this chat.
+    lease: Option<u64> = .None
+    servers: std.json.Value
+    context: Option<str>
+    /// The context still has to lead the next prompt.
+    context_pending: bool = false
+    next_request: u64 = 0
+    pending: std.BTreeMap<u64, Pending> = std.BTreeMap.new()
+    capabilities: Capabilities = Capabilities {}
+    saved: Option<str>
+    session: Option<str> = .None
+    title: str
+    created_at: str
+    ready: bool = false
+    started: u64
+    cancelled: bool = false
+    cancel_deadline: Option<u64> = .None
+    permissions: Vec<OpenPermission> = []
+    recovering: bool = false
+    /// A message accepted while Stop replaces the process.
+    queued: Option<ChatCommand> = .None
+    entries: Vec<TranscriptEntry> = []
+    preferred_model: Option<str> = .None
+    preferred_effort: Option<str> = .None
+    replaying: bool = false
+    authenticated: bool = false
+    busy: bool = false
+    transcript: Transcript = Transcript {}
+    models: ModelOptions = ModelOptions {}
+}
+
+priv fn AcpChat.publish(c: AcpChat, events: EventQueue, move event: ChatEvent) { events.push(Event.in_chat(c.id, event)) }
+
+priv fn AcpChat.write(c: AcpChat, record: std.json.Value) needs { AgentProcesses } fails { ChatError } {
+    let line = record.encode()
+    if line.len() > RECORD_LIMIT { fail .LongRecord }
+    if !AgentProcesses.send(c.process, line) { fail .InputClosed }
+}
+
+pub fn AcpChat.request(mut c: AcpChat, pending: Pending, method: str, params: std.json.Value) needs { AgentProcesses } fails { ChatError } {
+    c.next_request += 1
+    c.pending.insert(c.next_request, pending.clone())
+    c.write(rpc_request(c.next_request, method, params))?
+}
+
+/// Reads one record. A permission request goes back to the engine, which asks the person.
+pub fn AcpChat.receive(mut c: AcpChat, record: std.json.Value, events: EventQueue) -> Option<PermissionAsk>
+    needs { AgentProcesses, agent_tools.ChatToolServer, std.Log } fails { ChatError } {
+    match classify(record) {
+        .Response { id, result } => {
+            // An answer to no request changes nothing.
+            if c.pending.remove(id) is .Some(pending) { c.answered(pending, result, events)? }
+            .None
+        },
+        .Request { id, method, params } => c.asked(id, method, params)?,
+        .Notification { method, params } => {
+            if method == "session/update" {
+                c.update(at_path(params, ["update"]) ?? std.json.Value.Null, events)
+            }
+            .None
+        },
+        .Invalid => .None,
+    }
+}
+
+priv fn AcpChat.answered(mut c: AcpChat, pending: Pending, result: Result<std.json.Value, RpcError>, events: EventQueue)
+    needs { AgentProcesses, agent_tools.ChatToolServer, std.Log } fails { ChatError } {
+    if pending is .Prompt {
+        c.end_turn(result, events)
+        return
+    }
+    match result {
+        .Ok(value) => match pending {
+            .Initialize => c.initialized(value, events)?,
+            .Authenticate => c.open_session()?,
+            .NewSession => c.session_opened(value, events)?,
+            .LoadSession => c.session_loaded(value, events)?,
+            .SetModel { model } => {
+                c.config_set(value, events)
+                if c.models.current == .Some(model.clone()) { c.publish(events, .ModelConfirmed { model: model.clone() }) }
+            },
+            .Config => c.config_set(value, events),
+            .RestoreSelection => {
+                c.config_set(value, events)
+                c.apply_preferred_model(events)?
+            },
+            .Prompt => (),
+        },
+        .Err(error) => {
+            if error.needs_sign_in() && pending is .NewSession | .LoadSession && c.authenticate(events)? { return }
+            fail c.refused(pending, error)
+        },
+    }
+}
+
+priv fn AcpChat.refused(c: AcpChat, pending: Pending, error: RpcError) -> ChatError {
+    .Refused { request: pending.clone(), error: error.clone(), sign_in: c.capabilities.sign_in.clone() }
+}
+
+priv fn AcpChat.update(mut c: AcpChat, update: std.json.Value, events: EventQueue) {
+    if c.recovering && c.replaying { return }
+    match text_at(update, ["sessionUpdate"]) ?? "" {
+        "session_info_update" => c.retitle(text_at(update, ["title"]), events),
+        "available_commands_update" => events.push(.Commands { commands: read_commands(update) }),
+        "config_option_update" => {
+            c.models = read_model_options(at_path(update, ["configOptions"]) ?? std.json.Value.Null)
+            c.publish_models(events)
+        },
+        _ => {
+            // The answer to the prompt ends a turn. Text that comes after it must not open the turn again.
+            if !c.busy && !c.replaying { return }
+            let outputs = c.transcript.apply(update, c.replaying)
+            if c.replaying { fold_rows(mut c.entries, outputs.view_of()) } else { c.emit(outputs.view_of(), events) }
+        },
+    }
+}
+
+pub fn AcpChat.retitle(mut c: AcpChat, title: Option<str>, events: EventQueue) {
+    let .Some(text) = title else { return }
+    if core.text.trim(text).is_empty() { return }
+    c.title = display_name(title, .None)
+    c.publish(events, .Title { title: c.title.clone() })
+}
+
+priv fn AcpChat.emit(mut c: AcpChat, outputs: [Output], events: EventQueue) {
+    fold_rows(mut c.entries, outputs)
+    for output in outputs {
+        match output {
+            .Delta { kind, text } => events.push_delta(c.id, kind, text),
+            .Row { row } => c.publish(events, .Entry { entry: row.clone() }),
+        }
+    }
+}
+
+// --- Session setup ---
+
+priv fn AcpChat.initialized(mut c: AcpChat, result: std.json.Value, events: EventQueue)
+    needs { AgentProcesses, agent_tools.ChatToolServer } fails { ChatError } {
+    c.capabilities = read_capabilities(result)?
+    c.open_tools(events)?
+    if c.saved is .Some(_) && !c.capabilities.load_session {
+        c.saved = .None
+        events.push(.Notice { message: "${c.agent} cannot reopen saved chats, so this tab starts a new one." })
+    }
+    c.open_session()?
+}
+
+/// Opens the endpoint of the app's tools for this chat, one time. Its token goes only into
+/// `session/new` and `session/load`, and the event queue masks it.
+priv fn AcpChat.open_tools(mut c: AcpChat, events: EventQueue) needs { agent_tools.ChatToolServer } fails { ChatError } {
+    if c.lease is .Some(_) || !agent_tools.ChatToolServer.is_available() { return }
+    if !c.capabilities.mcp_http && c.relay is .None { fail .NoRelay }
+    let endpoint = agent_tools.ChatToolServer.open(c.id.raw) catch { error => fail .Tools { message: error.message() } }
+    c.lease = .Some(endpoint.lease)
+    events.remember_secret(endpoint.token)
+    let server = if c.capabilities.mcp_http { http_tool_server(endpoint) } else { relay_tool_server(endpoint, c.relay ?? "") }
+    c.servers = list([server])
+}
+
+/// The name of the MCP server that the agent sees.
+priv const TOOL_SERVER: str = "subspace"
+
+priv fn http_tool_server(endpoint: agent_tools.ChatToolEndpoint) -> std.json.Value {
+    let authorization = object([
+        ("name", string("Authorization")),
+        ("value", string("Bearer ${endpoint.token.expose()}")),
+    ])
+    object([
+        ("type", string("http")),
+        ("name", string(TOOL_SERVER)),
+        ("url", string(endpoint.url)),
+        ("headers", list([authorization])),
+    ])
+}
+
+/// `<this app> mcp --attach <url>`: a stdio relay to the same endpoint. The token is in its environment,
+/// not in its arguments, which other users of the computer can see.
+priv fn relay_tool_server(endpoint: agent_tools.ChatToolEndpoint, executable: str) -> std.json.Value {
+    let token = object([
+        ("name", string(core.mcp_token.TOKEN_VARIABLE)),
+        ("value", string("${endpoint.token.expose()}")),
+    ])
+    object([
+        ("name", string(TOOL_SERVER)),
+        ("command", string(executable)),
+        ("args", list([string("mcp"), string("--attach"), string(endpoint.url)])),
+        ("env", list([token])),
+    ])
+}
+
+/// Opens the saved session, or a new one. Both carry the context as a `systemPrompt` when the agent takes
+/// one. Otherwise the first prompt of a new session carries it; a session that opens again already has it.
+priv fn AcpChat.open_session(mut c: AcpChat) needs { AgentProcesses } fails { ChatError } {
+    let members: Vec<(str, std.json.Value)> = []
+    if c.saved is .Some(session) { members.push(("sessionId", string(session))) }
+    members.push(("cwd", string(c.directory)))
+    members.push(("mcpServers", c.servers.clone()))
+    let in_system_prompt = c.context is .Some(_) && c.capabilities.system_prompt
+    if in_system_prompt { members.push(("systemPrompt", context_system_prompt(c.context ?? ""))) }
+    if c.saved is .Some(_) {
+        c.replaying = true
+        c.session = c.saved.clone()
+        c.request(.LoadSession, "session/load", object(members.view_of()))?
+    } else {
+        c.context_pending = c.context is .Some(_) && !in_system_prompt
+        c.request(.NewSession, "session/new", object(members.view_of()))?
+    }
+}
+
+/// Signs in one time with the agent's first method, which uses the agent's own saved login. False when
+/// there is no method, or it was tried.
+priv fn AcpChat.authenticate(mut c: AcpChat, events: EventQueue) -> bool needs { AgentProcesses } fails { ChatError } {
+    let .Some(method) = c.capabilities.auth_method.clone() else { return false }
+    if c.authenticated { return false }
+    c.authenticated = true
+    c.replaying = false
+    events.push(.Notice { message: "Signing in to ${c.agent}…" })
+    c.request(.Authenticate, "authenticate", object([("methodId", string(method))]))?
+    true
+}
+
+priv fn AcpChat.session_opened(mut c: AcpChat, result: std.json.Value, events: EventQueue) needs { AgentProcesses, std.Log } fails { ChatError } {
+    let .Some(session) = text_at(result, ["sessionId"]) else { fail .NoSessionId }
+    c.session = .Some(session)
+    c.session_started(result, events)?
+}
+
+priv fn AcpChat.session_loaded(mut c: AcpChat, result: std.json.Value, events: EventQueue) needs { AgentProcesses, std.Log } fails { ChatError } {
+    c.replaying = false
+    let finished = c.transcript.finish(false)
+    fold_rows(mut c.entries, finished.view_of())
+    if c.title == NEW_CHAT && first_message(c.entries.view_of()) is .Some(message) {
+        c.title = clean_title(message) ?? c.title.clone()
+    }
+    c.session_started(result, events)?
+}
+
+priv fn AcpChat.session_started(mut c: AcpChat, result: std.json.Value, events: EventQueue) needs { AgentProcesses, std.Log } fails { ChatError } {
+    c.models = read_model_options(at_path(result, ["configOptions"]) ?? std.json.Value.Null)
+    if c.capabilities.system_prompt && c.context is .Some(context) { log_context(c.id, "system_prompt", context) }
+    c.apply_preferred_model(events)?
+}
+
+priv fn AcpChat.publish_ready(mut c: AcpChat, events: EventQueue) {
+    c.ready = true
+    if !c.recovering { c.publish(events, .History { entries: c.entries.clone() }) }
+    c.recovering = false
+    c.publish(events, .Title { title: c.title.clone() })
+    let session = c.session.clone() ?? ""
+    c.publish(events, .Ready { session_id: session })
+    c.publish_models(events)
+}
+
+// --- Models ---
+
+/// Restores the chosen model, then the chosen effort, and waits for the agent to confirm each one. The
+/// chat is ready after that.
+priv fn AcpChat.apply_preferred_model(mut c: AcpChat, events: EventQueue) needs { AgentProcesses } fails { ChatError } {
+    let model = c.preferred_model.clone()
+    c.preferred_model = .None
+    if model is .Some(id) && c.models.current != model && c.models.choices.any({ choice => choice.id == id }) {
+        c.set_config(.RestoreSelection, c.models.model_option.clone(), id)?
+        return
+    }
+    let effort = c.preferred_effort.clone()
+    c.preferred_effort = .None
+    let current = c.models.current ?? ""
+    if effort is .Some(level) && c.models.effort != effort &&
+        c.models.choices.any({ choice => choice.id == current && choice.efforts.contains(level) }) {
+        c.set_config(.RestoreSelection, c.models.effort_option.clone(), level)?
+        return
+    }
+    c.publish_ready(events)
+}
+
+priv fn AcpChat.config_set(mut c: AcpChat, result: std.json.Value, events: EventQueue) {
+    if at_path(result, ["configOptions"]) is .Some(options) && options.is_array() { c.models = read_model_options(options) }
+    c.publish_models(events)
+}
+
+pub fn AcpChat.publish_models(c: AcpChat, events: EventQueue) {
+    events.push(.Models { models: c.models.choices.clone() })
+    if c.models.current is .Some(model) {
+        c.publish(events, .SelectedModel { model: model.clone(), effort: c.models.effort.clone() })
+    }
+}
+
+pub fn AcpChat.set_model(mut c: AcpChat, model: str, effort: Option<str>) needs { AgentProcesses } fails { ChatError } {
+    if !c.models.choices.any({ choice => choice.id == model }) { fail .ModelNotListed }
+    c.set_config(.SetModel { model: model.clone() }, c.models.model_option.clone(), model)?
+    if effort is .Some(level) && c.models.effort_option is .Some(_) {
+        c.set_config(.Config, c.models.effort_option.clone(), level)?
+    }
+}
+
+priv fn AcpChat.set_config(mut c: AcpChat, pending: Pending, option: Option<str>, value: str) needs { AgentProcesses } fails { ChatError } {
+    let .Some(id) = option else { fail .NoModelChoice }
+    c.request(pending, "session/set_config_option", object([
+        ("sessionId", string(c.session ?? "")), ("configId", string(id)), ("value", string(value)),
+    ]))?
+}
+
+// --- Turns ---
+
+pub fn AcpChat.send(mut c: AcpChat, text: str, context: [agent_model.ContextRef], images: [agent_model.ImageAttachment], events: EventQueue)
+    needs { AgentProcesses, std.Log } fails { ChatError } {
+    if c.busy { fail .StillAnswering }
+    if !c.ready || c.session is .None { fail .StillStarting }
+    if !images.is_empty() && !c.capabilities.images { fail .NoImages }
+    let message = prepare_prompt(text, context, events)?
+    let blocks: Vec<std.json.Value> = []
+    if c.context_pending { blocks.push(context_block(c.context ?? "")) }
+    blocks.push(text_block(message))
+    for image in images {
+        blocks.push(object([
+            ("type", string("image")),
+            ("mimeType", string(image.mime_type)),
+            ("data", string(std.enc.base64_str(image.data.view_of(), .Standard))),
+        ]))
+    }
+    let rows = c.transcript.user(message)
+    c.emit(rows.view_of(), events)
+    c.request(.Prompt, "session/prompt", object([("sessionId", string(c.session ?? "")), ("prompt", list(blocks))]))?
+    if c.context_pending { log_context(c.id, "first_prompt", c.context ?? "") }
+    c.context_pending = false
+    c.busy = true
+    c.cancelled = false
+    if !images.is_empty() { c.publish(events, .AttachmentsAccepted { ids: [image.id for image in images] }) }
+    if c.title == NEW_CHAT { c.retitle(clean_title(text), events) }
+}
+
+/// Asks the agent to stop, and answers each open permission request as cancelled.
+pub fn AcpChat.cancel(mut c: AcpChat) needs { AgentProcesses, std.sys.Clock } fails { ChatError } {
+    if !c.busy || c.cancel_deadline is .Some(_) { return }
+    c.cancelled = true
+    c.cancel_deadline = .Some(std.sys.Clock.now().saturating_add(CANCEL_GRACE_NS))
+    c.write(rpc_notification("session/cancel", object([("sessionId", string(c.session ?? ""))])))?
+    let open = c.permissions.clone()
+    c.permissions = []
+    for permission in open { c.write(rpc_reply(permission.request, permission_outcome(.None)))? }
+}
+
+/// The answer to a prompt ends the turn, whatever it says.
+pub fn AcpChat.end_turn(mut c: AcpChat, result: Result<std.json.Value, RpcError>, events: EventQueue) {
+    c.busy = false
+    c.cancel_deadline = .None
+    let stopped = match result { .Ok(value) => was_cancelled(value), .Err(_) => true }
+    let rows = c.transcript.finish(stopped || c.cancelled)
+    c.emit(rows.view_of(), events)
+    let problem: Option<str> = match result {
+        .Ok(value) => {
+            c.publish(events, .Usage { usage: read_usage(value) })
+            stop_problem(value)
+        },
+        .Err(error) => .Some(if error.needs_sign_in() {
+            c.refused(.Prompt, error).message(c.agent)
+        } else {
+            "${c.agent} stopped the turn: ${error.message}"
+        }),
+    }
+    if problem is .Some(message) { c.publish(events, .Error { message: message.clone() }) }
+    c.publish(events, .TurnDone)
+}
+
+// --- Permissions ---
+
+/// Every request of the agent gets a reply, also one that crosses Stop.
+priv fn AcpChat.asked(mut c: AcpChat, id: std.json.Value, method: str, params: std.json.Value) -> Option<PermissionAsk>
+    needs { AgentProcesses } fails { ChatError } {
+    if method != "session/request_permission" {
+        c.write(method_not_found(id, method))?
+        return .None
+    }
+    if c.cancelled {
+        c.write(rpc_reply(id, permission_outcome(.None)))?
+        return .None
+    }
+    let generation = std.sync.next_unique_id()
+    c.permissions.push(OpenPermission { request: id.clone(), generation })
+    .Some(PermissionAsk {
+        request: id.clone(),
+        generation,
+        options: at_path(params, ["options"]) ?? std.json.Value.Null,
+        summary: permission_summary(c.agent, params),
+    })
+}
+
+/// Replies to one request. An answer to a request that already has a reply is dropped.
+pub fn AcpChat.answer_permission(mut c: AcpChat, ask: PermissionAsk, allowed: bool) needs { AgentProcesses } fails { ChatError } {
+    let wanted = OpenPermission { request: ask.request.clone(), generation: ask.generation }
+    let .Some(at) = c.permissions.find_index({ open => open == wanted }) else { return }
+    let _ = c.permissions.remove(at) catch { std.NotFound { .. } => return }
+    let option: Option<str> = if c.cancelled { .None } else { permission_option(ask.options, allowed) }
+    c.write(rpc_reply(ask.request, permission_outcome(option)))?
+}
+
+/// Agents choose their own session ids. Subspace takes the printable ones without a path, which it can
+/// store and send back.
+priv fn is_session_id(id: str) -> bool {
+    let bytes: [u8] = id
+    !bytes.is_empty() && bytes.len() <= 128 &&
+        bytes.all { b => std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b == '.' || b == ':' }
+}

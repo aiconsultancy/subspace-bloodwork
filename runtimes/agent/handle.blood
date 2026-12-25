@@ -84,6 +84,17 @@ pub fn Handle.is_stopped(handle: Handle) -> bool { handle.with_events { queue =>
 
 pub fn Handle.is_same_runtime(handle: Handle, other: Handle) -> bool { handle.id == other.id }
 
+/// Copies a text file for the chat, and answers with the reference to attach.
+pub fn Handle.attach_file(handle: Handle, path: str) -> agent_model.ContextRef
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, product.Naming } fails { WorkspaceError } {
+    copy_attachment(path, chat_workspace()?, { text => handle.with_events { queue => queue.has_secret(text) } })?
+}
+
+/// Reads an image of at most `limit` bytes that the person attached. The caller checks its format.
+pub fn Handle.read_attachment_image(handle: Handle, path: str, limit: u64) -> Vec<u8> needs { std.sys.Fs } fails { WorkspaceError } {
+    read_image(path, limit, { text => handle.with_events { queue => queue.has_secret(text) } })?
+}
+
 priv fn Handle.with_events<R>(handle: Handle, body: |EventQueue| -> R from { body }) -> R {
     handle.end.with { end => end.events.with { queue => body(queue) } }
 }

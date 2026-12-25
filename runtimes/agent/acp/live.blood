@@ -1,0 +1,170 @@
+/// Agent processes on this computer.
+namespace agent
+
+/// What waits to be done for one process.
+priv struct Mailbox {
+    process: u64
+    lines: Vec<str> = []
+    stop: bool = false
+    now: bool = false
+}
+
+priv struct StartedChild {
+    process: u64
+    child: std.sys.IoChild
+}
+
+priv fn no_mailboxes() -> std.sync.Mutex<Vec<Mailbox>> { std.sync.Mutex.new(Vec.new<Mailbox>()) }
+
+priv fn no_children() -> std.sync.Mutex<Vec<StartedChild>> { std.sync.Mutex.new(Vec.new_linear<StartedChild>()) }
+
+/// Kills the processes that no task took over.
+priv fn abort_children(move children: std.sync.Mutex<Vec<StartedChild>>) needs { std.sys.Process } {
+    let left = std.sync.Mutex.into_inner(move children)
+    Vec.drain_with(move left) { move started =>
+        let StartedChild { child, .. } = move started
+        std.sys.IoChild.abort(move child)
+    }
+}
+
+priv fn take_child(mut children: Vec<StartedChild>, process: u64) -> Option<std.sys.IoChild> {
+    let at = children.find_index({ started => started.process == process }) ?? return .None
+    match try children.remove(at) {
+        .Ok(started) => {
+            let StartedChild { child, .. } = move started
+            .Some(move child)
+        },
+        .Err(_) => .None,
+    }
+}
+
+/// Each process runs in a group of its own, so an adapter that `npx` started ends with it. Arguments go to
+/// the program as they are; no shell reads them.
+pub layer AgentProcesses.Live: AgentProcesses needs { std.sys.Process, std.sys.Clock } {
+    let mailboxes: std.sync.Mutex<Vec<Mailbox>> = no_mailboxes()
+    let children: std.sync.Mutex<Vec<StartedChild>> = no_children()
+    defer abort_children(move children)
+
+    fn start(process: u64, launch: Launch, directory: str) fails { StartError } {
+        let command = std.sys.command(launch.executable)
+        command.args = launch.args.clone()
+        command.cwd = directory.clone()
+        command.env = .Some(launch.environment.clone())
+        let child = std.sys.spawn_io(command, std.sys.SpawnOptions.piped()) catch {
+            error => fail StartError { detail: "${error.kind}" },
+        }
+        mailboxes.with { mut boxes => boxes.push(Mailbox { process }) }
+        children.with { mut list => list.push_linear(StartedChild { process, child: move child }) }
+    }
+    fn run(process: u64, reports: std.sync.Channel<ProcessReport>) {
+        let taken = children.with { mut list => take_child(mut list, process) }
+        let .Some(child) = move taken else { return }
+        let ending = converse(mut child, mailboxes, process, reports)
+        let _ = mailboxes.with { mut boxes => boxes.retain { box => box.process != process } }
+        if ending is .Broken { reason } { let _ = reports.send(.Exited { process, reason: reason.clone() }) }
+        if !(ending is .Stopped { now: true }) {
+            child.close_stdin()
+            let _ = try child.wait_within(STOP_TIMEOUT_NS)
+        }
+        std.sys.IoChild.abort(move child)
+    }
+    fn send(process: u64, line: str) -> bool {
+        mailboxes.with { mut boxes =>
+            match boxes.find_index({ box => box.process == process }) {
+                .Some(at) => {
+                    boxes[at].lines.push(line.clone())
+                    true
+                },
+                .None => false,
+            }
+        }
+    }
+    fn stop(process: u64, now: bool) {
+        mailboxes.with { mut boxes =>
+            if boxes.find_index({ box => box.process == process }) is .Some(at) {
+                boxes[at].stop = true
+                boxes[at].now = boxes[at].now || now
+            }
+        }
+    }
+}
+
+priv enum Ending {
+    Stopped { now: bool }
+    Broken { reason: ExitReason }
+}
+
+priv fn converse(mut child: std.sys.IoChild, mailboxes: std.sync.Mutex<Vec<Mailbox>>, process: u64, reports: std.sync.Channel<ProcessReport>) -> Ending
+    needs { std.sys.Clock } {
+    let reader = RecordReader { pending: std.bytes.Bytes.new() }
+    let diagnostics = std.bytes.Bytes.new()
+    loop {
+        let (lines, stop, now) = mailboxes.with { mut boxes =>
+            match boxes.find_index({ box => box.process == process }) {
+                .Some(at) => (std.mem.take(mut boxes[at].lines), boxes[at].stop, boxes[at].now),
+                .None => (Vec.new<str>(), true, true),
+            }
+        }
+        if now { return .Stopped { now: true } }
+        for line in lines {
+            let failure = write_line(mut child, line, mut reader, mut diagnostics, process, reports)
+            if failure is .Some(reason) { return .Broken { reason: reason.clone() } }
+        }
+        if stop { return .Stopped { now: false } }
+        let failure = read_output(mut child, mut reader, mut diagnostics, process, reports)
+        if failure is .Some(reason) { return .Broken { reason: reason.clone() } }
+    }
+}
+
+/// Writes one record. While the agent does not read, its output is read, so that neither side waits for
+/// the other.
+priv fn write_line(mut child: std.sys.IoChild, line: str, mut reader: RecordReader, mut diagnostics: std.bytes.Bytes, process: u64, reports: std.sync.Channel<ProcessReport>) -> Option<ExitReason>
+    needs { std.sys.Clock } {
+    let record = "$line\n"
+    let bytes: [u8] = record
+    let deadline = std.sys.Clock.now().saturating_add(WRITE_TIMEOUT_NS)
+    let at: u64 = 0
+    while at < bytes.len() {
+        match try child.write_some(bytes[at..]) {
+            .Ok(count) => at += count,
+            .Err(error) => {
+                // The end of the output says why the process went away.
+                if !(error.kind is .WouldBlock) { return .None }
+                if std.sys.Clock.now() > deadline { return .Some(.StoppedReading) }
+                let failure = read_output(mut child, mut reader, mut diagnostics, process, reports)
+                if failure is .Some(_) { return failure }
+            },
+        }
+    }
+    .None
+}
+
+/// Reads what the agent wrote, for at most [[POLL_NS]], and reports each record.
+priv fn read_output(mut child: std.sys.IoChild, mut reader: RecordReader, mut diagnostics: std.bytes.Bytes, process: u64, reports: std.sync.Channel<ProcessReport>) -> Option<ExitReason> {
+    let chunk = std.bytes.Bytes.new()
+    let got = try child.read_stdout_within(mut chunk, POLL_NS)
+    let ended = match got {
+        .Ok(count) => count == 0,
+        .Err(error) => !(error.kind is .TimedOut),
+    }
+    keep_diagnostics(mut child, mut diagnostics, ended)
+    if ended { return .Some(.Ended { diagnostics: core.text.trim(std.text.from_utf8_lossy(diagnostics.view_of())) }) }
+    let (records, failure) = reader.feed(chunk.view_of())
+    for record in records {
+        if reports.send(.Record { process, record: record.clone() }) is .Err(_) { break }
+    }
+    failure
+}
+
+/// Keeps the first [[DIAGNOSTICS_LIMIT]] bytes of standard error. After the end of the output, it waits a
+/// moment for the last line.
+priv fn keep_diagnostics(mut child: std.sys.IoChild, mut diagnostics: std.bytes.Bytes, ended: bool) {
+    loop {
+        let part = std.bytes.Bytes.new()
+        let got = try child.read_stderr_within(mut part, if ended { POLL_NS * 5 } else { 0 })
+        if !(got is .Ok(count)) || count == 0 { return }
+        let room = DIAGNOSTICS_LIMIT.saturating_sub(diagnostics.len())
+        diagnostics.push_bytes(part.view_of()[0..std.num.min(room, part.len())])
+        if !ended || part.len() >= room { return }
+    }
+}

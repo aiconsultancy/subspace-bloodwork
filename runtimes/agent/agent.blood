@@ -99,7 +99,7 @@ pub fn repeats(title: str, detail: str) -> bool {
 }
 
 /// One line, lower case, single spaces, to compare two descriptions.
-priv fn squashed(text: str) -> str { std.text.lower(std.text.join(std.text.split_whitespace(text), " ")) }
+priv fn squashed(text: str) -> str { std.text.lower(std.text.join(words(text), " ")) }
 
 /// A transcript row. The runtime builds it, so the panel never parses formatted text.
 @derive(Eq, Show)

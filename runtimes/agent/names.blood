@@ -1,0 +1,119 @@
+/// Names of chats: the title that a row shows, and the shorter one that is stored.
+namespace agent
+
+/// A chat with neither a name nor a message yet.
+priv const NEW_CHAT: str = "New chat"
+/// The widest a stored title runs before it is cut.
+priv const TITLE_LIMIT: u64 = 48
+priv const NAME_LIMIT: u64 = 100
+
+/// The words of `text`, split at Unicode white space.
+priv fn words(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word: str = ""
+    for c in text.chars() {
+        if !std.text.is_whitespace(c) {
+            word.push_scalar(c)
+        } else if !word.is_empty() {
+            out.push(word.clone())
+            word = ""
+        }
+    }
+    if !word.is_empty() { out.push(word) }
+    out
+}
+
+/// A one-line title from a first message: without the attached references, with single spaces. It is not
+/// cut, because a row measures its own width.
+priv fn display_title(summary: str) -> Option<str> {
+    for line in message_body(summary).lines() {
+        let found = words(line)
+        if !found.is_empty() { return .Some(std.text.join(found, " ")) }
+    }
+    .None
+}
+
+/// The same title, cut at a word, for a name that is stored.
+priv fn clean_title(summary: str) -> Option<str> {
+    let .Some(title) = display_title(summary) else { return .None }
+    .Some(cut_title(title))
+}
+
+/// The message without the block of references. A line that opens the block ends the message, also when
+/// the spacing differs from [[ATTACHMENT_MARKER]].
+priv fn message_body(summary: str) -> str {
+    let end = summary.find(ATTACHMENT_MARKER) ?? summary.len()
+    let body = summary[0..end].clone()
+    let at: u64 = 0
+    for line in body.split("\n") {
+        if std.text.lower(core.text.trim(line)).starts_with("attached reference") { return body[0..at].clone() }
+        at += line.len() + 1
+    }
+    body
+}
+
+/// Cuts at the last word that fits, with an ellipsis.
+priv fn cut_title(text: str) -> str {
+    let count: u64 = 0
+    let last_space: u64 = 0
+    for (at, c) in text.char_indices() {
+        if count == TITLE_LIMIT {
+            let end = if last_space > 0 { last_space } else { at }
+            return "${core.text.trim_end(text[0..end])}…"
+        }
+        if std.text.is_whitespace(c) { last_space = at }
+        count += 1
+    }
+    text.clone()
+}
+
+/// The name that a chat shows: its own name, else a title from its first message.
+priv fn display_name(name: Option<str>, summary: Option<str>) -> str {
+    for source in [name.clone(), summary.clone()] {
+        if source is .Some(text) && display_title(text) is .Some(title) { return title }
+    }
+    NEW_CHAT.clone()
+}
+
+/// The first message of a conversation, which names the chat.
+priv fn first_message(entries: [TranscriptEntry]) -> Option<str> {
+    for row in entries {
+        if row.entry is .User { text } { return .Some(text.clone()) }
+    }
+    .None
+}
+
+/// A name that the person chose. An empty or long name is refused, not changed.
+priv fn valid_name(name: str) -> str fails { ChatError } {
+    let trimmed = core.text.trim(name)
+    if trimmed.is_empty() { fail .EmptyName }
+    let count: u64 = 0
+    for _ in trimmed.chars() { count += 1 }
+    if count > NAME_LIMIT { fail .LongName }
+    trimmed
+}
+
+/// How long ago `modified` was, in words. A time that does not parse is shown as it is.
+priv fn relative_time(modified: str, now: std.time.Timestamp) -> str {
+    let then: Option<std.time.Timestamp> = try std.time.parse_rfc3339(modified)
+    let .Some(changed) = then else { return modified.clone() }
+    let seconds = (now.ns - changed.ns) / 1_000_000_000
+    let day: i64 = 86_400
+    if seconds < 60 {
+        "just now"
+    } else if seconds < 3_600 {
+        "${seconds / 60} min ago"
+    } else if seconds < day {
+        ago(seconds / 3_600, "hour")
+    } else if seconds < 2 * day {
+        "yesterday"
+    } else if seconds < 7 * day {
+        ago(seconds / day, "day")
+    } else {
+        ago(seconds / (7 * day), "week")
+    }
+}
+
+priv fn ago(count: i64, unit: str) -> str {
+    if count == 1 { "1 $unit ago" } else { "$count ${unit}s ago" }
+}

@@ -1,0 +1,147 @@
+// These tests use the real disk: an in-memory file system has no permissions.
+namespace agent
+
+priv fn never(_text: str) -> bool { false }
+
+priv fn has_known_secret(text: str) -> bool { agent_tools.secrets.looks_like_credential(text) }
+
+priv bundle Disk = { std.sys.Fs, std.sys.Process, std.sys.Env }
+
+@target(os: "linux")
+test "handle drains events and copies files without starting sdk" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let source = dir.join("reference.txt")?
+        std.sys.write_text(source, "Reference evidence")?
+        let (handle, link) = connect(.Acp)
+        defer handle.close()
+        defer link.close()
+        provide { std.sys.Env.Test, product.Naming.Live(.Stable) } {
+            std.sys.Env.Test.set("HOME", dir.path())
+            let reference = handle.attach_file(source)?
+            assert reference.content == "Reference evidence"
+            assert reference.label == "reference.txt"
+        }
+        link.with_events { queue => queue.push(Event.in_chat(tab(1), .TurnDone)) }
+        assert handle.take_events() == [Event.in_chat(tab(1), .TurnDone)]
+        assert handle.take_events().is_empty()
+    }
+}
+
+@target(os: "linux")
+test "attachments are private copies not parent directory grants" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let source = dir.join("notes.md")?
+        let workspace = dir.join("workspace")?
+        std.sys.write_text(source, "Reference evidence")?
+        let attached = copy_attachment(source, workspace, never)?
+        assert attached.content == "Reference evidence"
+        assert attached.key.starts_with("file:$workspace/attachments/")
+        let kept = attached.key["file:".len()..].clone()
+        assert std.sys.Fs.read_text(kept)? == "Reference evidence"
+        assert std.sys.Fs.lstat(kept)?.mode & 0o777 == 0o600
+        assert std.sys.Fs.lstat(workspace)?.mode & 0o777 == 0o700
+    }
+}
+
+@target(os: "linux")
+test "credential files and content are rejected" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let workspace = dir.join("workspace")?
+        let source = dir.join("notes.md")?
+        std.sys.write_text(source, "github_pat_do_not_disclose")?
+        assert (try copy_attachment(source, workspace, has_known_secret)) is .Err(.Sensitive)
+        let env = dir.join(".env.local")?
+        std.sys.write_text(env, "arbitrary secret")?
+        assert (try copy_attachment(env, workspace, never)) is .Err(.Sensitive)
+        let stored: Option<std.sys.Stat> = try std.sys.Fs.lstat(workspace)
+        assert stored is .None
+        assert has_known_secret("-----BEGIN ${"PRIVATE KEY-----"}")
+    }
+}
+
+@target(os: "linux")
+test "symlink attachments are rejected" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let source = dir.join("notes.md")?
+        let link = dir.join("link.md")?
+        std.sys.write_text(source, "notes")?
+        std.sys.Fs.symlink(source, link)?
+        assert (try copy_attachment(link, dir.join("workspace")?, never)) is .Err(.NotRegular { .. })
+    }
+}
+
+@target(os: "linux")
+test "a workspace that is a link is refused" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let link = dir.join("workspace")?
+        std.sys.Fs.symlink(dir.path(), link)?
+        assert (try private_directory(link)) is .Err(.NotDirectory)
+    }
+}
+
+@target(os: "linux")
+test "image reads reject directories sensitive paths and oversize files" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let (handle, link) = connect(.Acp)
+        defer handle.close()
+        defer link.close()
+        assert (try handle.read_attachment_image(dir.path(), 16)) is .Err(.NotRegular { .. })
+        let secret = dir.join(".env-image.png")?
+        std.sys.write_text(secret, "abc")?
+        assert (try handle.read_attachment_image(secret, 16)) is .Err(.Sensitive)
+        let large = dir.join("large.png")?
+        std.sys.write_text(large, "x".repeat(17))?
+        assert (try handle.read_attachment_image(large, 16)) is .Err(.NotRegular { .. })
+        assert handle.read_attachment_image(large, 17)?.len() == 17
+    }
+}
+
+@target(os: "linux")
+test "image reads reject symlinks" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let source = dir.join("image.png")?
+        let link = dir.join("linked.png")?
+        std.sys.write_text(source, "abc")?
+        std.sys.Fs.symlink(source, link)?
+        assert (try read_image(link, 16, never)) is .Err(.NotRegular { .. })
+    }
+}
+
+@target(os: "linux")
+test "actual read stops if a file grows after inspection" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("growing.png")?
+        std.sys.write_text(path, "12")?
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        assert std.sys.Fs.stat_fd(fd)?.len == 2
+        let writer = std.sys.Fs.open(path, .Append)?
+        defer std.sys.Fs.close_quiet(move writer)
+        std.sys.Fs.write_all(writer, "345")?
+        // The fifth byte is seen and refused.
+        assert (try read_limited(fd, 4, "image")) is .Err(.Grew)
+    }
+}
+
+test "context is deduplicated and bounded" {
+    let item = agent_model.ContextRef { key: "same", label: "evidence", content: "unique evidence" }
+    let text = prompt_text("question", [item.clone(), item])?
+    assert text.split("unique evidence").len() == 2
+    assert (try prompt_text("x".repeat(PROMPT_LIMIT + 1), [])) is .Err(.LongMessage)
+}

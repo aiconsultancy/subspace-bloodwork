@@ -1,0 +1,228 @@
+/// Agent Client Protocol, version 1: the JSON-RPC 2.0 messages that Subspace sends, and those that an
+/// agent sends back. Nothing here does I/O.
+namespace agent
+
+/// The ACP major version that Subspace speaks.
+priv const PROTOCOL_VERSION: u64 = 1
+/// JSON-RPC's code for a method that the receiver does not have.
+priv const METHOD_NOT_FOUND: i64 = -32601
+/// ACP's code for a request that needs `authenticate` first.
+priv const AUTH_REQUIRED: i64 = -32000
+/// The widest tool title that an approval card repeats.
+priv const SUMMARY_TITLE_LIMIT: u64 = 120
+
+@derive(Eq)
+pub struct RpcError {
+    code: i64
+    message: str
+}
+
+pub fn RpcError.needs_sign_in(error: RpcError) -> bool { error.code == AUTH_REQUIRED }
+
+/// One line that an agent wrote, by its JSON-RPC shape.
+@derive(Eq)
+priv enum Message {
+    Response { id: u64, result: Result<std.json.Value, RpcError> }
+    Request { id: std.json.Value, method: str, params: std.json.Value }
+    Notification { method: str, params: std.json.Value }
+    Invalid
+}
+
+priv fn classify(record: std.json.Value) -> Message {
+    let id = at_path(record, ["id"]) ?? std.json.Value.Null
+    let params = at_path(record, ["params"]) ?? std.json.Value.Null
+    match text_at(record, ["method"]) {
+        .Some(method) => if id.is_null() { .Notification { method, params } } else { .Request { id, method, params } },
+        .None => match id.as_u64() {
+            .Some(number) => .Response { id: number, result: response_result(record) },
+            .None => .Invalid,
+        },
+    }
+}
+
+priv fn response_result(record: std.json.Value) -> Result<std.json.Value, RpcError> {
+    let .Some(error) = at_path(record, ["error"]) else {
+        return .Ok(at_path(record, ["result"]) ?? std.json.Value.Null)
+    }
+    let message = text_at(error, ["message"]) ?? "no details"
+    let detail = filled_text_at(error, ["data", "message"]) ?? filled_text_at(error, ["data"]) ?? message
+    let code = match at_path(error, ["code"]) { .Some(code) => code.as_i64() ?? 0, .None => 0 }
+    .Err(RpcError { code, message: if detail == message { message } else { "$message: $detail" } })
+}
+
+priv fn rpc_request(id: u64, method: str, params: std.json.Value) -> std.json.Value {
+    object([("jsonrpc", string("2.0")), ("id", std.json.Value.from_u64(id)), ("method", string(method)), ("params", params.clone())])
+}
+
+priv fn rpc_notification(method: str, params: std.json.Value) -> std.json.Value {
+    object([("jsonrpc", string("2.0")), ("method", string(method)), ("params", params.clone())])
+}
+
+priv fn rpc_reply(id: std.json.Value, result: std.json.Value) -> std.json.Value {
+    object([("jsonrpc", string("2.0")), ("id", id.clone()), ("result", result.clone())])
+}
+
+priv fn method_not_found(id: std.json.Value, method: str) -> std.json.Value {
+    object([
+        ("jsonrpc", string("2.0")),
+        ("id", id.clone()),
+        ("error", object([
+            ("code", std.json.Value.from_i64(METHOD_NOT_FOUND)),
+            ("message", string("Subspace does not offer $method.")),
+        ])),
+    ])
+}
+
+/// Subspace offers no file system and no terminal: the agent uses its own tools.
+priv fn initialize_params(version: str) -> std.json.Value {
+    object([
+        ("protocolVersion", std.json.Value.from_u64(PROTOCOL_VERSION)),
+        ("clientCapabilities", object([
+            ("fs", object([("readTextFile", .Bool { value: false }), ("writeTextFile", .Bool { value: false })])),
+            ("terminal", .Bool { value: false }),
+        ])),
+        ("clientInfo", object([("name", string("subspace")), ("title", string("Subspace")), ("version", string(version))])),
+    ])
+}
+
+/// What the agent's answer to `initialize` allows.
+@derive(Default, Eq)
+priv struct Capabilities {
+    load_session: bool = false
+    images: bool = false
+    /// Session requests may carry a `systemPrompt` to append.
+    system_prompt: bool = false
+    /// The agent connects to MCP servers over Streamable HTTP.
+    mcp_http: bool = false
+    /// The first sign-in method, which `authenticate` names.
+    auth_method: Option<str> = .None
+    /// How to sign in, from that method.
+    sign_in: Option<str> = .None
+}
+
+priv fn read_capabilities(result: std.json.Value) -> Capabilities fails { ChatError } {
+    let version = number_at(result, ["protocolVersion"])
+    if version != .Some(PROTOCOL_VERSION) { fail .Version { found: version } }
+    let agent = at_path(result, ["agentCapabilities"]) ?? std.json.Value.Null
+    let methods = items_at(result, ["authMethods"])
+    let method = if methods.is_empty() { std.json.Value.Null } else { methods[0].clone() }
+    let described = text_at(method, ["description"])
+    let prompt_support = at_path(agent, ["sessionCapabilities", "systemPrompt"]) ?? std.json.Value.Null
+    Capabilities {
+        load_session: flag_at(agent, ["loadSession"]),
+        images: flag_at(agent, ["promptCapabilities", "image"]),
+        system_prompt: prompt_support.is_object(),
+        mcp_http: flag_at(agent, ["mcpCapabilities", "http"]),
+        auth_method: text_at(method, ["id"]),
+        sign_in: if described is .Some(_) { described } else { text_at(method, ["name"]) },
+    }
+}
+
+/// The option for a yes or a no: the one-time choice when there is one, else the lasting one. `.None` is
+/// answered as cancelled.
+priv fn permission_option(options: std.json.Value, allow: bool) -> Option<str> {
+    let kinds: [str; 2] = if allow { ["allow_once", "allow_always"] } else { ["reject_once", "reject_always"] }
+    let .List { items } = options else { return .None }
+    for kind in kinds {
+        for i in 0..items.len() {
+            if text_at(items.get(i), ["kind"]) == .Some(kind.clone()) {
+                if text_at(items.get(i), ["optionId"]) is .Some(id) { return .Some(id) }
+            }
+        }
+    }
+    .None
+}
+
+priv fn permission_outcome(option: Option<str>) -> std.json.Value {
+    let outcome = match option {
+        .Some(id) => object([("outcome", string("selected")), ("optionId", string(id))]),
+        .None => object([("outcome", string("cancelled"))]),
+    }
+    object([("outcome", outcome)])
+}
+
+/// The text of the approval card for one `session/request_permission`.
+priv fn permission_summary(agent: str, params: std.json.Value) -> str {
+    let title = one_line(filled_text_at(params, ["toolCall", "title"]) ?? "use a tool", SUMMARY_TITLE_LIMIT)
+    let detail = argument_summary(at_path(params, ["toolCall", "rawInput"]) ?? std.json.Value.Null)
+    if detail.is_empty() || repeats(title, detail) { "$agent asks to $title" } else { "$agent asks to $title ($detail)" }
+}
+
+/// The session's model picker, from its `select` option in the category `model`, and the reasoning levels
+/// of its `thought_level` option.
+@derive(Default, Eq)
+priv struct ModelOptions {
+    model_option: Option<str> = .None
+    current: Option<str> = .None
+    choices: Vec<ModelChoice> = []
+    effort_option: Option<str> = .None
+    effort: Option<str> = .None
+}
+
+priv fn read_model_options(config: std.json.Value) -> ModelOptions {
+    let model = selector(config, "model")
+    let effort = selector(config, "thought_level")
+    let efforts: Vec<str> = [choice.0.clone() for choice in select_values(effort)]
+    ModelOptions {
+        model_option: text_at(model, ["id"]),
+        current: text_at(model, ["currentValue"]),
+        choices: [ModelChoice { id: c.0.clone(), label: c.1.clone(), efforts: efforts.clone() } for c in select_values(model)],
+        effort_option: text_at(effort, ["id"]),
+        effort: text_at(effort, ["currentValue"]),
+    }
+}
+
+/// The `select` option of a category, or `null`.
+priv fn selector(config: std.json.Value, category: str) -> std.json.Value {
+    let .List { items } = config else { return .Null }
+    for i in 0..items.len() {
+        let option = items.get(i)
+        let named = text_at(option, ["category"]) == .Some(category.clone()) || text_at(option, ["id"]) == .Some(category.clone())
+        if named && text_at(option, ["type"]) == .Some("select") { return option.clone() }
+    }
+    .Null
+}
+
+/// Each value and name of a select option, also those in its groups.
+priv fn select_values(option: std.json.Value) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for entry in items_at(option, ["options"]) {
+        let grouped = at_path(entry, ["options"]) is .Some(group) && group.is_array()
+        let choices = if grouped { items_at(entry, ["options"]) } else { Vec.filled<std.json.Value>(1, entry.clone()) }
+        for choice in choices {
+            if text_at(choice, ["value"]) is .Some(value) {
+                out.push((value.clone(), text_at(choice, ["name"]) ?? value))
+            }
+        }
+    }
+    out
+}
+
+priv fn read_commands(update: std.json.Value) -> Vec<SlashCommand> {
+    let out: Vec<SlashCommand> = []
+    for command in items_at(update, ["availableCommands"]) {
+        if text_at(command, ["name"]) is .Some(name) {
+            out.push(SlashCommand { name, description: text_at(command, ["description"]) ?? "" })
+        }
+    }
+    out
+}
+
+priv fn read_usage(result: std.json.Value) -> Usage {
+    Usage {
+        input_tokens: number_at(result, ["usage", "inputTokens"]),
+        output_tokens: number_at(result, ["usage", "outputTokens"]),
+    }
+}
+
+/// What a finished turn says when it did not simply end.
+priv fn stop_problem(result: std.json.Value) -> Option<str> {
+    match text_at(result, ["stopReason"]) ?? "" {
+        "max_tokens" => .Some("The agent stopped: it reached its token limit."),
+        "max_turn_requests" => .Some("The agent stopped: it reached its request limit."),
+        "refusal" => .Some("The agent declined to continue."),
+        _ => .None,
+    }
+}
+
+priv fn was_cancelled(result: std.json.Value) -> bool { text_at(result, ["stopReason"]) == .Some("cancelled") }
