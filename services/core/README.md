@@ -9,7 +9,8 @@ Ported so far: `Secret`, `text`, `features`, `keyed_request`, `task_state`,
 `search`, `palette`, `file_id`, `private_file`,
 `path`, `keychain`, `vault`,
 `former_ids`, `state`, `config`, `log`, `run_day_log`,
-`settings`, `copilot_agent_tasks`, `copilot_task_queue`.
+`settings`, `copilot_agent_tasks`, `copilot_task_queue`,
+`diagnostics`.
 
 ## Differences from Rust
 
@@ -219,3 +220,17 @@ test the conversion of `keyring` errors.
 - `queuedAt` ends in `+00:00`, as in Rust. The number of fraction digits can differ.
 - The test of the lock between processes uses a second thread with its own file
   descriptor in place of a child process. An `flock` conflicts in the same way.
+
+### diagnostics
+
+- Builders are records: `ErrorDetails`, `RuntimeDetails`, `BuildIdentity`,
+  `IssueDiagnostics` and `LocalDiagnostics` have public fields. The caller adds to
+  `private_values`, and they are sorted when used. The fields of `IssuePaths` and
+  `RedactionContext` stay private.
+- `LocalDiagnostics.unavailable` replaces `Default`, and `log_error` takes the log
+  target in place of a `Logger`.
+- If a redaction pattern or the pattern for the home folder does not compile, all text
+  is masked. Rust panics for the first, and leaves the home folder in the text for the
+  second.
+- The rules for letters, white space and case come from the Unicode tables of Blood,
+  which can have a different version from those of the Rust crates.

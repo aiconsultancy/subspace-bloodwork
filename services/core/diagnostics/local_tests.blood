@@ -1,0 +1,57 @@
+namespace core.diagnostics
+
+priv fn full_snapshot() -> LocalDiagnostics {
+    let snapshot = LocalDiagnostics.new(
+        BuildIdentity {
+            product_id: "subspace",
+            app_version: "2.3.4",
+            channel: .Some("beta"),
+            commit: .Some("abc123"),
+            os: .Some("macos"),
+            architecture: .Some("aarch64"),
+        },
+        "1.16.0",
+    )
+    snapshot.os_version = .Some("15.2")
+    snapshot.runtime = .Some(RuntimeDetails {
+        executable: "/Users/test-person/Apps/Subspace",
+        launch: .Desktop,
+        path_source: "login shell /Users/test-person/bin/zsh",
+        az_path: .Some("/Users/test-person/bin/az"),
+    })
+    snapshot.redaction = RedactionContext.new(.Some("/Users/test-person"), ["1"])
+    snapshot
+}
+
+test "local copy orders error build platform and runtime facts" {
+    let at = std.time.parse_rfc3339("2026-11-09T12:00:00Z")?
+    let error = ErrorDetails {
+        title: "Azure CLI missing",
+        message: "Install Azure CLI and retry.",
+        stage: "start",
+        code: .Some("AZ_MISSING"),
+        time: .Recorded(at),
+    }
+    let copy = full_snapshot().local_copy(.Some(error))
+    assert copy.markdown() == std.text.join([
+        "## Error details\n",
+        "- Title: Azure CLI missing",
+        "- Message: Install Azure CLI and retry.",
+        "- Code: AZ_MISSING",
+        "- Stage: start",
+        "- Occurred at (UTC): 2026-11-09T12:00:00Z\n",
+        "## Diagnostics\n",
+        "- Product: subspace",
+        "- App version: 2.3.4",
+        "- Build channel: beta",
+        "- Commit: abc123",
+        "- Subspace Framework version: 1.16.0",
+        "- OS: macos",
+        "- OS version: 15.2",
+        "- Architecture: aarch64",
+        "- Executable: ~/Apps/Subspace",
+        "- Launch: desktop",
+        "- PATH source: login shell ~/bin/zsh",
+        "- Azure CLI: ~/bin/az",
+    ], "\n")
+}

@@ -1,0 +1,79 @@
+namespace core.diagnostics
+
+priv fn section(title: str, fields: [(str, str)]) -> str {
+    let out = "## $title\n"
+    for (name, value) in fields {
+        out.push("\n- $name: $value")
+    }
+    out
+}
+
+priv fn error_section(snapshot: LocalDiagnostics, error: ErrorDetails) -> str {
+    let fields: Vec<(str, str)> = []
+    for fact in error_fields(snapshot, error) {
+        fields.push((fact.name.clone(), fact.value.clone()))
+    }
+    section("Error details", fields)
+}
+
+/// One sanitized fact with both its display label and its structured key.
+priv struct Fact {
+    name: str
+    key: str
+    value: str
+}
+
+priv fn fact(name: str, key: str, value: str) -> Fact {
+    Fact { name: name.clone(), key: key.clone(), value: value.clone() }
+}
+
+priv fn error_fields(snapshot: LocalDiagnostics, error: ErrorDetails) -> Vec<Fact> {
+    let redaction = snapshot.redaction
+    let private = error.private_values
+    let facts: Vec<Fact> = [
+        fact("Title", "title", redact_error(redaction, error.title, private)),
+        fact("Message", "message", redact_error(redaction, error.message, private)),
+    ]
+    if error.code is .Some(code) { facts.push(fact("Code", "code", redact_error(redaction, code, private))) }
+    facts.push(fact("Stage", "stage", redact_error(redaction, error.stage, private)))
+    facts.push(time_fact(error.time))
+    if error.chain is .Some(chain) {
+        facts.push(fact("Error chain", "error_chain", redact_error(redaction, chain, private)))
+    }
+    facts
+}
+
+priv fn time_fact(time: ErrorTime) -> Fact {
+    match time {
+        .Recorded(at) => fact("Occurred at (UTC)", "occurred_at", utc_seconds(at)),
+        .Observed(at) => fact("Observed at (UTC)", "observed_at", utc_seconds(at)),
+    }
+}
+
+priv fn utc_seconds(at: std.time.Timestamp) -> str {
+    std.time.format_civil(std.time.utc(at), "%Y-%m-%dT%H:%M:%SZ")
+}
+
+priv fn runtime_fields(runtime: Option<RuntimeDetails>, redaction: RedactionContext) -> Vec<(str, str)> {
+    let executable = "unavailable"
+    let launch = LaunchKind.Unknown
+    let path_source = "unavailable"
+    let az_path = Option<str>.None
+    if runtime is .Some(r) {
+        executable = r.executable.clone()
+        launch = r.launch
+        path_source = r.path_source.clone()
+        az_path = r.az_path.clone()
+    }
+    let az = match az_path {
+        .Some(path) => redact_path(redaction, path),
+        .None => "not found on the app's PATH",
+    }
+    let fields: Vec<(str, str)> = [
+        ("Executable", redact_path(redaction, executable)),
+        ("Launch", launch_label(launch)),
+        ("PATH source", redact_source(redaction, path_source)),
+        ("Azure CLI", az),
+    ]
+    fields
+}

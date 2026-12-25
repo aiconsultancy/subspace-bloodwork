@@ -1,0 +1,26 @@
+namespace core.diagnostics
+
+/// Launch classification captured by the shell, without spawning a process.
+@derive(Copy, Eq, Show)
+pub enum LaunchKind {
+    Terminal,
+    Desktop,
+    Unknown,
+}
+
+priv fn launch_label(kind: LaunchKind) -> str {
+    match kind {
+        .Terminal => "terminal",
+        .Desktop => "desktop",
+        .Unknown => "unknown",
+    }
+}
+
+/// Named local runtime fields only. There is deliberately no full PATH field.
+/// The values are raw, so it has no `Show`.
+pub struct RuntimeDetails {
+    pub executable: str
+    pub launch: LaunchKind
+    pub path_source: str
+    pub az_path: Option<str> = .None
+}
