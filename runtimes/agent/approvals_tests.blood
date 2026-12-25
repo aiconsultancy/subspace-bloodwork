@@ -1,0 +1,88 @@
+namespace agent
+
+/// Asks on its own task, runs `answer` with the id of the card, and gives back the card's text and the
+/// answer.
+priv fn asked(chat: u64, summary: str, events: EventQueue, answer: str -> ()) -> (str, bool) needs { ChatApprovals, std.tasks.Tasks } {
+    scope {
+        let waiting = fork { (ChatApprovals.ask(tab(chat), summary) ?? false) }
+        let (id, shown) = next_card(events)
+        answer(id)
+        (shown, waiting.join_ok())
+    }
+}
+
+test "mandatory in app approval waits for the exact manual decision" {
+    provide { ChatApprovals.Live, CardApproval, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let events = std.sync.Shared.new(EventQueue.new())
+        defer release_events(.Some(move events))
+        ChatApprovals.attach(events.share())
+        for allow in [false, true] {
+            let (shown, allowed) = scope {
+                let waiting = fork { (agent_tools.Approval.approve_in_app(.Chat { chat: 19 }, "Fixture config diff. A backup will be made.") ?? false) }
+                let (id, shown) = events.with { q => next_card(q) }
+                ChatApprovals.answer("unrelated-request", true)
+                ChatApprovals.answer(id, allow)
+                (shown, waiting.join_ok())
+            }
+            assert shown.contains("backup")
+            assert allowed == allow
+        }
+        // An external client never passes for the app.
+        assert !agent_tools.Approval.approve_in_app(.External, "Fixture config diff.")?
+        assert agent_tools.Approval.approve(.External, "Fixture write")?
+        ChatApprovals.detach()
+    }
+}
+
+test "approval callback waits without blocking command responses" {
+    provide { ChatApprovals.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let events = std.sync.Shared.new(EventQueue.new())
+        defer release_events(.Some(move events))
+        ChatApprovals.attach(events.share())
+        let (shown, allowed) = events.with { q =>
+            asked(3, "Set work item 42 title to reviewed", q, { id =>
+                ChatApprovals.answer(id, true)
+                // A second answer to the same card finds nothing.
+                ChatApprovals.answer(id, false)
+            })
+        }
+        assert shown == "Set work item 42 title to reviewed"
+        assert allowed
+        ChatApprovals.detach()
+    }
+}
+
+test "cancelling one chat leaves another chats request pending" {
+    provide { ChatApprovals.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let events = std.sync.Shared.new(EventQueue.new())
+        defer release_events(.Some(move events))
+        ChatApprovals.attach(events.share())
+        let (one, two) = scope {
+            let first = fork { (ChatApprovals.ask(tab(1), "one") ?? true) }
+            let _ = events.with { q => next_card(q) }
+            let second = fork { (ChatApprovals.ask(tab(2), "two") ?? false) }
+            let (id, _) = events.with { q => next_card(q) }
+            ChatApprovals.cancel(tab(1))
+            let one = first.join_ok()
+            ChatApprovals.answer(id, true)
+            (one, second.join_ok())
+        }
+        assert !one
+        assert two
+        ChatApprovals.detach()
+    }
+}
+
+test "credential like operations are not offered for approval" {
+    provide { ChatApprovals.Live } {
+        let events = std.sync.Shared.new(EventQueue.new())
+        defer release_events(.Some(move events))
+        events.with { q => q.remember_secret(core.Secret.new("opaque-service-credential")) }
+        ChatApprovals.attach(events.share())
+        assert (try ChatApprovals.ask(tab(1), "Post opaque-service-credential as a comment")) is .Err(_)
+        assert events.with { q => q.take().is_empty() }
+        ChatApprovals.detach()
+        // Without a running engine there is no card, so nothing is approved.
+        assert !ChatApprovals.ask(tab(1), "write")?
+    }
+}

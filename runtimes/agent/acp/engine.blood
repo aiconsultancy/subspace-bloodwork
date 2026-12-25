@@ -1,0 +1,515 @@
+/// The ACP engine: the open tabs, their agent processes and the saved chats. It has no task of its own.
+/// Commands, reports and the passing of time go in; events and calls to the services come out.
+namespace agent
+
+/// How long an agent may take to start. `npx` gets an adapter on first use.
+priv const STARTUP_TIMEOUT_NS: u64 = 120_000_000_000
+
+/// What the engine uses.
+priv bundle EngineServices = {
+    AgentProcesses, ChatApprovals, agent_tools.ChatToolServer, std.sys.Fs, std.sys.Clock, std.Log,
+}
+
+priv struct EngineFiles {
+    tabs: str
+    library: str
+    workspace: str
+}
+
+/// A permission request of an agent that is on an approval card.
+@derive(Eq)
+priv struct Card {
+    request_id: str
+    chat: ChatId
+    process: u64
+    ask: PermissionAsk
+    expires: u64
+}
+
+/// A conversation whose process is being replaced. It stays until the new process is ready.
+priv struct Snapshot {
+    saved: Option<str>
+    title: str
+    created_at: str
+    entries: Vec<TranscriptEntry>
+    transcript: Transcript
+    models: ModelOptions
+    position: u64
+}
+
+pub struct Engine {
+    agent: str
+    launch: Launch
+    files: EngineFiles
+    version: str
+    relay: Option<str> = .None
+    library: ChatLibrary = ChatLibrary {}
+    /// In the order of the tabs.
+    chats: Vec<AcpChat> = []
+    recoveries: std.BTreeMap<ChatId, Snapshot> = std.BTreeMap.new()
+    cards: Vec<Card> = []
+    active: ChatId = ChatId { raw: 1 }
+    /// Processes that no task runs yet.
+    started: Vec<u64> = []
+}
+
+priv fn Engine.find(e: Engine, id: ChatId) -> Option<u64> { e.chats.find_index { chat => chat.id == id } }
+
+/// The processes that started since the last call, each for one task that runs it.
+pub fn Engine.take_started(mut e: Engine) -> Vec<u64> { std.mem.take(mut e.started) }
+
+/// When [[Engine.expire]] has something to do.
+pub fn Engine.next_deadline(e: Engine) -> Option<u64> {
+    let next: Option<u64> = .None
+    for chat in e.chats {
+        if !chat.ready { next = earlier(next, chat.started.saturating_add(STARTUP_TIMEOUT_NS)) }
+        if chat.cancel_deadline is .Some(end) { next = earlier(next, end) }
+    }
+    for card in e.cards { next = earlier(next, card.expires) }
+    next
+}
+
+priv fn earlier(known: Option<u64>, other: u64) -> Option<u64> {
+    match known { .Some(at) => .Some(std.num.min(at, other)), .None => .Some(other) }
+}
+
+/// Opens the saved tabs again, or one new chat.
+pub fn Engine.restore(mut e: Engine, preferences: ChatPreferences, events: EventQueue) needs { EngineServices } fails { ChatError } {
+    e.library = read_library(e.files.library)
+    let saved = read_tabs(e.files.tabs)
+    let restored: Vec<RestoredTab> = []
+    for i in 0..std.num.min(saved.sessions.len(), MAX_CHATS) {
+        let chat = ChatId { raw: i + 1 }
+        let session = saved.sessions[i].clone()
+        try {
+            if !is_session_id(session) { fail ChatError.InvalidSession }
+            e.open_chat(chat, .Some(session.clone()), .None)?
+            restored.push(RestoredTab { chat, session })
+        } catch {
+            error => events.push(.Error { message: error.message(e.agent) }),
+        }
+    }
+    if restored.is_empty() {
+        let chat = ChatId { raw: std.num.min(saved.sessions.len(), MAX_CHATS) + 1 }
+        e.open_chat(chat, .None, .Some(preferences.clone()))?
+        restored.push(RestoredTab { chat, session: NEW_CHAT.clone() })
+    }
+    e.active = active_tab(restored.view_of(), saved.active)
+    events.push(.Restore { tabs: restored, active: e.active })
+    e.save_tabs()?
+}
+
+// --- Commands ---
+
+/// Carries out one command. A failure is shown in its chat. When it was a message and no turn runs, it
+/// also ends the turn that the panel started for it.
+pub fn Engine.dispatch(mut e: Engine, command: Command, preferences: ChatPreferences, events: EventQueue) needs { EngineServices } {
+    let result = try e.apply(command, preferences, events)
+    if result is .Err(error) {
+        events.push(failure_event(command_chat(command), error.message(e.agent)))
+        if message_chat(command) is .Some(id) {
+            let runs = e.find(id) is .Some(at) && (e.chats[at].busy || e.chats[at].queued is .Some(_))
+            if !runs { events.push(Event.in_chat(id, .TurnDone)) }
+        }
+    }
+}
+
+/// The chat that a command is for.
+priv fn command_chat(command: Command) -> Option<ChatId> {
+    match command {
+        .Chat { chat, .. } | .OpenChat { chat, .. } => .Some(chat),
+        _ => .None,
+    }
+}
+
+/// The chat that a command sends a message to, which starts a turn.
+priv fn message_chat(command: Command) -> Option<ChatId> {
+    match command {
+        .Chat { chat, command: said } => if said.is_message() { .Some(chat) } else { .None },
+        _ => .None,
+    }
+}
+
+priv fn ChatCommand.is_message(command: ChatCommand) -> bool { command is .Send { .. } | .RunCommand { .. } }
+
+/// A failed command's error, in its chat when it has one.
+priv fn failure_event(chat: Option<ChatId>, move message: str) -> Event {
+    match chat {
+        .Some(id) => Event.in_chat(id, .Error { message }),
+        .None => .Error { message },
+    }
+}
+
+priv fn Engine.apply(mut e: Engine, command: Command, preferences: ChatPreferences, events: EventQueue) needs { EngineServices } fails { ChatError } {
+    match command {
+        .Chat { chat, command: said } => e.chat_command(chat, said, events)?,
+        .OpenChat { chat, session, preferences: requested } => {
+            let chosen: Option<ChatPreferences> = if requested is .None && session is .None { .Some(preferences.clone()) } else { requested.clone() }
+            e.open_requested(chat, session, chosen)?
+        },
+        .Activate { chat } => {
+            if e.find(chat) is .Some(_) {
+                e.active = chat
+                e.save_tabs()?
+            }
+        },
+        .Approve { request_id, allow } => e.answer_card(request_id, allow, events),
+        .ListSessions => e.publish_library(events),
+        .Refresh => if e.find(e.active) is .Some(at) { e.chats[at].publish_models(events) },
+        .RenameSession { session, name } => e.rename_session(session, name, events)?,
+        .DeleteSession { session } => e.delete_session(session, events)?,
+        .ExportSession { session, path } => e.export_session(session, path, events)?,
+        .Shutdown => (),
+    }
+}
+
+priv fn Engine.chat_command(mut e: Engine, id: ChatId, command: ChatCommand, events: EventQueue) needs { EngineServices } fails { ChatError } {
+    if command is .Close {
+        e.close_chat(id)?
+        return
+    }
+    if command is .Abort {
+        e.cancel_chat(id, events)?
+        return
+    }
+    if command.is_message() && e.find(id) is .None && e.recoveries.contains(id) { e.start_replacement(id)? }
+    let .Some(at) = e.find(id) else { fail .NotOpen }
+    if command.is_message() && e.chats[at].recovering && !e.chats[at].ready {
+        if e.chats[at].queued is .Some(_) { fail .StillAnswering }
+        e.chats[at].queued = .Some(command.clone())
+        return
+    }
+    match command {
+        .Send { text, context, images } => e.chats[at].send(text, context.view_of(), images.view_of(), events)?,
+        .RunCommand { name, args } => e.chats[at].send(core.text.trim_end("/$name $args"), [], [], events)?,
+        .SetModel { model, effort } => e.chats[at].set_model(model, effort)?,
+        .Rename { name } => {
+            let chosen = valid_name(name)?
+            e.chats[at].retitle(.Some(chosen), events)
+        },
+        .OpenCanvas { .. } | .CloseCanvas { .. } => fail .NoCanvas,
+        .Abort | .Close => (),
+    }
+    e.active = id
+    e.update_library(id)
+    e.save_tabs()?
+}
+
+// --- Tabs ---
+
+priv fn Engine.open_requested(mut e: Engine, id: ChatId, session: Option<str>, preferences: Option<ChatPreferences>) needs { EngineServices } fails { ChatError } {
+    if e.chats.len() >= MAX_CHATS { fail .TooManyChats }
+    if session is .Some(saved) && !is_session_id(saved) { fail .InvalidSession }
+    e.open_chat(id, session, preferences)?
+    e.active = id
+    e.save_tabs()?
+}
+
+/// Starts a process for the tab `id`, and asks it to initialize.
+priv fn Engine.open_chat(mut e: Engine, id: ChatId, saved: Option<str>, preferences: Option<ChatPreferences>) needs { EngineServices } fails { ChatError } {
+    let process = std.sync.next_unique_id()
+    AgentProcesses.start(process, e.launch, e.files.workspace) catch {
+        StartError { detail } => fail .CannotStart { detail },
+    }
+    e.started.push(process)
+    let title = if saved is .Some(session) && e.library.items.get_cloned(session) is .Some(item) { item.title } else { NEW_CHAT.clone() }
+    let served = agent_tools.ChatToolServer.is_available()
+    let chat = AcpChat {
+        id,
+        process,
+        agent: e.agent.clone(),
+        directory: e.files.workspace.clone(),
+        version: e.version.clone(),
+        relay: e.relay.clone(),
+        servers: list([]),
+        context: if served { .Some(agent_tools.ChatToolServer.instructions()) } else { .None },
+        saved: saved.clone(),
+        title,
+        created_at: std.time.format_rfc3339(std.sys.Clock.wall()),
+        started: std.sys.Clock.now(),
+        preferred_model: match preferences { .Some(chosen) => chosen.model.clone(), .None => .None },
+    }
+    let asked = try chat.request(.Initialize, "initialize", initialize_params(e.version))
+    if asked is .Err(error) {
+        AgentProcesses.stop(process, true)
+        fail error
+    }
+    if e.find(id) is .Some(at) { e.retire(at, true) }
+    e.chats.push(chat)
+}
+
+/// Takes a chat off the tabs, and stops its process and its tools.
+priv fn Engine.retire(mut e: Engine, at: u64, now: bool) needs { AgentProcesses, agent_tools.ChatToolServer } {
+    let chat = e.chats.remove(at) catch { std.NotFound { .. } => return }
+    if chat.lease is .Some(lease) { agent_tools.ChatToolServer.close(lease) }
+    AgentProcesses.stop(chat.process, now)
+}
+
+priv fn Engine.close_chat(mut e: Engine, id: ChatId) needs { EngineServices } fails { ChatError } {
+    let _ = e.recoveries.remove(id)
+    if e.find(id) is .Some(at) {
+        let _ = e.drop_cards(id)
+        e.retire(at, false)
+    }
+    if e.active == id && !e.chats.is_empty() { e.active = e.chats[e.chats.len() - 1].id }
+    e.save_tabs()?
+}
+
+priv fn Engine.save_tabs(e: Engine) needs { std.sys.Fs } fails { ChatError } {
+    let tabs = SavedTabs {}
+    for chat in e.chats {
+        if chat.session is .Some(session) {
+            tabs.sessions.push(session.clone())
+            if chat.id == e.active { tabs.active = .Some(session.clone()) }
+        }
+    }
+    save_tabs(e.files.tabs, tabs)?
+}
+
+// --- Reports of the processes ---
+
+/// Handles one report. A report of a process that no chat has any more changes nothing.
+pub fn Engine.receive(mut e: Engine, report: ProcessReport, events: EventQueue) needs { EngineServices } {
+    let process = match report { .Record { process, .. } => process, .Exited { process, .. } => process }
+    let .Some(at) = e.chats.find_index({ chat => chat.process == process }) else { return }
+    let id = e.chats[at].id
+    match report {
+        .Exited { reason, .. } => e.process_ended(id, reason.message(e.agent), events),
+        .Record { record, .. } => {
+            let result = try e.chats[at].receive(record, events)
+            match result {
+                .Ok(ask) => {
+                    if ask is .Some(wanted) { e.show_card(at, wanted, events) }
+                    e.settle(id, events)
+                    e.update_library(id)
+                },
+                .Err(error) => e.report_failure(id, error, events),
+            }
+        },
+    }
+}
+
+/// A chat that is not ready cannot go on after a failure; one that is ready shows it.
+priv fn Engine.report_failure(mut e: Engine, id: ChatId, error: ChatError, events: EventQueue) needs { EngineServices } {
+    let message = error.message(e.agent)
+    if e.find(id) is .Some(at) && !e.chats[at].ready {
+        e.process_ended(id, message, events)
+    } else {
+        events.push(Event.in_chat(id, .Error { message }))
+    }
+}
+
+/// Once a replacement is ready, its snapshot is not needed, and the message that waited goes out.
+priv fn Engine.settle(mut e: Engine, id: ChatId, events: EventQueue) needs { EngineServices } {
+    let .Some(at) = e.find(id) else { return }
+    if !e.chats[at].ready { return }
+    let _ = e.recoveries.remove(id)
+    let waited = e.chats[at].queued.clone()
+    e.chats[at].queued = .None
+    if waited is .Some(command) { e.dispatch(.Chat { chat: id, command }, ChatPreferences {}, events) }
+}
+
+priv fn Engine.process_ended(mut e: Engine, id: ChatId, message: str, events: EventQueue) needs { EngineServices } {
+    let _ = e.drop_cards(id)
+    let .Some(at) = e.find(id) else { return }
+    if e.chats[at].cancel_deadline is .Some(_) {
+        e.recover_or_report(id, events)
+        return
+    }
+    if e.recoveries.contains(id) {
+        let waited = e.chats[at].queued is .Some(_)
+        e.retire(at, true)
+        events.push(Event.in_chat(id, .Error { message: (ChatError.CannotRestart { detail: message.clone() }).message(e.agent) }))
+        if waited { events.push(Event.in_chat(id, .TurnDone)) }
+        return
+    }
+    e.retire(at, false)
+    events.push(Event.in_chat(id, .Error { message: message.clone() }))
+    events.push(Event.in_chat(id, .TurnDone))
+    // The chat already shows why it ended. A tab that is still saved opens again after a restart.
+    let _ = try e.save_tabs()
+}
+
+// --- Approval cards ---
+
+/// Shows a permission request on the card of its chat. Credential-like text and too many cards are a
+/// refusal without a card.
+priv fn Engine.show_card(mut e: Engine, at: u64, ask: PermissionAsk, events: EventQueue) needs { EngineServices } {
+    let chat = e.chats[at].id
+    if events.has_secret(ask.summary) || e.cards.len() >= APPROVAL_LIMIT {
+        e.reply_to_card(chat, e.chats[at].process, ask, false, events)
+        return
+    }
+    let request_id = "acp-${std.sync.next_unique_id()}"
+    e.cards.push(Card {
+        request_id: request_id.clone(),
+        chat,
+        process: e.chats[at].process,
+        ask: ask.clone(),
+        expires: std.sys.Clock.now().saturating_add(APPROVAL_TIMEOUT_NS),
+    })
+    events.push(Event.in_chat(chat, .Approval { request_id, summary: ask.summary.clone() }))
+}
+
+/// The person's answer, to a request of an agent or to a tool call of the app.
+priv fn Engine.answer_card(mut e: Engine, request_id: str, allow: bool, events: EventQueue) needs { EngineServices } {
+    let .Some(at) = e.cards.find_index({ card => card.request_id == request_id }) else {
+        ChatApprovals.answer(request_id, allow)
+        return
+    }
+    let card = e.cards.remove(at) catch { std.NotFound { .. } => return }
+    e.reply_to_card(card.chat, card.process, card.ask, allow, events)
+}
+
+/// Replies to the process that asked, and not to one that replaced it.
+pub fn Engine.reply_to_card(mut e: Engine, chat: ChatId, process: u64, ask: PermissionAsk, allow: bool, events: EventQueue) needs { EngineServices } {
+    let .Some(at) = e.chats.find_index({ open => open.process == process }) else { return }
+    let replied = try e.chats[at].answer_permission(ask, allow)
+    if replied is .Err(error) { e.report_failure(chat, error, events) }
+}
+
+/// Takes the cards of one chat away, and refuses the tool calls that wait for it.
+priv fn Engine.drop_cards(mut e: Engine, id: ChatId) -> Vec<Card> needs { ChatApprovals } {
+    ChatApprovals.cancel(id)
+    let dropped: Vec<Card> = [card.clone() for card in e.cards if card.chat == id]
+    e.cards.retain { card => card.chat != id }
+    dropped
+}
+
+// --- Stop and recovery ---
+
+priv fn Engine.cancel_chat(mut e: Engine, id: ChatId, events: EventQueue) needs { EngineServices } fails { ChatError } {
+    let dropped = e.drop_cards(id)
+    let .Some(at) = e.find(id) else {
+        if !e.recoveries.contains(id) { fail .NotOpen }
+        events.push(Event.in_chat(id, .TurnDone))
+        return
+    }
+    let waited = e.chats[at].queued is .Some(_)
+    e.chats[at].queued = .None
+    if waited || !e.chats[at].busy { events.push(Event.in_chat(id, .TurnDone)) }
+    if (try e.chats[at].cancel()) is .Err(_) {
+        e.recover_cancelled(id, events)?
+        return
+    }
+    // A request outside a turn has no reply yet.
+    for card in dropped { e.reply_to_card(id, card.process, card.ask, false, events) }
+}
+
+/// Ends the turn here, and replaces the process that did not stop.
+priv fn Engine.recover_cancelled(mut e: Engine, id: ChatId, events: EventQueue) needs { EngineServices } fails { ChatError } {
+    let _ = e.drop_cards(id)
+    let .Some(at) = e.find(id) else { return }
+    e.chats[at].end_turn(.Ok(object([("stopReason", string("cancelled"))])), events)
+    let snapshot = e.chats[at].snapshot(at)
+    e.recoveries.insert(id, snapshot)
+    e.retire(at, true)
+    e.start_replacement(id)?
+}
+
+priv fn Engine.recover_or_report(mut e: Engine, id: ChatId, events: EventQueue) needs { EngineServices } {
+    let result = try e.recover_cancelled(id, events)
+    if result is .Err(error) { events.push(Event.in_chat(id, .Error { message: error.message(e.agent) })) }
+}
+
+priv fn AcpChat.snapshot(c: AcpChat, position: u64) -> Snapshot {
+    let transcript = c.transcript.clone()
+    transcript.restart()
+    Snapshot {
+        saved: if c.capabilities.load_session { c.session.clone() } else { .None },
+        title: c.title.clone(),
+        created_at: c.created_at.clone(),
+        entries: c.entries.clone(),
+        transcript,
+        models: c.models.clone(),
+        position,
+    }
+}
+
+/// Starts a new process for a conversation, at its place in the tabs. The snapshot stays until the
+/// process is ready, so a later message can try again.
+priv fn Engine.start_replacement(mut e: Engine, id: ChatId) needs { EngineServices } fails { ChatError } {
+    let .Some(snapshot) = e.recoveries.get_cloned(id) else { return }
+    e.open_chat(id, snapshot.saved, .None) catch { error => fail .CannotRestart { detail: error.message(e.agent) } }
+    let chat = e.chats.pop() catch { std.NotFound { .. } => return }
+    chat.recovering = true
+    chat.title = snapshot.title.clone()
+    chat.created_at = snapshot.created_at.clone()
+    chat.entries = snapshot.entries.clone()
+    chat.transcript = snapshot.transcript.clone()
+    chat.preferred_model = snapshot.models.current.clone()
+    chat.preferred_effort = snapshot.models.effort.clone()
+    e.chats.insert(std.num.min(snapshot.position, e.chats.len()), chat) catch { std.NotFound { .. } => return }
+}
+
+/// Ends what took too long: a start, a stop, and a card without an answer.
+pub fn Engine.expire(mut e: Engine, events: EventQueue) needs { EngineServices } {
+    let now = std.sys.Clock.now()
+    let late: Vec<ChatId> = [chat.id for chat in e.chats if !chat.ready && now > chat.started.saturating_add(STARTUP_TIMEOUT_NS)]
+    for id in late { e.process_ended(id, "${e.agent} did not start within two minutes.", events) }
+    let unstopped: Vec<ChatId> = [chat.id for chat in e.chats if chat.cancel_deadline is .Some(end) && end <= now]
+    for id in unstopped { e.recover_or_report(id, events) }
+    let unanswered: Vec<Card> = [card.clone() for card in e.cards if card.expires <= now]
+    e.cards.retain { card => card.expires > now }
+    for card in unanswered { e.reply_to_card(card.chat, card.process, card.ask, false, events) }
+}
+
+/// Stops every process, and refuses every call that waits.
+pub fn Engine.shutdown(mut e: Engine) needs { EngineServices } {
+    ChatApprovals.detach()
+    e.cards = []
+    while !e.chats.is_empty() { e.retire(e.chats.len() - 1, false) }
+}
+
+// --- Saved chats ---
+
+/// Keeps the chat's title and time. The file is written when the title changes.
+priv fn Engine.update_library(mut e: Engine, id: ChatId) needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(at) = e.find(id) else { return }
+    let .Some(session) = e.chats[at].session.clone() else { return }
+    let title = e.chats[at].title.clone()
+    let changed = !(e.library.items.get_cloned(session) is .Some(known) && known.title == title)
+    e.library.items.insert(session, LibraryItem {
+        title,
+        path: "",
+        modified_at: std.time.format_rfc3339(std.sys.Clock.wall()),
+        created_at: e.chats[at].created_at.clone(),
+    })
+    // The next change writes the file again; the chat goes on without it.
+    if changed { let _ = try save_library(e.files.library, e.library) }
+}
+
+priv fn Engine.publish_library(e: Engine, events: EventQueue) needs { std.sys.Clock } {
+    events.push(.Sessions { sessions: e.library.summaries(std.sys.Clock.wall()) })
+}
+
+priv fn Engine.find_session(e: Engine, session: str) -> Option<u64> {
+    e.chats.find_index { chat => chat.session == .Some(session.clone()) }
+}
+
+priv fn Engine.rename_session(mut e: Engine, session: str, name: str, events: EventQueue) needs { EngineServices } fails { ChatError } {
+    if !is_session_id(session) { fail .InvalidSession }
+    let chosen = valid_name(name)?
+    if e.find_session(session) is .Some(at) { e.chats[at].retitle(.Some(chosen.clone()), events) }
+    let .Some(item) = e.library.items.get_cloned(session) else { fail .NotInLibrary }
+    e.library.items.insert(session.clone(), LibraryItem { title: chosen, ..item })
+    save_library(e.files.library, e.library)?
+    e.publish_library(events)
+}
+
+priv fn Engine.delete_session(mut e: Engine, session: str, events: EventQueue) needs { EngineServices } fails { ChatError } {
+    if !is_session_id(session) { fail .InvalidSession }
+    if e.find_session(session) is .Some(at) { e.close_chat(e.chats[at].id)? }
+    if e.library.items.remove(session.clone()) is .None { fail .NotInLibrary }
+    save_library(e.files.library, e.library)?
+    e.publish_library(events)
+}
+
+/// Writes the transcript of an open chat. The history of a closed chat is with the agent.
+priv fn Engine.export_session(e: Engine, session: str, path: str, events: EventQueue) needs { EngineServices } fails { ChatError } {
+    if !is_session_id(session) { fail .InvalidSession }
+    let .Some(at) = e.find_session(session) else { fail .NotExportable }
+    let text = markdown_of(e.chats[at].title, e.chats[at].entries.view_of(), e.agent)
+    try { core.state.write_atomic(path, text)? } catch { _ => fail .Storage { what: .Export } }
+    events.push(.Notice { message: "Exported the chat to $path." })
+}

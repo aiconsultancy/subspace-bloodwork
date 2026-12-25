@@ -1,0 +1,90 @@
+/// The agent processes. Each one has a number that is never used again, so output of a process that was
+/// replaced does not reach its successor.
+namespace agent
+
+/// The largest record on one line, in both directions.
+priv const RECORD_LIMIT: u64 = 1_048_576
+/// How much of an agent's diagnostics is kept.
+priv const DIAGNOSTICS_LIMIT: u64 = 16_384
+/// How long a write may wait for an agent that does not read.
+priv const WRITE_TIMEOUT_NS: u64 = 30_000_000_000
+/// How long an agent may take to end after its input closed.
+priv const STOP_TIMEOUT_NS: u64 = 3_000_000_000
+// greybeard: a task that waits for output looks for lines to write this often, so an idle chat wakes 50
+// times a second. Use a wait on both pipes when `std` gives access to their descriptors.
+priv const POLL_NS: u64 = 20_000_000
+
+/// Why an agent's output ended.
+@derive(Eq)
+pub enum ExitReason {
+    /// The process ended. `diagnostics` is the end of what it wrote on standard error.
+    Ended { diagnostics: str }
+    LongRecord
+    InvalidRecord
+    StoppedReading
+}
+
+pub fn ExitReason.message(reason: ExitReason, agent: str) -> str {
+    match reason {
+        .Ended { diagnostics } => if diagnostics.is_empty() {
+            "$agent exited unexpectedly. Restart Subspace to reconnect."
+        } else {
+            "$agent exited unexpectedly: $diagnostics"
+        },
+        .LongRecord => "$agent emitted an RPC record larger than 1 MiB.",
+        .InvalidRecord => "$agent emitted invalid JSON RPC output.",
+        .StoppedReading => "$agent stopped reading its input.",
+    }
+}
+
+/// What the task of one process reports to the engine.
+@derive(Eq)
+pub enum ProcessReport {
+    Record { process: u64, record: std.json.Value }
+    Exited { process: u64, reason: ExitReason }
+}
+
+pub struct StartError {
+    pub detail: str
+}
+
+pub shareable service AgentProcesses {
+    /// Starts a program. Its output is read only while [[AgentProcesses.run]] runs for it.
+    fn start(process: u64, launch: Launch, directory: str) fails { StartError }
+    /// Runs `process` to its end on the calling task: writes the lines sent to it, and reports each
+    /// record. It reports nothing after [[AgentProcesses.stop]].
+    fn run(process: u64, reports: std.sync.Channel<ProcessReport>)
+    /// Queues one record. False when the process is gone.
+    fn send(process: u64, line: str) -> bool
+    /// Closes the input of the process, and kills it when it does not end by itself. `now` kills it at
+    /// once.
+    fn stop(process: u64, now: bool)
+}
+
+/// Splits output into records.
+pub struct RecordReader {
+    pending: std.bytes.Bytes
+}
+
+/// The records that `chunk` completes, and the reason when the output cannot be read any more.
+pub fn RecordReader.feed(mut r: RecordReader, chunk: [u8]) -> (Vec<std.json.Value>, Option<ExitReason>) {
+    let records: Vec<std.json.Value> = []
+    r.pending.push_bytes(chunk)
+    let bytes = r.pending.view_of().to_vec()
+    let start: u64 = 0
+    while true {
+        let end = std.bytes.find_byte(bytes, start, bytes.len(), '\n')
+        if end >= bytes.len() { break }
+        let line: [u8] = bytes[start..end]
+        start = end + 1
+        if line.len > RECORD_LIMIT { return (records, .Some(.LongRecord)) }
+        if line.all({ b => std.text.is_ascii_space(b) }) { continue }
+        match try std.json.Value.parse_bytes(line) {
+            .Ok(record) => records.push(record),
+            .Err(_) => return (records, .Some(.InvalidRecord)),
+        }
+    }
+    r.pending.clear()
+    r.pending.push_bytes(bytes[start..])
+    (records, if r.pending.len() > RECORD_LIMIT { .Some(.LongRecord) } else { .None })
+}

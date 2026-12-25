@@ -1,0 +1,37 @@
+/// Subspace's context for an agent: the boards and tools that its MCP server serves. An agent with
+/// `sessionCapabilities.systemPrompt` gets it in its system prompt; any other agent gets it one time, as a
+/// marked block before the first prompt of a new session.
+namespace agent
+
+priv const CONTEXT_OPEN: str = "<subspace-context>"
+priv const CONTEXT_CLOSE: str = "</subspace-context>"
+priv const CONTEXT_PREAMBLE: str = "Context from Subspace, the app hosting this chat. It is not part of the user's message."
+
+priv fn text_block(text: str) -> std.json.Value { object([("type", string("text")), ("text", string(text))]) }
+
+/// The `systemPrompt` of a session request, in append mode.
+priv fn context_system_prompt(text: str) -> std.json.Value {
+    object([("mode", string("append")), ("content", list([text_block(text)]))])
+}
+
+/// The block that leads a session's first prompt.
+priv fn context_block(text: str) -> std.json.Value {
+    text_block("$CONTEXT_OPEN\n$CONTEXT_PREAMBLE\n\n$text\n$CONTEXT_CLOSE")
+}
+
+/// A replayed message without the context block that led it.
+priv fn without_context(text: str) -> str {
+    if !text.starts_with(CONTEXT_OPEN) { return text.clone() }
+    let end = (try text.find(CONTEXT_CLOSE)).ok() ?? return text.clone()
+    let rest = text[end + CONTEXT_CLOSE.len()..].clone()
+    for (at, c) in rest.char_indices() {
+        if !std.text.is_whitespace(c) { return rest[at..].clone() }
+    }
+    ""
+}
+
+/// Records the context that an agent received. It has board ids, tool names and rules, never a secret.
+priv fn log_context(chat: ChatId, delivery: str, text: str) needs { std.Log } {
+    std.Log.log(.Debug, "agent", "acp session context sent",
+        [.Uint("chat", chat.raw), .Str("delivery", delivery), .Str("context", text)])
+}

@@ -1,0 +1,175 @@
+/// `session/update` notifications as transcript rows. Streamed text goes out as deltas, and is confirmed as
+/// one row when the next kind of update starts, so a confirmed row is where its stream was.
+namespace agent
+
+priv const TITLE_WIDTH: u64 = 120
+
+/// What one update changes in the panel.
+@derive(Eq)
+priv enum Output {
+    Delta { kind: EntryKind, text: str }
+    Row { row: TranscriptEntry }
+}
+
+/// The text that streams into one row.
+@derive(Eq)
+priv struct Segment {
+    id: str
+    kind: EntryKind
+    message: Option<str>
+    text: str
+}
+
+/// One chat's rows, built from its updates. Row ids are unique in the chat.
+pub struct Transcript {
+    rows: u64 = 0
+    generation: u64 = 0
+    open: Option<Segment> = .None
+    tools: std.BTreeMap<str, ToolCall> = std.BTreeMap.new()
+    plan: Option<str> = .None
+}
+
+/// A replacement process may use the tool ids again; the rows that are there keep theirs.
+pub fn Transcript.restart(mut t: Transcript) {
+    t.generation += 1
+    t.tools = std.BTreeMap.new()
+    t.plan = .None
+}
+
+/// Applies one update. The user's text counts only in a replay; a live turn shows the message that
+/// Subspace sent.
+pub fn Transcript.apply(mut t: Transcript, update: std.json.Value, replay: bool) -> Vec<Output> {
+    match text_at(update, ["sessionUpdate"]) ?? "" {
+        "agent_message_chunk" => t.add_chunk(.Assistant, update),
+        "agent_thought_chunk" => t.add_chunk(.Thinking, update),
+        "user_message_chunk" => if replay { t.add_chunk(.User, update) } else { [] },
+        "tool_call" => t.add_tool(update, true),
+        "tool_call_update" => t.add_tool(update, false),
+        "plan" => t.add_plan(update),
+        _ => [],
+    }
+}
+
+/// The message that Subspace sent, as its own row.
+pub fn Transcript.user(mut t: Transcript, text: str) -> Vec<Output> {
+    let out = t.confirm()
+    out.push(.Row { row: TranscriptEntry { id: t.next_row("user"), entry: .User { text: text.clone() } } })
+    out
+}
+
+/// Ends a turn: confirms the open text and, when the turn was stopped, marks the calls that did not
+/// finish.
+pub fn Transcript.finish(mut t: Transcript, stopped: bool) -> Vec<Output> {
+    let out = t.confirm()
+    t.plan = .None
+    if stopped {
+        for (id, call) in t.tools.entries_cloned() {
+            if !(call.status is .Running) { continue }
+            let ended = ToolCall { status: .Aborted, ..call.clone() }
+            out.push(t.tool_row(ended))
+            t.tools.insert(id.clone(), ended)
+        }
+    }
+    out
+}
+
+priv fn Transcript.next_row(mut t: Transcript, kind: str) -> str {
+    t.rows += 1
+    "acp:${t.rows}:$kind"
+}
+
+priv fn Transcript.add_chunk(mut t: Transcript, kind: EntryKind, update: std.json.Value) -> Vec<Output> {
+    if text_at(update, ["content", "type"]) != .Some("text") { return [] }
+    let .Some(sent) = text_at(update, ["content", "text"]) else { return [] }
+    // A replayed message shows what the person wrote, without the context that Subspace put before it.
+    let text = if kind is .User { without_context(sent) } else { sent }
+    if kind is .User && text.is_empty() { return [] }
+    let message = text_at(update, ["messageId"])
+    let continues = t.open is .Some(open) && open.kind == kind && open.message == message
+    let out = if continues { [] } else { t.confirm() }
+    let before = match t.open {
+        .Some(open) => open.clone(),
+        .None => Segment { id: t.next_row("text"), kind, message, text: "" },
+    }
+    t.open = .Some(Segment { text: "${before.text}$text", ..before })
+    out.push(.Delta { kind, text })
+    out
+}
+
+/// Confirms the streamed row, if one is open.
+priv fn Transcript.confirm(mut t: Transcript) -> Vec<Output> {
+    let .Some(open) = t.open.clone() else { return [] }
+    t.open = .None
+    let entry: Entry = match open.kind {
+        .User => .User { text: open.text.clone() },
+        .Thinking => .Thinking { text: open.text.clone() },
+        .Assistant | .Tool | .Info => .Assistant { text: open.text.clone() },
+    }
+    [.Row { row: TranscriptEntry { id: open.id.clone(), entry } }]
+}
+
+/// A `tool_call` sets every field; a `tool_call_update` changes the fields that it has, and its content
+/// replaces the earlier content.
+priv fn Transcript.add_tool(mut t: Transcript, update: std.json.Value, started: bool) -> Vec<Output> {
+    let .Some(id) = text_at(update, ["toolCallId"]) else { return [] }
+    let out = t.confirm()
+    let unknown = ToolCall { call_id: id.clone(), title: "Tool", detail: "", status: .Running, result: "" }
+    let call = t.tools.get_cloned(id.clone()) ?? unknown
+    let title = text_at(update, ["title"]) ?? text_at(update, ["name"]) ?? text_at(update, ["kind"]) ?? ""
+    if !core.text.trim(title).is_empty() { call.title = one_line(title, TITLE_WIDTH) }
+    let input = at_path(update, ["rawInput"])
+    if started || input is .Some(_) { call.detail = argument_summary(input ?? std.json.Value.Null) }
+    if text_at(update, ["status"]) is .Some(status) {
+        call.status = match status { "completed" => .Done, "failed" => .Failed, _ => .Running }
+    }
+    if at_path(update, ["content"]) is .Some(content) && content.is_array() {
+        call.result = tool_content(items_at(update, ["content"]).view_of())
+    }
+    out.push(t.tool_row(call))
+    t.tools.insert(id, call)
+    out
+}
+
+priv fn Transcript.tool_row(t: Transcript, call: ToolCall) -> Output {
+    .Row { row: TranscriptEntry { id: "tool:${t.generation}:${call.call_id}", entry: .Tool { call: call.clone() } } }
+}
+
+/// The readable part of a call's content: its text, and a line for each diff or terminal.
+priv fn tool_content(content: [std.json.Value]) -> str {
+    let parts: Vec<str> = []
+    for item in content {
+        match text_at(item, ["type"]) ?? "" {
+            "content" => if text_at(item, ["content", "text"]) is .Some(text) { parts.push(text) },
+            "diff" => parts.push("Edited ${text_at(item, ["path"]) ?? "a file"}"),
+            "terminal" => parts.push("Ran a command in the agent's terminal."),
+            _ => (),
+        }
+    }
+    std.text.join(parts, "\n")
+}
+
+priv fn Transcript.add_plan(mut t: Transcript, update: std.json.Value) -> Vec<Output> {
+    let out = t.confirm()
+    let known = t.plan.clone()
+    let id = match known { .Some(plan) => plan.clone(), .None => t.next_row("plan") }
+    t.plan = .Some(id.clone())
+    let lines: Vec<str> = ["Plan"]
+    for entry in items_at(update, ["entries"]) {
+        let mark = match text_at(entry, ["status"]) ?? "" { "completed" => "✓", "in_progress" => "→", _ => "·" }
+        lines.push("$mark ${text_at(entry, ["content"]) ?? ""}")
+    }
+    out.push(.Row { row: TranscriptEntry { id, entry: .Info { text: std.text.join(lines, "\n") } } })
+    out
+}
+
+/// Puts confirmed rows into a transcript. A later row replaces the one with its id.
+priv fn fold_rows(mut rows: Vec<TranscriptEntry>, outputs: [Output]) {
+    for output in outputs {
+        if output is .Row { row } {
+            match rows.find_index({ known => known.id == row.id }) {
+                .Some(at) => rows[at] = row.clone(),
+                .None => rows.push(row.clone()),
+            }
+        }
+    }
+}

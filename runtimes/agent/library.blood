@@ -1,0 +1,73 @@
+/// What a restart needs: the open tabs, and the titles of the saved chats.
+namespace agent
+
+/// The sessions of the open tabs in order, and the active one.
+@derive(Eq, std.Json)
+priv struct SavedTabs {
+    sessions: Vec<str> = []
+    active: Option<str> = .None
+}
+
+/// The tabs in `path`, or none when the file is missing or damaged.
+priv fn read_tabs(path: str) -> SavedTabs needs { std.sys.Fs } {
+    let .Some(text) = file_text(path) else { return SavedTabs {} }
+    (try std.json.decode<SavedTabs>(text)).ok() ?? SavedTabs {}
+}
+
+priv fn save_tabs(path: str, tabs: SavedTabs) needs { std.sys.Fs } fails { ChatError } {
+    try { core.state.write_atomic(path, std.json.encode(tabs))? } catch { _ => fail .Storage { what: .Tabs } }
+}
+
+/// The active tab among `restored`: the saved one, else the first.
+priv fn active_tab(restored: [RestoredTab], saved: Option<str>) -> ChatId {
+    if saved is .Some(active) {
+        for tab in restored {
+            if tab.session == active { return tab.chat }
+        }
+    }
+    if restored.is_empty() { ChatId { raw: 1 } } else { restored[0].chat }
+}
+
+/// One saved chat. `path` is empty: an ACP agent keeps the session itself.
+@derive(Eq, std.Json)
+priv struct LibraryItem {
+    title: str
+    path: str
+    modified_at: str
+    created_at: str
+}
+
+/// The saved chats by session id.
+@derive(std.Json)
+pub struct ChatLibrary {
+    items: Map<str, LibraryItem> = Map.new()
+}
+
+pub fn ChatLibrary.summaries(library: ChatLibrary, now: std.time.Timestamp) -> Vec<agent_model.SessionSummary> {
+    let out: Vec<agent_model.SessionSummary> = []
+    library.items.for_each { id, item =>
+        out.push(agent_model.SessionSummary {
+            id: id.clone(),
+            title: item.title.clone(),
+            modified: relative_time(item.modified_at, now),
+            modified_at: item.modified_at.clone(),
+            created_at: item.created_at.clone(),
+        })
+    }
+    out.sort_by { a, b => std.text.cmp(b.modified_at, a.modified_at) }
+    out
+}
+
+priv fn read_library(path: str) -> ChatLibrary needs { std.sys.Fs } {
+    let .Some(text) = file_text(path) else { return ChatLibrary {} }
+    (try std.json.decode<ChatLibrary>(text)).ok() ?? ChatLibrary {}
+}
+
+priv fn save_library(path: str, library: ChatLibrary) needs { std.sys.Fs } fails { ChatError } {
+    try { core.state.write_atomic(path, std.json.encode(library))? } catch { _ => fail .Storage { what: .Library } }
+}
+
+priv fn file_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    let text: Option<str> = try std.sys.Fs.read_text(path)
+    text
+}

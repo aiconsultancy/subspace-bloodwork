@@ -1,0 +1,42 @@
+/// One-line summaries of a tool call's arguments and title.
+namespace agent
+
+/// The longest argument summary that a tool row shows.
+priv const DETAIL_LIMIT: u64 = 120
+
+/// The `action` value alone, then every other single value as `key=value`, in the order that the agent
+/// sent them: `{"action":"github_search","query":"is:open"}` reads as `github_search query=is:open`.
+/// Objects and lists are left out.
+priv fn argument_summary(arguments: std.json.Value) -> str {
+    let .Object { keys, values } = arguments else { return "" }
+    let parts: Vec<str> = []
+    if arguments.get_view("action") is .Some(action) {
+        if scalar(action) is .Some(text) { parts.push(text) }
+    }
+    for i in 0..keys.len() {
+        if keys.get(i) == "action" { continue }
+        if scalar(values.get(i)) is .Some(text) { parts.push("${keys.get(i)}=$text") }
+    }
+    shortened(std.text.join(parts, " "), DETAIL_LIMIT)
+}
+
+priv fn scalar(value: std.json.Value) -> Option<str> {
+    match value {
+        .Str { value: text } => .Some(text.clone()),
+        .Number { value: number } => .Some(number.text.clone()),
+        .Bool { value: flag } => .Some(if flag { "true" } else { "false" }),
+        .Null | .List { .. } | .Object { .. } => .None,
+    }
+}
+
+/// One line of at most `limit` characters, with an ellipsis when it is cut.
+priv fn one_line(text: str, limit: u64) -> str { shortened(std.text.join(words(text), " "), limit) }
+
+priv fn shortened(text: str, limit: u64) -> str {
+    let count: u64 = 0
+    for (at, _) in text.char_indices() {
+        if count == limit { return "${text[0..at]}…" }
+        count += 1
+    }
+    text.clone()
+}

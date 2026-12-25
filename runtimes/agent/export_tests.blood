@@ -1,0 +1,57 @@
+namespace agent
+
+priv fn row(id: str, entry: Entry) -> TranscriptEntry { TranscriptEntry { id: id.clone(), entry: entry.clone() } }
+
+priv fn call(title: str, detail: str, status: ToolStatus) -> ToolCall {
+    ToolCall { call_id: "c1", title: title.clone(), detail: detail.clone(), status, result: "3 risks" }
+}
+
+test "an export reads as the conversation did" {
+    let rows: Vec<TranscriptEntry> = [
+        row("1", .User { text: "Check the risks" }),
+        row("2", .Thinking { text: "reasoning" }),
+        row("3", .Tool { call: call("Read services", "github_search query=is:open", .Done) }),
+        row("4", .Assistant { text: "Three risks need attention." }),
+        row("5", .Info { text: "The skill command finished." }),
+    ]
+    let text = markdown_of("Release risks", rows.view_of(), "OpenCode")
+    assert text.starts_with("# Release risks\n")
+    assert text.contains("## You\n\nCheck the risks\n")
+    assert text.contains("## OpenCode\n\nThree risks need attention.\n")
+    assert text.contains("_Thought_")
+    assert text.contains("- `Read services` github_search query=is:open")
+    assert text.contains("> The skill command finished.")
+    // Neither the thought nor the result of a tool is in the export.
+    assert !text.contains("reasoning")
+    assert !text.contains("3 risks")
+}
+
+test "attached references are folded to their labels" {
+    let message = "Review this${ATTACHMENT_MARKER}GH: octo/app#12\nState: Open"
+    let text = markdown_of("Review", [row("1", .User { text: message })], "OpenCode")
+    assert text.contains("Review this")
+    assert text.contains("_Attached: GH: octo/app#12_")
+    assert !text.contains("State: Open")
+}
+
+test "an export file name is safe on every platform" {
+    assert export_file_name("Release risks") == "Release risks.md"
+    assert export_file_name("a/b:c*d?") == "a-b-c-d-.md"
+    assert export_file_name("   ") == "chat.md"
+    assert export_file_name("..") == "chat.md"
+}
+
+test "an export file name drops the display ellipsis" {
+    assert export_file_name("give me a change log style list of the…") == "give me a change log style list of the.md"
+    assert export_file_name("…") == "chat.md"
+}
+
+test "a tool line says each thing once" {
+    assert tool_line(call("Read services", "github_search", .Done)) == "`Read services` github_search"
+    assert tool_line(call("SELECT 1", "query=SELECT 1", .Done)) == "`SELECT 1`"
+    assert tool_line(call("Read services", "", .Aborted)) == "`Read services` (did not finish)"
+}
+
+test "an empty chat still exports its name" {
+    assert markdown_of("New chat", [], "OpenCode") == "# New chat\n"
+}

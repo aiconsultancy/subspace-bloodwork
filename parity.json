@@ -136,9 +136,9 @@
       "package": "agent",
       "rust_lines": 20399,
       "rust_tests": 245,
-      "ported_tests": 9,
+      "ported_tests": 87,
       "status": "partial",
-      "note": "Ported: the interface between the chat panel and the engine. The ACP engine is not. Active for the ACP engine. Deferred, and still counted here: the Copilot engine and its SDK, an off-by-default build feature: 39 whole files (7435 lines, 103 tests), and 11 tests in shared files. Also deferred: the Pi engine, which can come later through an ACP shim: 10 whole files (2602 lines, 28 tests), and 2 tests in runtime.rs. ACP needs library.rs, protocol.rs and fixture_tests.rs from the pi folder. Also deferred: native canvases, which only Copilot can open: canvas.rs and the canvas folder, 6 whole files (780 lines, 9 tests)."
+      "note": "Ported: the ACP engine and the interface between the chat panel and the engine. Deferred, and still counted here: the Copilot engine and its SDK, an off-by-default build feature: 39 whole files (7435 lines), and parts of shared files, with 119 tests. Also deferred: the Pi engine, which can come later through an ACP shim: 10 whole files (2602 lines, 28 tests), and 2 tests in runtime.rs. The parts of library.rs, protocol.rs and fixture_tests.rs in the pi folder that ACP uses are ported. Also deferred: native canvases, which only Copilot can open: canvas.rs and the canvas folder, 6 whole files (780 lines, 9 tests)."
     },
     {
       "name": "subspace-account",

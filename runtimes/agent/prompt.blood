@@ -1,0 +1,31 @@
+/// The text of one turn: the message and its attached references.
+namespace agent
+
+priv const PROMPT_LIMIT: u64 = 262_144
+
+/// Refuses a message or a reference that holds credential-like text, before anything is sent.
+priv fn prepare_prompt(text: str, context: [agent_model.ContextRef], events: EventQueue) -> str fails { ChatError } {
+    if events.has_secret(text) || context.any({ item => events.has_secret(item.content) || events.has_secret(item.label) }) {
+        fail .SecretMessage
+    }
+    prompt_text(text, context)?
+}
+
+/// Each reference goes in one time, also when it is attached twice.
+priv fn prompt_text(text: str, context: [agent_model.ContextRef]) -> str fails { ChatError } {
+    if core.text.trim(text).is_empty() { fail .EmptyMessage }
+    let prompt = text.clone()
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    for item in context {
+        if seen.insert(item.key.clone()) {
+            if agent_tools.secrets.looks_like_credential(item.content) { fail .SecretContext }
+            prompt.push(ATTACHMENT_MARKER)
+            prompt.push(item.label)
+            prompt.push("\n")
+            prompt.push(item.content)
+        }
+        if prompt.len() > PROMPT_LIMIT { fail .LongMessage }
+    }
+    if prompt.len() > PROMPT_LIMIT { fail .LongMessage }
+    prompt
+}
