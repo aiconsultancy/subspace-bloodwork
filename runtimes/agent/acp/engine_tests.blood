@@ -496,6 +496,36 @@ test "a call that starts after the turn has a row that goes on" {
     }
 }
 
+test "a call that only a request named is closed with its turn, and a new turn starts new rows" {
+    provide { FakeHost, agent_tools.ChatToolServer.None } {
+        let events = EventQueue.new()
+        defer events.close()
+        let engine = start_engine("", events)?
+        say(mut engine, "Wait for it", events)
+        // The agent did not announce this call, so only the panel has a row for it.
+        let _ = asked_by_agent(mut engine, r#"{"toolCallId":"quiet-1","title":"date"}"#, ONCE, events)
+        send(mut engine, in_first(.Abort), events)
+        let _ = events.take()
+        let ended = r#"{"sessionUpdate":"tool_call_update","toolCallId":"quiet-1","status":"completed"}"#
+        inject_update(ended)
+        inject_update(r#"{"sessionUpdate":"plan","entries":[{"content":"First","status":"pending"}]}"#)
+        let late = after_a_moment(mut engine, events)
+        let rows = row_events(late.view_of())
+        assert rows.len() == 2
+        assert rows[0].1 is .Tool { call } && call.title == "After the turn: a request of the agent" && call.call_id != "quiet-1"
+        // The plan of the next turn, and a report after it, leave these rows alone.
+        say(mut engine, "Wait for it", events)
+        inject_update(r#"{"sessionUpdate":"plan","entries":[{"content":"Second","status":"pending"}]}"#)
+        settle(mut engine, events)
+        send(mut engine, in_first(.Abort), events)
+        inject_update(ended)
+        let next = after_a_moment(mut engine, events)
+        for row in row_events(next.view_of()) { assert row.0 != rows[0].0 && row.0 != rows[1].0 }
+        assert row_events(next.view_of()).any { row => row.1 is .Info { text } && text.contains("Second") }
+        assert row_events(next.view_of()).any { row => row.1 is .Tool { call } && call.title.starts_with("After the turn") }
+    }
+}
+
 test "a late text is not lost when the agent ends, and nothing shows before the chat is ready" {
     provide { FakeHost, agent_tools.ChatToolServer.None } {
         let events = EventQueue.new()

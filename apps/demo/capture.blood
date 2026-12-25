@@ -24,6 +24,7 @@ pub const SCENES: [Scene; 19] = [
     Scene { name: "chat-answer", agent: true, steps: "key:f4;wait:300;type:Which assay failed?;key:enter;wait:6000;shot" }
     Scene { name: "chat-answer-light", theme: .Plasma, agent: true, steps: "key:f4;wait:300;type:Which assay failed?;key:enter;wait:6000;shot" }
     Scene { name: "chat-card", agent: true, steps: "key:f4;wait:300;type:Write my notes;key:enter;wait:2500;shot" }
+    Scene { name: "chat-subagent", agent: true, steps: "key:f4;wait:300;type:Try subagent;key:enter;wait:2500;shot" }
     Scene { name: "chat-long", agent: true, steps: "key:f4;wait:300;type:Try long;key:enter;wait:2500;shot" }
     Scene { name: "chat-nested", agent: true, steps: "key:f4;wait:300;type:Try nested;key:enter;wait:2500;shot;scroll:540,300,400;wait:300;shot:end" }
     Scene { name: "chat-masked", agent: true, steps: "key:f4;wait:300;type:Try masked;key:enter;wait:2500;shot" }

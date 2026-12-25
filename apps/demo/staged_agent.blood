@@ -65,7 +65,7 @@ priv fn StagedAgent.answer(mut s: StagedAgent, text: str) {
     let words: Vec<str> = text.split(" ")
     let word = if text.starts_with("Write") { "write" } else { words[words.len() - 1].clone() }
     if ask_for(word) is .Some(ask) && staged_request(word) is .Some(request) {
-        s.entry(THINKING, "tool", call(ask.tool, "", .Running, ""))
+        if ask.tool != "" { s.entry(THINKING, "tool", call(ask.tool, "", .Running, "")) }
         s.say(1, .Approval { request })
         return
     }
