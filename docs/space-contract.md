@@ -105,7 +105,13 @@ duplicate id, a missing title, and a board of the product that has no Space.
 
 `shell.App<S, M>` is the state and `shell.Msg<M>` is the message type. `shell.draw`
 and `shell.update` are ordinary functions, so a test can run the full app
-without a window. `shell.run` opens the window.
+without a window. `shell.run` opens the window and serves the files through
+`shell.Store`: `Store.system().load()` gives the saved choices for `App.new` and
+`App.restore`.
+
+Settings saves to `config.json` and `state.json` in the folders of the product. When
+`config.json` changed after Settings opened, the save is refused, the dialog shows
+the reason, and the choices stay in the dialog. `Store.memory()` has no files.
 
 | Key on Linux | Key on macOS | Action |
 | --- | --- | --- |
@@ -148,7 +154,7 @@ the other controls.
 | --- | --- |
 | `Return`, `arrived_from`, `return_to` | A last-view record in the shell |
 | `Chat` requests, `agent_context`, `agent_tools` | `host/chat` and the agent packages |
-| `ConfigChanged`, saved choices, Space order | The configuration store in `services/core` |
+| `ConfigChanged`, a control for the order of the Spaces | A message to each Space, and dragging in the switcher |
 | `contracts` | The broker, on the `contracts` package |
 | `settings`, `settings_editor`, `connection_settings` | Settings pages that a Space supplies |
 | `prepare_to_leave`, `quit_warnings` | A confirmation dialog in the shell |

@@ -1,0 +1,79 @@
+namespace client_github.packages
+
+priv const ACCOUNT: str = "fixture-account"
+
+/// An archive of one byte more than 1 MiB, and an asset of 2 MiB.
+priv layer Large: client_test_support.Answers {
+    fn reply(request: http.ClientRequest, _earlier: [http.ClientRequest]) -> http.StubReply {
+        if path_of(request).contains("/zipball/") { return ok("x".repeat(1_048_577)) }
+        discovery(request, ACCOUNT, 2_097_152)
+    }
+}
+
+test "configured archive limit rejects response bytes with actionable guidance" {
+    provide { http.Client.Stub(.empty()), client_test_support.Mock, Large, client_github.fixture.Signed(.Environment, ACCOUNT, TOKEN), std.sys.Clock.Fixed } {
+        let refused = try download_repository(bind(ACCOUNT)?, "acme/board", commit_sha(), DownloadLimit.new(1)?)
+        assert status_of(refused) == 413
+        let message = message_of(refused)
+        assert message.contains("1048577 bytes")
+        assert message.contains("1 MiB")
+        assert message.contains("github.packageDownloadLimitMiB")
+        assert message.contains("folder path")
+    }
+}
+
+test "configured archive limit rejects release metadata before asset request" {
+    provide { http.Client.Stub(.empty()), client_test_support.Mock, Large, client_github.fixture.Signed(.Environment, ACCOUNT, TOKEN), std.sys.Clock.Fixed } {
+        let choice = AssetChoice { release_id: 7, name: "board.zip" }
+        let message = message_of(try download_asset(bind(ACCOUNT)?, "acme/board", choice, DownloadLimit.new(1)?))
+        assert message.contains("2.00 MiB")
+        assert message.contains("1 MiB")
+        assert message.contains("github.packageDownloadLimitMiB")
+        assert !message.contains("folder path")
+        assert count_of("/repos/acme/board/releases/assets/42") == 0
+    }
+}
+
+// In Rust the limit is set on the binding. Here it is a value of its own, which cannot be made.
+test "invalid archive cap cannot be installed on a binding" {
+    for cap in [0u64, 1025] {
+        std.test.assert_eq("$cap", message_of(try DownloadLimit.new(cap)).contains("github.packageDownloadLimitMiB"), true)
+    }
+}
+
+/// Sends the archive request on to `target`, and answers there with the archive.
+priv layer SendsTo(target: str): client_test_support.Answers {
+    fn reply(request: http.ClientRequest, _earlier: [http.ClientRequest]) -> http.StubReply {
+        if path_of(request).contains("/zipball/") { return client_test_support.json_with(302, [("Location", target.clone())], "") }
+        if !request.url.starts_with(BASE) { return ok("archive") }
+        discovery(request, "ann")
+    }
+}
+
+priv fn download_through(target: str) -> (Result<Vec<u8>, core.http.Error>, Vec<http.ClientRequest>) {
+    provide { http.Client.Stub(.empty()), client_test_support.Mock, SendsTo(target), client_github.fixture.Signed(.Environment, "ann", TOKEN), std.sys.Clock.Fixed } {
+        let result = try { download_repository(bind("ann")?, "acme/board", commit_sha())? }
+        (result, client_test_support.requests())
+    }
+}
+
+test "a download redirect never carries the credential and its address stays secret" {
+    let (archive, requests) = download_through("https://codeload.github.com/acme/board?signature=dummy-signature")
+    assert std.text.from_utf8(archive?)? == "archive"
+    let last = requests[requests.len() - 1]
+    assert last.url.starts_with("https://codeload.github.com/")
+    assert last.headers.get("authorization") is .None
+    let (refused, sent) = download_through("https://attacker.test/file?signature=dummy-signature")
+    assert status_of(refused) == 403
+    assert !message_of(refused).contains("signature")
+    assert !sent.any({ request => request.url.contains("attacker") })
+}
+
+test "a download stops after five redirects" {
+    // The target is the archive address itself, so each answer is another redirect.
+    let (refused, requests) = download_through("$BASE/repos/acme/board/zipball/${commit_sha()}")
+    assert refused is .Err(.Network(_))
+    let to_archive = requests.filter({ request => path_of(request).contains("/zipball/") })
+    assert to_archive.len() == 6
+    assert to_archive.filter({ request => request.headers.contains("authorization") }).len() == 1
+}

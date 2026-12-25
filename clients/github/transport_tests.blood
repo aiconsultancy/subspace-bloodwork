@@ -106,7 +106,7 @@ test "the next page comes from the link with rel next" {
     assert next_link(headers) == .None
     assert join_url("https://a.test/x?page=1", "?page=2")? == "https://a.test/x?page=2"
 }
-priv fn token() -> client_github.Credential { client_github.Credential { value: core.Secret.new("t"), source: .Environment("GH_TOKEN") } }
+priv fn token() -> core.credentials.Credential { core.credentials.Credential { value: core.Secret.new("t"), source: .Environment("GH_TOKEN") } }
 
 test "a partial read keeps the status when the body is cut or breaks" {
     let call = Call { max_bytes: 4, ..Call.get("https://api.github.test/log") }
@@ -179,7 +179,7 @@ test "a refused write is a rate limit only when its message says so" {
     let write = Call.write(.Post, "https://api.github.test/x", "{}")
     let read = Call.get("https://api.github.test/x")
     let written = try refused.clone().checked(token(), "ann", write)
-    assert written is .Err(error) && error.is_access_refusal()
+    assert written is .Err(error) && client_github.is_access_refusal(error)
     let got = try refused.checked(token(), "ann", read)
-    assert got is .Err(error) && error.status() == .Some(429)
+    assert got is .Err(error) && client_github.error_status(error) == .Some(429)
 }

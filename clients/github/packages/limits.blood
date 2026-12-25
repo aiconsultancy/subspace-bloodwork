@@ -1,0 +1,59 @@
+namespace client_github.packages
+
+priv const MIB: u64 = 1024 * 1024
+
+/// The largest archive to download, from 1 to 1,024 MiB.
+@derive(Copy, Eq)
+pub struct DownloadLimit {
+    priv mib: u64
+}
+
+pub fn DownloadLimit.new(mib: u64) -> DownloadLimit fails { core.http.Error } {
+    if mib < 1 || mib > core.config.MAX_PACKAGE_DOWNLOAD_LIMIT_MIB {
+        fail client_github.invalid("github.packageDownloadLimitMiB must be an integer from 1 to 1024 MiB.")
+    }
+    DownloadLimit { mib }
+}
+
+/// 300 MiB.
+pub fn DownloadLimit.default() -> DownloadLimit { DownloadLimit { mib: core.config.DEFAULT_PACKAGE_DOWNLOAD_LIMIT_MIB } }
+
+priv fn limit_bytes(limit: DownloadLimit) -> u64 { limit.mib * MIB }
+
+/// What to download. A repository has another way: a folder through Git.
+@derive(Copy, Eq)
+priv enum Archive {
+    Repository
+    Asset
+}
+
+/// Refuses `bytes`, a size that GitHub declared, when it is above the limit.
+priv fn check_declared(limit: DownloadLimit, bytes: u64, archive: Archive) fails { core.http.Error } {
+    if bytes > limit_bytes(limit) { fail exceeded(limit, "", bytes, archive) }
+}
+
+/// `qualifier` is `at least ` when `bytes` is only what was read.
+priv fn exceeded(limit: DownloadLimit, qualifier: str, bytes: u64, archive: Archive) -> core.http.Error {
+    let size = std.text.fmt_f64_fixed_ties_even(bytes.to_f64() / MIB.to_f64(), 2)
+    let other_way = match archive {
+        .Repository => " Select a folder path to use Git instead of downloading the whole repository.",
+        .Asset => "",
+    }
+    client_github.internal.failed(
+        core.http.status.PAYLOAD_TOO_LARGE,
+        "The package download is $qualifier$size MiB ($bytes bytes), above the selected ${limit.mib} MiB cap. Set github.packageDownloadLimitMiB to an integer from 1 to 1024 to change the archive cap.$other_way",
+    )
+}
+
+/// The bytes of a complete download within the limit.
+priv fn archive_bytes(move partial: client_github.internal.Partial, limit: DownloadLimit, archive: Archive) -> Vec<u8>
+    fails { core.http.Error } {
+    if partial.headers.get("content-length") is .Some(text) {
+        check_declared(limit, std.num.parse_u64(text) ?? 0, archive)?
+    }
+    match partial.end {
+        .Complete => partial.body,
+        .Cut => fail exceeded(limit, "at least ", limit_bytes(limit) + 1, archive),
+        .Broken => fail .Network("Could not read the package download. Check your connection and proxy settings."),
+    }
+}

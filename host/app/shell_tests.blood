@@ -79,7 +79,7 @@ impl dashboard.SpaceSet<PairMsg> for Pair {
 }
 
 /// The app in a window with no GPU.
-priv struct Rig { app: App<Pair, PairMsg>, scene: ui.Scene<Msg<PairMsg>>, shell: ui.FakeShell = ui.FakeShell {} }
+pub struct Rig { app: App<Pair, PairMsg>, scene: ui.Scene<Msg<PairMsg>>, shell: ui.FakeShell = ui.FakeShell {} }
 
 priv fn test_product(move boards: Vec<product.BoardDescriptor>) -> product.Product fails { product.Error } {
     product.Descriptor {
@@ -102,18 +102,18 @@ priv fn on_msg(mut a: App<Pair, PairMsg>, move msg: Msg<PairMsg>, move cmds: ui.
 }
 
 /// Replays `steps`, one input for each frame.
-priv fn Rig.play(mut r: Rig, move steps: Vec<ui.Input>) {
+pub fn Rig.play(mut r: Rig, move steps: Vec<ui.Input>) {
     let tape = ui.Tape { steps: move steps }
     let _ = tape.run_with(mut r.scene, mut r.app, mut r.shell, ui.OutlineText {}, draw, on_msg)
 }
 
 /// Gives the shell a message the way the runner does.
-priv fn Rig.send(mut r: Rig, move msg: Msg<PairMsg>) {
+pub fn Rig.send(mut r: Rig, move msg: Msg<PairMsg>) {
     ui.dispatch_with(mut r.scene, mut r.app, move msg, draw, on_msg)
     r.play([.Tick { now_ns: 2 }])
 }
 
-priv fn Rig.shows(r: Rig, id: ui.Id) -> bool { r.scene.rect_of(id) is .Some(_) }
+pub fn Rig.shows(r: Rig, id: ui.Id) -> bool { r.scene.rect_of(id) is .Some(_) }
 priv fn chord(ch: u32) -> ui.Input { .Key { key: .Char { ch }, mods: chord_mods() } }
 priv fn plain(key: ui.KeyIn) -> ui.Input { .Key { key } }
 priv fn click(r: Rig, id: ui.Id) -> Vec<ui.Input> fails { std.NotFound } {
@@ -287,25 +287,6 @@ test "the item palette shows recent items first and only items" {
     r.send(.OpenPalette { mode: .Items })
     let .Palette { palette } = r.app.overlay else { fail std.NotFound {} }
     assert labels(palette) == [("Recent", ["item item-2"])]
-}
-
-test "Settings changes the theme and turns Spaces off, but keeps one on" {
-    let r = rig()?
-    r.play([chord(',')])
-    assert r.app.overlay is .Settings { page: .Appearance }
-    assert r.scene.focused() == settings_page(.Appearance)
-    let panel = root_id().child("settings").child("place").child("panel")
-    r.send(.SetTheme { theme: .Plasma })
-    assert r.app.theme is .Plasma
-    r.send(.OpenSettings { page: .Spaces })
-    let toggles = panel.child("page").child("list")
-    r.play([.Activate { id: toggles.child("left").child("action") }])
-    assert r.app.on == [false, true] && r.app.active == 1
-    assert !r.shows(tab_id(0))
-    r.play([.Activate { id: toggles.child("right").child("action") }])
-    assert r.app.on == [false, true]
-    r.play([.Activate { id: toggles.child("left").child("action") }])
-    assert r.app.on == [true, true] && r.app.active == 1
 }
 
 test "reload reaches the active Space and its error shows in a toast" {

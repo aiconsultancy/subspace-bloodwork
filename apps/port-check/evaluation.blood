@@ -63,6 +63,16 @@ pub struct Adoption {
     pub evidence: Vec<Evidence>
 }
 
+/// How much agents used one ability. Only a measured number belongs here.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Usage {
+    /// The name of a folder in `abilities`.
+    pub ability: str
+    pub finding: str
+    pub evidence: Vec<Evidence>
+}
+
 @derive(Eq, Show, std.Json)
 @std.Json(deny_unknown_fields)
 pub struct Tool {
@@ -76,6 +86,9 @@ pub struct Tool {
     pub pros: Vec<Point>
     pub cons: Vec<Point>
     pub adoption: Vec<Adoption>
+    /// The site shows an ability without an entry as not tested yet.
+    @std.Json(omit_empty)
+    pub usage: Vec<Usage> = []
 }
 
 @derive(Eq, Show, std.Json)
@@ -143,6 +156,13 @@ pub fn Evaluation.problems(evaluation: Evaluation) -> Vec<str> {
             check_id(mut ids, item.id, mut problems)
             check_support(item.id, item.answer == .NotTested, item.evidence, mut problems)
         }
+        let abilities = Set.new<str>()
+        for item in tool.usage {
+            let name = "${tool.id}: use of ${item.ability}"
+            if !abilities.insert(item.ability.clone()) { problems.push("$name: listed twice") }
+            check_support(name, false, item.evidence, mut problems)
+            if item.finding.trim().is_empty() { problems.push("$name: needs a finding") }
+        }
     }
     let columns = Set.new<str>()
     for column in evaluation.comparison.columns {
@@ -180,6 +200,11 @@ priv fn Evaluation.addresses(evaluation: Evaluation) -> Vec<str> {
         for point in tool.pros { add_addresses(point.evidence, mut out) }
         for point in tool.cons { add_addresses(point.evidence, mut out) }
         for item in tool.adoption { add_addresses(item.evidence, mut out) }
+        for item in tool.usage {
+            // A misspelt name would show as one more ability.
+            out.push("abilities/${item.ability}/contract.ts")
+            add_addresses(item.evidence, mut out)
+        }
     }
     for column in evaluation.comparison.columns { add_addresses(column.sources, mut out) }
     out

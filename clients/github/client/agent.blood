@@ -26,7 +26,7 @@ priv struct AgentMutation {
 }
 
 /// `kind` is the GraphQL type of the item.
-priv fn agent_mutation(action: str, kind: str) -> AgentMutation fails { Error } {
+priv fn agent_mutation(action: str, kind: str) -> AgentMutation fails { core.http.Error } {
     match (action, kind) {
         ("comment", _) => AgentMutation {
             document: "mutation($$input:AddCommentInput!) { addComment(input:$$input) { commentEdge { node { id url } } } }",
@@ -40,13 +40,13 @@ priv fn agent_mutation(action: str, kind: str) -> AgentMutation fails { Error } 
             document: "mutation($$input:UpdatePullRequestInput!) { updatePullRequest(input:$$input) { pullRequest { id url title state } } }",
             subject_field: "pullRequestId",
         },
-        _ => fail Error.invalid("Unsupported action or target is not a pull request."),
+        _ => fail invalid("Unsupported action or target is not a pull request."),
     }
 }
 
 /// `fields` with the verified subject, which replaces one that the agent wrote.
-priv fn agent_input(mutation: AgentMutation, subject: str, fields: std.json.Value) -> std.json.Value fails { Error } {
-    let .Object { keys, values } = fields else { fail Error.invalid("Mutation fields must be an object.") }
+priv fn agent_input(mutation: AgentMutation, subject: str, fields: std.json.Value) -> std.json.Value fails { core.http.Error } {
+    let .Object { keys, values } = fields else { fail invalid("Mutation fields must be an object.") }
     let input = std.json.object()
     for i in 0..keys.len() {
         if keys[i] != mutation.subject_field { input.push(keys[i], values[i]) }
@@ -68,11 +68,11 @@ priv struct AgentWriteVars {
 
 /// One search of issues and pull requests in `repo`. The text of the search cannot widen it to
 /// another repository.
-pub fn Client.agent_search(client: Client, login: str, repo: str, query: str, limit: u32) -> std.json.Value needs { Online } fails { Error } {
+pub fn Client.agent_search(client: Client, login: str, repo: str, query: str, limit: u32) -> std.json.Value needs { Online } fails { core.http.Error } {
     check_login(login)?
     let scope = Repo.parse(repo)?
     if !is_agent_search(query, limit) {
-        fail Error.invalid("Use at most 200 characters of search terms without scope qualifiers, OR, parentheses or control characters; limit is 1..100.")
+        fail invalid("Use at most 200 characters of search terms without scope qualifiers, OR, parentheses or control characters; limit is 1..100.")
     }
     let document = "query($$query:String!, $$limit:Int!) { search(query:$$query,type:ISSUE,first:$$limit) { issueCount pageInfo { hasNextPage endCursor } nodes { ... on Issue { number title body state url updatedAt repository { nameWithOwner } author { login } } ... on PullRequest { number title body state url updatedAt mergedAt repository { nameWithOwner } author { login } } } } }"
     let call = client_github.internal.Call.graphql(client.api_url, document, AgentSearchVars { query: "repo:$scope $query", limit })
@@ -83,7 +83,7 @@ pub fn Client.agent_search(client: Client, login: str, repo: str, query: str, li
 /// the GraphQL input without the ID of the item.
 pub fn Client.agent_write(client: Client, login: str, key: str, action: str, fields: std.json.Value) -> std.json.Value
     needs { Online }
-    fails { Error } {
+    fails { core.http.Error } {
     check_login(login)?
     let subject = load_subject(client, login, ItemRef.parse(key)?)?
     let mutation = agent_mutation(action, subject.typename)?

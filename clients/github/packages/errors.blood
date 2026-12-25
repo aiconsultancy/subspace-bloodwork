@@ -1,0 +1,77 @@
+/// Messages that name what failed. None of them has a text of GitHub, an address or a cause.
+namespace client_github.packages
+
+/// What a request was for.
+@derive(Copy, Eq)
+priv enum Stage {
+    Membership
+    Repository
+    Reference
+    Release
+    Download
+    Tree
+}
+
+priv fn Stage.action(stage: Stage) -> str {
+    match stage {
+        .Membership => "verify organization membership",
+        .Repository => "verify repository read access",
+        .Reference => "resolve the selected branch, tag or commit",
+        .Release => "read the selected release",
+        .Download => "download the selected package",
+        .Tree => "read the pinned repository tree metadata",
+    }
+}
+
+priv fn Stage.missing(stage: Stage) -> str {
+    match stage {
+        .Membership => "Active organization membership was not found or is not accessible to this credential.",
+        .Repository => "The repository was not found or this account cannot read it.",
+        .Reference => "The selected branch, tag or commit was not found.",
+        .Release => "The selected release was not found or is not accessible to this account.",
+        .Download => "The package download was not found or is not accessible to this account.",
+        .Tree => "The pinned repository tree was not found or is not accessible to this account.",
+    }
+}
+
+/// GitHub answered with a status that is not a success.
+priv fn rejected(stage: Stage, status: u16) -> core.http.Error {
+    let reason = match status {
+        401 => "GitHub rejected the selected account credential. Sign in again.",
+        403 => "GitHub denied access. Check the selected account and its organization permissions.",
+        404 => stage.missing(),
+        407 => "The proxy requires authentication. Check your proxy settings.",
+        429 => "GitHub rate limit reached. Try again later.",
+        415 => "GitHub rejected the requested download format.",
+        _ => if status >= 500 && status < 600 { "GitHub or the proxy is unavailable. Try again later." } else { "GitHub rejected the request." },
+    }
+    client_github.internal.failed(status, "Could not ${stage.action()}. $reason HTTP $status.")
+}
+
+priv fn malformed(stage: Stage) -> core.http.Error {
+    client_github.internal.failed(core.http.status.BAD_GATEWAY, "Could not ${stage.action()}. GitHub returned malformed response data.")
+}
+
+priv fn too_large(stage: Stage) -> core.http.Error {
+    client_github.internal.failed(core.http.status.PAYLOAD_TOO_LARGE, "Could not ${stage.action()}. The response exceeds the package size limit.")
+}
+
+priv fn unreadable(stage: Stage) -> core.http.Error {
+    .Network("Could not ${stage.action()}. The response could not be read. Check your connection and proxy settings.")
+}
+
+/// No answer came. `cause` can hold an address, so only its kind reaches the message.
+priv fn unreached(stage: Stage, cause: http.ClientError) -> core.http.Error {
+    let reason = match cause {
+        .Request { kind, .. } => match kind {
+            .Tls { .. } | .Insecure => "The TLS connection failed. Check your system certificates and proxy settings.",
+            .Timeout(_) => "The request timed out. Check your connection and try again.",
+            .Dns { .. } => "The GitHub host could not be resolved. Check your network and DNS settings.",
+            .InvalidUrl(_) | .InvalidHeader(_) | .Downgrade(_) | .BadRedirect(_) | .TooManyRedirects(_) | .Connect(_)
+                | .Cancelled | .Transport(_) | .BodyRead(_) =>
+                "The network connection failed. Check your connection and proxy settings.",
+        },
+        .Response { .. } => "GitHub or the proxy returned a malformed HTTP response.",
+    }
+    .Network("Could not ${stage.action()}. $reason")
+}

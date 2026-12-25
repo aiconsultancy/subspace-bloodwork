@@ -36,26 +36,30 @@ priv fn state(login: str, token: str) -> Shared<Mutex<Vec<Account>>> {
 pub layer Signed(kind: Kind, login: str, token: str): client_github.Credentials, Tokens {
     let known: Shared<Mutex<Vec<Account>>> = state(login, token)
 
-    fn github(login: Option<str>) -> client_github.Credential fails { client_github.CredentialError } {
+    fn github(login: Option<str>) -> core.credentials.Credential fails { core.credentials.Error } {
         let found = Shared.with_mutex(known, { mut held => take_token(mut held, kind, login) })
         let .Some((owner, token)) = found else {
-            fail client_github.CredentialError { message: "No GitHub accounts found." }
+            fail core.credentials.Error { message: "No GitHub accounts found." }
         }
-        let source: client_github.Source = match kind {
+        let source: core.credentials.Source = match kind {
             .Environment => .Environment("GH_TOKEN"),
             .SignedIn => .SignedIn(owner),
             .GhCli => .GhCli(owner),
         }
-        client_github.Credential { value: core.Secret.new(token), source }
+        core.credentials.Credential { value: core.Secret.new(token), source }
     }
 
-    fn accounts() -> client_github.Accounts fails { client_github.CredentialError } {
-        if kind == .Environment { fail client_github.CredentialError { message: "No GitHub accounts found." } }
+    fn accounts() -> core.credentials.GitHubAccounts fails { core.credentials.Error } {
+        if kind == .Environment { fail core.credentials.Error { message: "No GitHub accounts found." } }
         let logins = Shared.with_mutex(known, { mut held => [account.login.clone() for account in held] })
-        client_github.Accounts { logins, active: .None, signed_in: if kind == .SignedIn { logins.clone() } else { [] } }
+        let signed_in: Vec<core.credentials.SignedInAccount> = []
+        if kind == .SignedIn {
+            for login in logins { signed_in.push(core.credentials.SignedInAccount { login: login.clone(), expired: false }) }
+        }
+        core.credentials.GitHubAccounts { logins, active: .None, signed_in }
     }
 
-    fn invalidate(credential: client_github.Credential) {
+    fn invalidate(credential: core.credentials.Credential) {
         Shared.with_mutex(known, { mut held =>
             for account in mut held {
                 if account.kept == .Some(credential.value.expose().to_owned()) { account.kept = .None }

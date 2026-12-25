@@ -1,0 +1,52 @@
+/// Packages from the repositories of an organisation: releases, archives and pinned folders.
+///
+/// Every operation uses the one credential of a [[client_github.BoundRead]]. Each one checks again
+/// that the account is an active member of the organisation and can read the repository. That a
+/// repository is public is not enough.
+namespace client_github.packages
+
+@derive(Eq, std.Json)
+@std.Json(tag: "kind", rename_all: "camelCase")
+pub enum RepositoryRef {
+    DefaultBranch
+    Branch { name: str }
+    Tag { name: str }
+    Commit { name: str }
+}
+
+@derive(Eq)
+pub struct Organization {
+    pub login: str
+}
+
+@derive(Eq, std.Json)
+pub struct Repository {
+    /// `owner/name`.
+    pub full_name: str
+    pub default_branch: str
+}
+
+/// A commit, and the reference that led to it.
+@derive(Eq)
+pub struct Resolved {
+    pub repository: str
+    pub reference: RepositoryRef
+    pub commit: str
+}
+
+@derive(Eq, std.Json)
+pub struct Asset {
+    pub id: u64
+    pub name: str
+    pub size: u64
+}
+
+@derive(Eq, std.Json)
+pub struct Release {
+    pub id: u64
+    pub tag_name: str
+    pub draft: bool
+    pub prerelease: bool
+    pub published_at: Option<str> = .None
+    pub assets: Vec<Asset>
+}

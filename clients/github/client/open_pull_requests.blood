@@ -49,7 +49,7 @@ priv struct OpenPrVars {
 
 /// The open pull requests of `repos`, in groups that fit GitHub's search query, at most 1,000 rows
 /// for each group. Without `repos`, those in the pull request sections of the account.
-pub fn Client.open_pull_requests(client: Client, login: str, repos: Vec<str>) -> OpenPullRequests needs { Online } fails { Error } {
+pub fn Client.open_pull_requests(client: Client, login: str, repos: Vec<str>) -> OpenPullRequests needs { Online } fails { core.http.Error } {
     check_login(login)?
     let queries: Vec<str> = if repos.is_empty() {
         [section.query.clone() for section in SECTIONS if section.kind == .Pr && !section.repos_only]
@@ -61,7 +61,7 @@ pub fn Client.open_pull_requests(client: Client, login: str, repos: Vec<str>) ->
     open
 }
 
-priv fn read_open_prs(client: Client, login: str, query: str, mut open: OpenPullRequests) needs { Online } fails { Error } {
+priv fn read_open_prs(client: Client, login: str, query: str, mut open: OpenPullRequests) needs { Online } fails { core.http.Error } {
     let after: Option<str> = .None
     let read: u64 = 0
     for _ in 0..MAX_SEARCH_PAGES {

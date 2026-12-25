@@ -1,0 +1,138 @@
+namespace client_github.packages
+
+priv const MAX_REF_BYTES: u64 = 256
+
+@derive(std.Json)
+priv struct Login {
+    login: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct Membership {
+    state: Option<str> = .None
+    organization: Option<Login> = .None
+}
+
+/// Refuses a membership that is not active or is of another organisation.
+priv fn check_membership(row: Membership, organization: str) fails { core.http.Error } {
+    let login = (row.organization.clone() ?? Login {}).login ?? ""
+    if row.state != .Some("active") || !std.text.eq_ignore_ascii_case(login, organization) {
+        fail client_github.internal.failed(
+            core.http.status.FORBIDDEN,
+            "This account has no verified active organization membership. Sign in with an eligible account.",
+        )
+    }
+}
+
+priv fn organization_of(row: Membership) -> Organization fails { core.http.Error } {
+    let .Some(login) = (row.organization.clone() ?? Login {}).login else { fail client_github.internal.unexpected("organization") }
+    check_membership(row, login)?
+    client_github.check_login(login)?
+    Organization { login }
+}
+
+@derive(std.Json)
+priv struct Owner {
+    @std.Json(rename: "type")
+    kind: Option<str> = .None
+}
+
+@derive(Copy, std.Json)
+priv struct Permissions {
+    pull: bool = false
+}
+
+@derive(std.Json)
+priv struct RawRepository {
+    full_name: Option<str> = .None
+    default_branch: Option<str> = .None
+    owner: Option<Owner> = .None
+    permissions: Option<Permissions> = .None
+}
+
+/// Refuses a repository that is not `requested`, has no organisation as its owner, or cannot be read
+/// by the account.
+priv fn repository_of(raw: RawRepository, requested: str) -> Repository fails { core.http.Error } {
+    let full_name = raw.full_name.clone() ?? ""
+    let is_owned = (raw.owner.clone() ?? Owner {}).kind == .Some("Organization")
+    let is_readable = (raw.permissions ?? Permissions {}).pull
+    if !is_owned || !is_readable || !std.text.eq_ignore_ascii_case(full_name, requested) {
+        fail client_github.internal.failed(core.http.status.FORBIDDEN, "This account has no verified read access to this organization repository.")
+    }
+    let .Some(default_branch) = raw.default_branch else { fail client_github.internal.unexpected("repository") }
+    Repository { full_name, default_branch: default_branch.clone() }
+}
+
+/// `reference`, or the default branch by its name.
+priv fn effective_ref(reference: RepositoryRef, default_branch: str) -> RepositoryRef fails { core.http.Error } {
+    let effective = if reference is .DefaultBranch { RepositoryRef.Branch { name: default_branch.clone() } } else { reference.clone() }
+    let _ = expression(effective)?
+    effective
+}
+
+/// The full name of a branch or a tag, or a commit SHA. It never holds a revision expression.
+priv fn expression(reference: RepositoryRef) -> str fails { core.http.Error } {
+    match reference {
+        .Commit(sha) => {
+            client_github.check_sha(sha)?
+            sha.clone()
+        },
+        .Branch(name) => {
+            check_ref_name(name)?
+            "refs/heads/$name"
+        },
+        .Tag(name) => {
+            check_ref_name(name)?
+            "refs/tags/$name"
+        },
+        .DefaultBranch => fail client_github.invalid("Resolve the repository default branch first."),
+    }
+}
+
+priv fn check_ref_name(name: str) fails { core.http.Error } {
+    let marks: [str; 12] = ["?", "#", "\\", ":", " ", "~", "^", "*", "[", "..", "@{", "\t"]
+    if name.is_empty()
+        || name.len() > MAX_REF_BYTES
+        || client_github.has_control(name)
+        || marks.any({ mark => name.contains(mark) })
+        || name.ends_with(".") {
+        fail client_github.invalid("Select an explicit branch, tag or full commit SHA, not a revision expression.")
+    }
+    if name.split("/").any({ part => part.is_empty() || part.starts_with(".") || part.ends_with(".lock") }) {
+        fail client_github.invalid("Select a valid branch or tag name.")
+    }
+}
+
+/// The one ZIP asset with exactly this name, in a release that is published.
+priv fn asset_of(release: Release, name: str, include_prereleases: bool) -> Asset fails { core.http.Error } {
+    let is_eligible = !release.draft
+        && release.published_at.is_some()
+        && (include_prereleases || !release.prerelease)
+        && name.ascii_lower_str().ends_with(".zip")
+        && !name.contains("/")
+        && !name.contains("\\")
+    if !is_eligible { fail client_github.invalid("Select a published release with an eligible named ZIP asset.") }
+    let matching = release.assets.filter({ asset => asset.name == name && asset.id != 0 })
+    if matching.len() > 1 { fail client_github.invalid("The release has ambiguous asset names.") }
+    matching.pop() ?? fail client_github.invalid("This release does not contain the exact selected ZIP asset.")
+}
+
+/// The newest published release that has a ZIP asset with exactly this name.
+pub fn newest_release(releases: [Release], asset_name: str, include_prereleases: bool) -> Option<Release> {
+    let newest: Option<Release> = .None
+    for release in releases {
+        if (try asset_of(release, asset_name, include_prereleases)) is .Err(_) { continue }
+        if newest is .Some(best) && is_newer(best, release) { continue }
+        newest = .Some(release.clone())
+    }
+    newest
+}
+
+/// Whether `left` was published after `right`, or at the same time with a higher ID.
+priv fn is_newer(left: Release, right: Release) -> bool {
+    match std.text.cmp(left.published_at ?? "", right.published_at ?? "") {
+        .Greater => true,
+        .Less => false,
+        .Equal => left.id > right.id,
+    }
+}

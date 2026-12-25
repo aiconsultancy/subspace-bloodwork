@@ -42,9 +42,9 @@
       "package": "client-github",
       "rust_lines": 17306,
       "rust_tests": 224,
-      "ported_tests": 105,
+      "ported_tests": 125,
       "status": "partial",
-      "note": "Not ported: package downloads. Deferred, and still counted here: the Copilot agent modules (38 tests), which only the Copilot Agents Space and the Copilot engine use. Issue reports (20 tests) serve only the deferred host/report-issue. clients/github/README.md lists the modules."
+      "note": "Not ported: the checkout of a package folder through Git. Deferred, and still counted here: the Copilot agent modules (38 tests), which only the Copilot Agents Space and the Copilot engine use. Issue reports (20 tests) serve only the deferred host/report-issue. clients/github/README.md lists the modules."
     },
     {
       "name": "subspace-client-test-support",
@@ -63,9 +63,9 @@
       "package": "shell",
       "rust_lines": 57764,
       "rust_tests": 724,
-      "ported_tests": 12,
+      "ported_tests": 21,
       "status": "partial",
-      "note": "Ported: board selection, palette sections, window title, toasts, app keys, the switcher, a first Settings dialog and the capture of scenes, in another way. The other modules are not. Deferred, and still counted here: the report-issue hooks, and the Copilot and Pi settings. They are in shared files, so they have no exact count of lines; 5 tests have Pi in their name."
+      "note": "Ported: board selection, palette sections, window title, toasts, app keys, the switcher, the capture of scenes in another way, and Settings that save the appearance and the Spaces. The other modules are not. Deferred, and still counted here: the report-issue hooks, and the Copilot and Pi settings. They are in shared files, so they have no exact count of lines; 5 tests have Pi in their name."
     },
     {
       "name": "subspace-board-command",

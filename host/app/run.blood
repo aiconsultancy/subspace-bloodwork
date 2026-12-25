@@ -16,7 +16,8 @@ priv fn scroll_and_reveal<S, M: std.Storable>(mut a: App<S, M>, mut scene: ui.Sc
 /// Opens the window and runs until it closes. Sends [[Msg.Start]] first.
 ///
 /// Returns 0 on a clean exit and 2 when the window could not open.
-pub fn run<S: dashboard.SpaceSet<M> + std.Storable, M: std.Clone + std.Storable>(move app: App<S, M>) -> u8 needs { ui.WindowHost } {
+pub fn run<S: dashboard.SpaceSet<M> + std.Storable, M: std.Clone + std.Storable>(move app: App<S, M>, move store: Store) -> u8
+    needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Clock, core.former_ids.Installed, core.config.ChatDefault } {
     let r = ui.app.Runner.open<Win, Msg<M>>()
     defer r.close()
     let a = move app
@@ -43,6 +44,11 @@ pub fn run<S: dashboard.SpaceSet<M> + std.Storable, M: std.Clone + std.Storable>
         }
         if revealed is .Some(id) {
             let _ = r.send(mut a, .Main, .FocusSoon { id }, { mut a, move m, mut cmds => update(mut a, move m, mut cmds) })
+        }
+        for request in std.mem.take(mut a.requests) {
+            if store.serve(request.clone()) is .Some(reply) {
+                let _ = r.send(mut a, .Main, .Stored { reply: reply.clone() }, { mut a, move m, mut cmds => update(mut a, move m, mut cmds) })
+            }
         }
         if std.mem.replace(mut a.to_copy, .None) is .Some(text) {
             let _ = r.with_window(.Main, { mut sh => { let _ = sh.clipboard_write(text) } })

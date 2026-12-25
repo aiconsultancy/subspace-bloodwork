@@ -1,0 +1,101 @@
+namespace client_github.packages
+
+priv fn member_of(bound: client_github.BoundRead, organization: str) needs { http.Client } fails { core.http.Error } {
+    client_github.check_login(organization)?
+    let row = read_json<Membership>(bound, ["user", "memberships", "orgs", organization.clone()], [], .Membership)?
+    check_membership(row, organization)?
+}
+
+/// Checks the membership and the read access of the account, and returns the repository.
+priv fn readable(bound: client_github.BoundRead, repository: str) -> Repository needs { http.Client } fails { core.http.Error } {
+    let client_github.Repo { owner, name } = client_github.Repo.parse(repository)?
+    member_of(bound, owner)?
+    repository_of(read_json<RawRepository>(bound, ["repos", owner, name], [], .Repository)?, repository)?
+}
+
+/// The path of a repository, with `more` after it.
+priv fn repository_path(repository: str, more: [str]) -> Vec<str> fails { core.http.Error } {
+    let client_github.Repo { owner, name } = client_github.Repo.parse(repository)?
+    let segments: Vec<str> = ["repos", owner, name]
+    for segment in more { segments.push(segment.clone()) }
+    segments
+}
+
+/// The organisations of which the account is an active member.
+pub fn organizations(bound: client_github.BoundRead) -> Vec<Organization> needs { http.Client } fails { core.http.Error } {
+    let found: Vec<Organization> = []
+    for row in read_pages<Membership>(bound, ["user", "memberships", "orgs"], [("state", "active")], .Membership)? {
+        found.push(organization_of(row)?)
+    }
+    found
+}
+
+/// The repositories of an organisation that the account can read.
+pub fn repositories(bound: client_github.BoundRead, organization: str) -> Vec<Repository>
+    needs { http.Client }
+    fails { core.http.Error } {
+    member_of(bound, organization)?
+    let query: Vec<(str, str)> = [("type", "all"), ("sort", "full_name")]
+    read_pages<Repository>(bound, ["orgs", organization.clone(), "repos"], query, .Repository)?
+}
+
+@derive(std.Json)
+priv struct CommitSha {
+    sha: str
+}
+
+/// The commit that `reference` names now.
+pub fn resolve(bound: client_github.BoundRead, repository: str, reference: RepositoryRef) -> Resolved
+    needs { http.Client }
+    fails { core.http.Error } {
+    let found = readable(bound, repository)?
+    let effective = effective_ref(reference, found.default_branch)?
+    let path = repository_path(repository, ["commits", expression(effective)?])?
+    let commit = read_json<CommitSha>(bound, path, [], .Reference)?.sha
+    if !client_github.is_sha(commit) { fail malformed(.Reference) }
+    Resolved { repository: found.full_name, reference: effective, commit }
+}
+
+pub fn releases(bound: client_github.BoundRead, repository: str) -> Vec<Release> needs { http.Client } fails { core.http.Error } {
+    let _ = readable(bound, repository)?
+    read_pages<Release>(bound, repository_path(repository, ["releases"])?, [], .Release)?
+}
+
+pub fn release(bound: client_github.BoundRead, repository: str, id: u64) -> Release needs { http.Client } fails { core.http.Error } {
+    let _ = readable(bound, repository)?
+    if id == 0 { fail client_github.invalid("Select a published release.") }
+    read_json<Release>(bound, repository_path(repository, ["releases", "$id"])?, [], .Release)?
+}
+
+/// The ZIP archive of a repository at a commit.
+pub fn download_repository(
+    bound: client_github.BoundRead,
+    repository: str,
+    commit: str,
+    limit: DownloadLimit = DownloadLimit.default(),
+) -> Vec<u8> needs { http.Client } fails { core.http.Error } {
+    let _ = readable(bound, repository)?
+    client_github.check_sha(commit)?
+    // The archive API wants GitHub's JSON media type, also for the bytes of a ZIP.
+    download(bound, repository_path(repository, ["zipball", commit.clone()])?, client_github.internal.JSON, limit, .Repository)?
+}
+
+/// Which ZIP asset to download.
+pub struct AssetChoice {
+    pub release_id: u64
+    /// The exact name.
+    pub name: str
+    pub include_prereleases: bool = false
+}
+
+/// A ZIP asset of a published release. A size above the limit is refused before the download starts.
+pub fn download_asset(
+    bound: client_github.BoundRead,
+    repository: str,
+    choice: AssetChoice,
+    limit: DownloadLimit = DownloadLimit.default(),
+) -> Vec<u8> needs { http.Client } fails { core.http.Error } {
+    let asset = asset_of(release(bound, repository, choice.release_id)?, choice.name, choice.include_prereleases)?
+    check_declared(limit, asset.size, .Asset)?
+    download(bound, repository_path(repository, ["releases", "assets", "${asset.id}"])?, OCTET_STREAM, limit, .Asset)?
+}

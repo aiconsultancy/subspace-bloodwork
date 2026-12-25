@@ -28,16 +28,16 @@ priv fn search_call(client: Client, document: str, query: str) -> client_github.
 }
 
 /// Partial data is kept: items of an organisation that asks for single sign-on are `null`.
-priv fn search_result(move result: Result<client_github.internal.Answer, Error>) -> SearchResult fails { Error } {
+priv fn search_result(move result: Result<client_github.internal.Answer, core.http.Error>) -> SearchResult fails { core.http.Error } {
     client_github.internal.decode<SearchData>((move result)?.data(true)?)?.search
 }
 
 /// Runs every search in one batch, then asks for the review decision and the diff size of the pull
 /// requests in a second batch. A search that failed or found nothing asks for no more, and a failed
 /// request of the second batch only leaves its fields out.
-priv fn run_searches(client: Client, login: str, searches: [Search]) -> Vec<Result<client_github.scope.Found, Error>> needs { Online } {
+priv fn run_searches(client: Client, login: str, searches: [Search]) -> Vec<Result<client_github.scope.Found, core.http.Error>> needs { Online } {
     let document = client_github.internal.section_query()
-    let rows: Vec<Result<SearchResult, Error>> = []
+    let rows: Vec<Result<SearchResult, core.http.Error>> = []
     for answer in move client_github.internal.send_as(.Some(login.clone()), [search_call(client, document, search.query) for search in searches]) {
         rows.push(try search_result(move answer))
     }
@@ -62,7 +62,7 @@ priv fn run_searches(client: Client, login: str, searches: [Search]) -> Vec<Resu
             at += 1
         }
     }
-    let found: Vec<Result<client_github.scope.Found, Error>> = []
+    let found: Vec<Result<client_github.scope.Found, core.http.Error>> = []
     for i in 0..rows.len() {
         found.push(match rows[i] {
             .Ok(main) => .Ok(client_github.scope.Found {
@@ -77,7 +77,7 @@ priv fn run_searches(client: Client, login: str, searches: [Search]) -> Vec<Resu
 /// One section: up to 50 items, most recently updated first. `repos` limits it to those
 /// repositories; `.None` is everything the account can see. A section that searches only named
 /// repositories is empty without any, and sends nothing.
-pub fn Client.section(client: Client, login: str, id: str, repos: Option<Vec<str>>) -> SectionResponse needs { Online } fails { Error } {
+pub fn Client.section(client: Client, login: str, id: str, repos: Option<Vec<str>>) -> SectionResponse needs { Online } fails { core.http.Error } {
     check_login(login)?
     let section = SectionDef.find(id)?
     let scoped: Option<Vec<str>> = if section.repos_only { .Some(repos.clone() ?? []) } else { repos.clone() }
@@ -88,8 +88,8 @@ pub fn Client.section(client: Client, login: str, id: str, repos: Option<Vec<str
 }
 
 /// The first failure, or all searches as one section.
-priv fn section_response(login: str, section: SectionDef, move results: Vec<Result<client_github.scope.Found, Error>>) -> SectionResponse
-    fails { Error } {
+priv fn section_response(login: str, section: SectionDef, move results: Vec<Result<client_github.scope.Found, core.http.Error>>) -> SectionResponse
+    fails { core.http.Error } {
     let found: Vec<client_github.scope.Found> = []
     for result in move results { found.push((move result)?) }
     let client_github.scope.Found { total, items } = client_github.scope.merge(found)
@@ -99,7 +99,7 @@ priv fn section_response(login: str, section: SectionDef, move results: Vec<Resu
 /// The ID of a section and what came of it.
 pub struct SectionResult {
     pub id: str
-    pub result: Result<SectionResponse, Error>
+    pub result: Result<SectionResponse, core.http.Error>
 }
 
 /// Every section of the account, in the order of [[SECTIONS]], in two batches of requests.
@@ -115,7 +115,7 @@ pub fn Client.sections(client: Client, login: str) -> Vec<SectionResult> needs {
     let sections: Vec<SectionResult> = []
     let at: u64 = 0
     for section in SECTIONS {
-        let own: Vec<Result<client_github.scope.Found, Error>> = []
+        let own: Vec<Result<client_github.scope.Found, core.http.Error>> = []
         if !section.repos_only {
             own.push(results.replace(at, .Err(client_github.internal.unreachable())) ?? .Err(client_github.internal.unreachable()))
             at += 1

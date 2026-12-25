@@ -1,0 +1,36 @@
+namespace client_github.packages
+
+/// A download that read `length` bytes and stopped at `end`.
+priv fn downloaded(length: u64, declared: Option<u64>, end: client_github.internal.BodyEnd) -> client_github.internal.Partial
+    fails { http.InvalidHeader } {
+    let headers = http.ClientHeaders.new()
+    if declared is .Some(bytes) { headers.set("Content-Length", "$bytes")? }
+    client_github.internal.Partial { status: 200, headers, body: std.bytes.of_str("x".repeat(length)), end }
+}
+
+test "archive limit validates mib and bounds declared and streamed bytes" {
+    assert (try DownloadLimit.new(0)) is .Err(_)
+    assert (try DownloadLimit.new(1025)) is .Err(_)
+    let limit = DownloadLimit.new(1)?
+    assert archive_bytes(downloaded(1_048_576, .None, .Complete)?, limit, .Repository)?.len() == 1_048_576
+    let declared: Vec<Option<u64>> = [.None, .Some(1_048_577), .Some(2_097_152)]
+    for size in declared {
+        let refused = try archive_bytes(downloaded(1_048_576, size, .Cut)?, limit, .Repository)
+        assert status_of(refused) == 413
+        let message = message_of(refused)
+        assert message.contains("MiB")
+        assert message.contains("1 MiB")
+        assert message.contains("github.packageDownloadLimitMiB")
+        assert message.contains("folder path")
+    }
+    assert (try DownloadLimit.new(1024)) is .Ok(_)
+}
+
+test "default archive limit accepts packages above the old limit" {
+    let limit = DownloadLimit.default()
+    check_declared(limit, 65 * 1_048_576, .Asset)?
+    let message = message_of(try check_declared(limit, 301 * 1_048_576, .Asset))
+    assert message.contains("301.00 MiB")
+    assert message.contains("300 MiB")
+    assert !message.contains("folder path")
+}

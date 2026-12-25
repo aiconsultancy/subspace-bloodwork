@@ -5,7 +5,7 @@ priv const RUN_PAGES: u64 = 3
 
 priv fn pinned_pages<T: std.Json>(work: client_github.PinnedWork, request: PageRequest) -> Page<T>
     needs { client_github.Online, client_github.Cache }
-    fails { client_github.Error } {
+    fails { core.http.Error } {
     let api = work.api_url().to_owned()
     let next: Option<str> = .Some(first_url(api, request)?)
     let items: Vec<T> = []
@@ -23,20 +23,20 @@ priv fn pinned_pages<T: std.Json>(work: client_github.PinnedWork, request: PageR
 
 pub fn recent_action_runs(work: client_github.PinnedWork, repo: str) -> Page<WorkflowRun>
     needs { client_github.Online, client_github.Cache }
-    fails { client_github.Error } {
+    fails { core.http.Error } {
     let request = PageRequest { repo: repo.clone(), endpoint: "actions/runs", key: "workflow_runs", max_pages: RUN_PAGES }
     pinned_pages<WorkflowRun>(work, request)?
 }
 
 pub fn action_run(work: client_github.PinnedWork, repo: str, run_id: u64) -> WorkflowRun
     needs { client_github.Online, client_github.Cache }
-    fails { client_github.Error } {
+    fails { core.http.Error } {
     work.rest_json<WorkflowRun>(action_url(work.api_url().to_owned(), repo, "actions/runs/$run_id", [])?)?
 }
 
 pub fn action_jobs(work: client_github.PinnedWork, repo: str, run_id: u64) -> Page<Job>
     needs { client_github.Online, client_github.Cache }
-    fails { client_github.Error } {
+    fails { core.http.Error } {
     let request = jobs_request(repo, run_id, 0)
     pinned_pages<Job>(work, request)?
 }
@@ -44,12 +44,12 @@ pub fn action_jobs(work: client_github.PinnedWork, repo: str, run_id: u64) -> Pa
 /// The deployments without their statuses.
 pub fn action_deployments(work: client_github.PinnedWork, repo: str) -> Page<Deployment>
     needs { client_github.Online, client_github.Cache }
-    fails { client_github.Error } {
+    fails { core.http.Error } {
     pinned_pages<Deployment>(work, PageRequest { repo: repo.clone(), endpoint: "deployments" })?
 }
 
 pub fn action_releases(work: client_github.PinnedWork, repo: str) -> Page<Release>
     needs { client_github.Online, client_github.Cache }
-    fails { client_github.Error } {
+    fails { core.http.Error } {
     pinned_pages<Release>(work, PageRequest { repo: repo.clone(), endpoint: "releases" })?
 }

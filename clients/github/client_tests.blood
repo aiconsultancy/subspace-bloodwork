@@ -78,7 +78,7 @@ test "rate limits and missing items map to statuses" {
 
 test "an environment token gives the one account that it belongs to" {
     provide { http.Client.Stub(.empty()), client_test_support.Mock, Says(200, viewer_json("U", "ann")), client_github.fixture.Signed(.Environment, "x", "t"), std.sys.Clock.Fixed } {
-        assert test_client().accounts()? == Accounts { logins: ["ann"], active: .Some("ann") }
+        assert test_client().accounts()? == core.credentials.GitHubAccounts { logins: ["ann"], active: .Some("ann") }
     }
     provide { http.Client.Stub(.empty()), client_test_support.Mock, Says(500, ""), client_github.fixture.Signed(.GhCli, "bob", "t"), std.sys.Clock.Fixed } {
         assert test_client().accounts()?.logins == ["bob"]
@@ -87,7 +87,7 @@ test "an environment token gives the one account that it belongs to" {
 }
 
 test "the owner of a credential is asked once and checked" {
-    let credential = Credential { value: core.Secret.new("t"), source: .Environment("GH_TOKEN") }
+    let credential = core.credentials.Credential { value: core.Secret.new("t"), source: .Environment("GH_TOKEN") }
     provide { http.Client.Stub(.empty()), client_test_support.Mock, Says(200, r#"{"login":"ann"}"#), std.sys.Clock.Fixed } {
         assert test_client().credential_login(credential)? == "ann"
         assert client_test_support.line(client_test_support.requests()[0]) == "GET /user"

@@ -1,0 +1,106 @@
+namespace client_github.packages
+
+/// Verifies `ann`, changes the token, and then finds no membership.
+priv layer NoMembership: client_test_support.Answers needs { client_github.fixture.Tokens } {
+    fn reply(request: http.ClientRequest, _earlier: [http.ClientRequest]) -> http.StubReply {
+        assert authorization(request) == "Bearer dummy-test-only-bound-token"
+        match path_of(request) {
+            "/graphql" => {
+                client_github.fixture.Tokens.set("ann", "dummy-test-only-other-token")
+                ok(viewer_json("ann"))
+            },
+            "/user/memberships/orgs/acme" => client_test_support.json(404, r#"{"message":"dummy-test-only-bound-token"}"#),
+            "/repos/acme/public" => ok(BOARD.replace("acme/board", "acme/public")),
+            _ => ok("{\"sha\":\"${commit_sha()}\"}"),
+        }
+    }
+}
+
+test "public repo does not bypass membership or retry with changed token" {
+    provide { http.Client.Stub(.empty()), client_test_support.Mock, NoMembership, client_github.fixture.Signed(.Environment, "ann", "dummy-test-only-bound-token"), std.sys.Clock.Fixed } {
+        let refused = try resolve(bind("ann")?, "acme/public", .DefaultBranch)
+        assert status_of(refused) == 404
+        assert !message_of(refused).contains("dummy-test-only")
+        assert client_test_support.requests().len() == 2
+    }
+}
+
+/// Answers for `acme/board`, with a commit and an archive.
+priv layer Board: client_test_support.Answers {
+    fn reply(request: http.ClientRequest, _earlier: [http.ClientRequest]) -> http.StubReply {
+        assert authorization(request) == "Bearer $TOKEN"
+        let path = path_of(request)
+        if path == "/repos/acme/board/commits/refs%2Fheads%2Ftrunk" { return ok("{\"sha\":\"${commit_sha()}\"}") }
+        if path.starts_with("/repos/acme/board/zipball/") { return ok(r#"{"dummy":"not a real ZIP; tests native client bytes only"}"#) }
+        discovery(request, "ann")
+    }
+}
+
+test "each operation checks membership and repository before commit or download" {
+    provide { http.Client.Stub(.empty()), client_test_support.Mock, Board, client_github.fixture.Signed(.Environment, "ann", TOKEN), std.sys.Clock.Fixed } {
+        let bound = bind("ann")?
+        let resolved = resolve(bound, "acme/board", .DefaultBranch)?
+        assert resolved.commit == commit_sha()
+        assert resolved.reference == RepositoryRef.Branch { name: "trunk" }
+        assert !download_repository(bound, "acme/board", commit_sha())?.is_empty()
+        assert count_of("/user/memberships/orgs/acme") == 2
+        assert count_of("/repos/acme/board") == 2
+    }
+}
+
+priv layer Discovery: client_test_support.Answers {
+    fn reply(request: http.ClientRequest, _earlier: [http.ClientRequest]) -> http.StubReply {
+        assert authorization(request) == "Bearer $TOKEN"
+        if path_of(request).contains("/releases/assets/") {
+            assert client_test_support.header(request, "accept") == "application/octet-stream"
+        }
+        discovery(request, "ann")
+    }
+}
+
+test "organization repository and release discovery stay bound to one credential" {
+    provide { http.Client.Stub(.empty()), client_test_support.Mock, Discovery, client_github.fixture.Signed(.Environment, "ann", TOKEN), std.sys.Clock.Fixed } {
+        let bound = bind("ann")?
+        assert organizations(bound)?[0].login == "acme"
+        assert repositories(bound, "acme")?[0].full_name == "acme/board"
+        assert releases(bound, "acme/board")?[0].id == 7
+        assert release(bound, "acme/board", 7)?.tag_name == "v1"
+        assert !download_asset(bound, "acme/board", AssetChoice { release_id: 7, name: "board.zip" })?.is_empty()
+        assert (try download_asset(bound, "acme/board", AssetChoice { release_id: 7, name: "another.zip" })) is .Err(_)
+    }
+}
+
+/// Every page of the repositories is full.
+priv layer Endless: client_test_support.Answers {
+    fn reply(request: http.ClientRequest, _earlier: [http.ClientRequest]) -> http.StubReply {
+        if path_of(request) != "/orgs/acme/repos" { return discovery(request, "ann") }
+        let row = r#"{"full_name":"acme/test-only-board","default_branch":"trunk"}"#
+        ok("[$row${",$row".repeat(99)}]")
+    }
+}
+
+test "pagination fails bounded instead of returning an incomplete discovery" {
+    provide { http.Client.Stub(.empty()), client_test_support.Mock, Endless, client_github.fixture.Signed(.Environment, "ann", TOKEN), std.sys.Clock.Fixed } {
+        assert message_of(try repositories(bind("ann")?, "acme")).contains("1,000")
+        assert count_of("/orgs/acme/repos") == 10
+    }
+}
+
+/// Gives the archive only to a request for GitHub's JSON media type.
+priv layer WantsJson: client_test_support.Answers {
+    fn reply(request: http.ClientRequest, _earlier: [http.ClientRequest]) -> http.StubReply {
+        assert authorization(request) == "Bearer $TOKEN"
+        if !path_of(request).contains("/zipball/") { return discovery(request, "ann") }
+        if client_test_support.header(request, "accept") != "application/vnd.github+json" {
+            return client_test_support.json(415, r#"{"message":"test-only unsupported Accept"}"#)
+        }
+        ok("test-only archive bytes")
+    }
+}
+
+test "repository archive uses github json accept not release asset media type" {
+    provide { http.Client.Stub(.empty()), client_test_support.Mock, WantsJson, client_github.fixture.Signed(.Environment, "ann", TOKEN), std.sys.Clock.Fixed } {
+        let archive = download_repository(bind("ann")?, "acme/board", commit_sha())?
+        assert std.text.from_utf8(archive)? == "test-only archive bytes"
+    }
+}

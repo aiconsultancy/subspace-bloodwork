@@ -4,9 +4,6 @@
 /// switcher, the palette, Settings and toasts. A Space owns its view, commands and items.
 namespace shell
 
-@derive(Eq, Show, Copy)
-pub enum Page { Appearance, Spaces, Keys }
-
 /// Everything that can happen in the shell. `Space` carries a message of the app's own Spaces.
 pub enum Msg<M> {
     /// The window opened. Sent once.
@@ -32,6 +29,11 @@ pub enum Msg<M> {
     SetTheme { theme: dashboard.Theme }
     SetDensity { density: dashboard.Density }
     SwitchSpace { ix: u64 }
+    SaveSettings
+    /// Close Settings without a save.
+    DiscardSettings
+    /// The answer to a [[Request]].
+    Stored { reply: Reply }
     ToastAct { id: u64 }
     ToastClose { id: u64 }
 }
@@ -40,7 +42,7 @@ pub enum Msg<M> {
 pub enum Overlay<M> {
     None
     Palette { palette: Palette<M> }
-    Settings { page: Page }
+    Settings { edit: Edit }
 }
 
 pub struct ShownToast<M> { pub id: u64, pub toast: dashboard.Toast<Msg<M>> }
@@ -53,6 +55,8 @@ pub struct App<S, M> {
     pub order: Vec<u64>
     /// Whether each Space is on, by position in `infos`. At least one is.
     pub on: Vec<bool>
+    /// What the product decides for each Space when nothing is saved, by position in `infos`.
+    pub default_on: Vec<bool>
     pub active: u64 = 0
     pub theme: dashboard.Theme = .Serum
     pub density: dashboard.Density = .Regular
@@ -65,6 +69,12 @@ pub struct App<S, M> {
     pub to_reveal: Option<ui.Id> = .None
     /// One page to scroll, down when true. [[run]] takes it.
     pub to_scroll: Option<bool> = .None
+    /// What to save or open. [[run]] takes them after each turn, because only it can reach the files.
+    pub requests: Vec<Request> = []
+    /// Whether the choices go to files. Without files they last for the run.
+    pub saves: bool = false
+    /// What the files held that the app cannot use. The start shows them.
+    pub notices: Vec<str> = []
     /// Messages to send after [[Msg.Start]]. They cannot be a field of `Start`: Blood 0.0.23 does
     /// not build a generic type that contains itself (anomalyco/blood#700).
     pub first: Vec<Msg<M>> = []
@@ -88,11 +98,21 @@ pub fn App.new<S: dashboard.SpaceSet<M>, M>(product: product.Product, move space
     if sets.active.is_empty() { fail .AllOff }
     let on = Vec.filled<bool>(infos.len(), false)
     for ix in sets.active { on[ix] = true }
+    let default_on = Vec.filled<bool>(infos.len(), false)
+    for b in product.boards { if position_of(infos, b.id.as_str().to_owned()) is .Some(ix) { default_on[ix] = b.default_enabled } }
     let recent_items = Vec.filled<Vec<str>>(infos.len(), [])
     App {
-        spaces: move spaces, product: product.display_name.clone(), infos: move infos, on: move on
+        spaces: move spaces, product: product.display_name.clone(), infos: move infos, on: move on, default_on: move default_on
         active: sets.active[0], order: move sets.included, recent_items: move recent_items
     }
+}
+
+/// Shows the saved appearance, and saves later choices. `saved.choices` goes to [[App.new]].
+pub fn App.restore<S, M>(mut a: App<S, M>, saved: Saved) {
+    a.theme = saved.theme
+    a.density = saved.density
+    a.notices = saved.notices.clone()
+    a.saves = true
 }
 
 pub fn App.tokens<S, M>(a: App<S, M>) -> dashboard.Tokens { dashboard.Tokens.new(a.theme, a.density) }
@@ -120,6 +140,7 @@ pub fn update<S: dashboard.SpaceSet<M>, M: std.Clone + std.Storable>(mut a: App<
     match move msg {
         .Start => {
             tell(mut a, a.active, .Activate, mut cmds)
+            for text in std.mem.take(mut a.notices) { add_toast(mut a, dashboard.Toast { text: text.clone(), tone: .Error }, mut cmds) }
             // A timer gives each message its own turn, so a focus effect finds the control it needs.
             let first = std.mem.take(mut a.first)
             for m in move first { cmds.after(std.time.millis(a.first_after_ms), move m) }
@@ -135,16 +156,13 @@ pub fn update<S: dashboard.SpaceSet<M>, M: std.Clone + std.Storable>(mut a: App<
             if n < shown.len() { show(mut a, shown[n], "", mut cmds) }
         }
         .Reload => tell(mut a, a.active, .Reload, mut cmds)
-        .OpenPalette { mode } => {
+        .OpenPalette { mode } => if !a.unsaved() {
             let palette = open_palette(a, mode)
             open(mut a, .Palette { palette: move palette }, mut cmds)
             cmds.focus(palette_field())
         }
-        .OpenSettings { page } => {
-            open(mut a, .Settings { page }, mut cmds)
-            cmds.focus(settings_page(page))
-        }
-        .CloseOverlay => close(mut a, mut cmds)
+        .OpenSettings { page } => open_settings(mut a, page, mut cmds)
+        .CloseOverlay => if a.overlay is .Settings { .. } { leave_settings(mut a, mut cmds) } else { close(mut a, mut cmds) }
         .Query { text } => if a.overlay is .Palette { palette } {
             let next = palette.clone()
             next.search(move text, a.recent_commands, a.recent_items[next.space])
@@ -159,9 +177,18 @@ pub fn update<S: dashboard.SpaceSet<M>, M: std.Clone + std.Storable>(mut a: App<
         .FocusSoon { id } => cmds.after(std.time.millis(0), .Focus { id })
         .Focus { id } => cmds.focus(id)
         .ScrollPage { down } => a.to_scroll = .Some(down)
-        .SetTheme { theme } => a.theme = theme
-        .SetDensity { density } => a.density = density
-        .SwitchSpace { ix } => switch_space(mut a, ix, mut cmds)
+        .SetTheme { theme } => {
+            a.theme = theme
+            save_appearance_now(mut a)
+        }
+        .SetDensity { density } => {
+            a.density = density
+            save_appearance_now(mut a)
+        }
+        .SwitchSpace { ix } => switch_space(mut a, ix)
+        .SaveSettings => save_settings(mut a)
+        .DiscardSettings => discard_settings(mut a, mut cmds)
+        .Stored { reply } => stored(mut a, move reply, mut cmds)
         .ToastAct { id } => {
             for i in 0..a.toasts.len() {
                 if a.toasts[i].id != id { continue }
@@ -174,9 +201,10 @@ pub fn update<S: dashboard.SpaceSet<M>, M: std.Clone + std.Storable>(mut a: App<
     }
 }
 
-/// Makes the Space at `ix` the visible one, then opens `item` in it.
+/// Makes the Space at `ix` the visible one, then opens `item` in it. Does nothing while Settings holds
+/// a choice that is not saved.
 priv fn show<S: dashboard.SpaceSet<M>, M: std.Clone + std.Storable>(mut a: App<S, M>, ix: u64, item: str, mut cmds: ui.Cmds<Msg<M>>) {
-    if ix >= a.on.len() || !a.on[ix] { return }
+    if ix >= a.on.len() || !a.on[ix] || a.unsaved() { return }
     close(mut a, mut cmds)
     if ix != a.active {
         tell(mut a, a.active, .Deactivate, mut cmds)
@@ -227,6 +255,7 @@ priv fn drop_toast<S, M>(mut a: App<S, M>, id: u64) { a.toasts.retain({ t => t.i
 
 priv fn open<S: dashboard.SpaceSet<M>, M: std.Clone + std.Storable>(mut a: App<S, M>, move next: Overlay<M>, mut cmds: ui.Cmds<Msg<M>>) {
     let was_open = !(a.overlay is .None)
+    if a.overlay is .Settings { .. } { a.requests.push(.Close) }
     a.overlay = move next
     if !was_open { tell(mut a, a.active, .Covered { on: true }, mut cmds) }
 }
@@ -234,6 +263,7 @@ priv fn open<S: dashboard.SpaceSet<M>, M: std.Clone + std.Storable>(mut a: App<S
 /// Closes the overlay and gives the keyboard focus to the active Space's tab.
 priv fn close<S: dashboard.SpaceSet<M>, M: std.Clone + std.Storable>(mut a: App<S, M>, mut cmds: ui.Cmds<Msg<M>>) {
     if a.overlay is .None { return }
+    if a.overlay is .Settings { .. } { a.requests.push(.Close) }
     a.overlay = .None
     tell(mut a, a.active, .Covered { on: false }, mut cmds)
     cmds.focus(tab_id(a.active))
@@ -245,16 +275,4 @@ priv fn run_entry<S: dashboard.SpaceSet<M>, M: std.Clone + std.Storable>(mut a: 
     if entry.1 is .Some(label) { a.recent_commands = core.palette.push_recent(a.recent_commands, label.clone(), MAX_RECENT) }
     close(mut a, mut cmds)
     cmds.send(entry.0.clone())
-}
-
-/// Turns a Space on or off. The last Space that is on stays on.
-priv fn switch_space<S: dashboard.SpaceSet<M>, M: std.Clone + std.Storable>(mut a: App<S, M>, ix: u64, mut cmds: ui.Cmds<Msg<M>>) {
-    if !a.order.contains(ix) { return }
-    if !a.on[ix] { a.on[ix] = true; return }
-    if a.shown().len() == 1 { return }
-    a.on[ix] = false
-    if ix != a.active { return }
-    tell(mut a, ix, .Deactivate, mut cmds)
-    a.active = a.shown()[0]
-    tell(mut a, a.active, .Activate, mut cmds)
 }

@@ -1,0 +1,116 @@
+namespace client_github.packages
+
+priv fn transport_failure(kind: http.RequestError) -> http.ClientError {
+    .Request { method: .Get, url: "https://dummy:fake@example.test/", kind: kind.clone() }
+}
+
+// Rust also has a case for a failed connection to a proxy. Blood's HTTP client has no proxy, so it
+// has no such failure.
+test "network categories never include raw transport details" {
+    let detail = "dummy-test-only detail of https://dummy:fake@example.test/"
+    let failures: Vec<(http.ClientError, str)> = [
+        (transport_failure(.Tls { kind: .Handshake, detail: detail.clone() }), "TLS"),
+        (transport_failure(.Dns { host: "dummy.example.test", detail: detail.clone() }), "DNS"),
+        (transport_failure(.Timeout { phase: .Total }), "timed out"),
+        (transport_failure(.InvalidUrl { detail: detail.clone() }), "network connection"),
+        (
+            .Response {
+                method: .Get, url: detail.clone(), status: 0, headers: http.ClientHeaders.new(), body: []
+                kind: .Malformed { detail }
+            },
+            "malformed HTTP",
+        ),
+    ]
+    for (failure, expected) in failures {
+        let message = "${unreached(.Download, failure)}"
+        std.test.assert_eq(message, message.contains(expected), true)
+        assert message.contains("download the selected package")
+        assert !message.contains("dummy")
+        assert !message.contains("https://")
+    }
+}
+
+test "missing release and download errors name the failed operation" {
+    let release = "${rejected(.Release, 404)}"
+    assert release.contains("The selected release was not found")
+    assert release.contains("HTTP 404")
+    let download = "${rejected(.Download, 404)}"
+    assert download.contains("The package download was not found")
+    assert download.contains("HTTP 404")
+}
+
+/// Verifies `ann`, then answers with a text that is longer than 10 bytes.
+priv layer LongAnswer: client_test_support.Answers {
+    fn reply(request: http.ClientRequest, _earlier: [http.ClientRequest]) -> http.StubReply {
+        if path_of(request) == "/graphql" { return ok(viewer_json("ann")) }
+        ok("dummy-test-only response detail")
+    }
+}
+
+test "body errors distinguish size limits from read failures without raw details" {
+    provide { http.Client.Stub(.empty()), client_test_support.Mock, LongAnswer, client_github.fixture.Signed(.Environment, "ann", TOKEN), std.sys.Clock.Fixed } {
+        let excessive = try read_json<std.json.Value>(bind("ann")?, ["example"], [], .Download, 10)
+        assert status_of(excessive) == 413
+        assert message_of(excessive).contains("package size limit")
+        assert !message_of(excessive).contains("dummy-test-only")
+    }
+    // `unreadable` takes no cause, so it cannot repeat one.
+    assert "${unreadable(.Download)}".contains("response could not be read")
+}
+
+/// Verifies `ann` and lets it read `acme/board`, but answers a path with `part` in it with `status`.
+priv layer FailsAt(part: str, status: u16, body: str): client_test_support.Answers {
+    fn reply(request: http.ClientRequest, _earlier: [http.ClientRequest]) -> http.StubReply {
+        // The space stands for the end of the path, as in the request line that the Rust test reads.
+        if "${path_of(request)} ".contains(part) { return client_test_support.json(status, body) }
+        discovery(request, "ann")
+    }
+}
+
+/// How resolving the default branch of `acme/board` fails.
+priv fn resolve_error(part: str, status: u16, body: str) -> Result<Resolved, core.http.Error> {
+    provide { http.Client.Stub(.empty()), client_test_support.Mock, FailsAt(part, status, body), client_github.fixture.Signed(.Environment, "ann", TOKEN), std.sys.Clock.Fixed } {
+        try { resolve(bind("ann")?, "acme/board", .DefaultBranch)? }
+    }
+}
+
+priv const STAGES: [(str, str); 3] = [
+    ("/user/memberships/orgs/acme ", "organization membership"),
+    ("/repos/acme/board ", "repository"),
+    ("/commits/", "branch, tag or commit"),
+]
+
+test "package failures identify membership repository or reference without response text" {
+    for (part, context) in STAGES {
+        let refused = resolve_error(part, 404, r#"{"message":"dummy-test-only-response-secret"}"#)
+        assert status_of(refused) == 404
+        std.test.assert_eq(message_of(refused), message_of(refused).contains(context), true)
+        assert !message_of(refused).contains("dummy-test-only")
+    }
+}
+
+test "malformed package json names the failed stage without echoing the body" {
+    for (part, context) in STAGES {
+        let message = message_of(resolve_error(part, 200, "dummy-test-only malformed response"))
+        std.test.assert_eq(message, message.contains("malformed") && message.contains(context), true)
+        assert !message.contains("dummy-test-only")
+    }
+}
+
+test "package status errors distinguish auth proxy rate limit and service failures" {
+    let cases: [(u16, str); 7] = [
+        (401, "credential"),
+        (403, "repository read access"),
+        (407, "proxy"),
+        (415, "requested download format"),
+        (422, "GitHub rejected the request"),
+        (429, "rate limit"),
+        (503, "unavailable"),
+    ]
+    for (status, context) in cases {
+        let refused = resolve_error("/repos/acme/board ", status, "dummy-test-only error body")
+        assert status_of(refused) == status
+        std.test.assert_eq(message_of(refused), message_of(refused).contains(context), true)
+        assert !message_of(refused).contains("dummy-test-only")
+    }
+}

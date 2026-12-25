@@ -10,13 +10,32 @@ blood run demo.main -- --open palette
 ```
 
 Ported so far: the selection rules of `registry`, the section rules of
-`palette`, the window title, the toasts, the app keys, `capture` and a first
-Settings dialog. [docs/capture.md](../../docs/capture.md) explains the capture.
+`palette`, the window title, the toasts, the app keys, `capture`, and a Settings
+dialog that saves the appearance and the choice of Spaces. [docs/capture.md](../../docs/capture.md) explains the capture.
 
 ## Differences from Rust
 
-- `shell.Choices` holds the saved order and the enabled Spaces, because the
-  configuration of `core` is not ported. The app does not save it.
+- `update` cannot reach a file. It puts a `Request` in `App.requests`, and `run`
+  gives it to `Store` and sends the `Reply` back. The open `config.json` can hold a
+  token, so it stays in `Store`. No token is shown, and no secret is written.
+- Settings saves the choice of Spaces in `config.json`, and the theme and the row
+  spacing in `state.json`. It writes `config.json` only when that choice changed,
+  and changes only the `boards` object. The order of the Spaces is read, but there
+  is no control to change it.
+- The theme uses the key of the source, `appearance.theme`. The row spacing uses the
+  new key `appearance.row-spacing`, because `board.jig` holds density tokens that
+  this port does not have.
+- The appearance save reads `state.json` again and sets two keys. The source writes
+  the values that it read at the start, which can undo a change of another process.
+- The question about unsaved choices is in the foot of the dialog, not in a second
+  dialog.
+- A change of Spaces applies at once, so no message asks for a restart. The message
+  for a partial save has no "and need a restart".
+- The ported Settings tests use the switch of a Space and the theme, because the
+  switches for automatic refresh and for the question before quitting are not
+  ported. "board choices resolve product defaults and preserve untouched overrides"
+  has no assertions on `initial_enabled` and `initial_explicit`: a `SpaceChoice` holds
+  only a choice that changed.
 - `App.new` fails when every Space is off. In the source, Settings refuses such a
   choice, and Settings here keeps the last Space on.
 - F11 does not show the eleventh Space on Linux. The Linux host of `ui` uses it

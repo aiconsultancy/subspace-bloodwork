@@ -24,14 +24,14 @@ priv fn sent_body(request: http.ClientRequest) -> std.json.Value {
 
 priv fn json_of(text: str) -> std.json.Value { std.json.Value.parse(text) ?? .Null }
 
-priv fn status_of<T>(result: Result<T, client_github.Error>) -> u16 {
+priv fn status_of<T>(result: Result<T, core.http.Error>) -> u16 {
     match result {
-        .Err(error) => error.status() ?? 0,
+        .Err(error) => client_github.error_status(error) ?? 0,
         .Ok(_) => 200,
     }
 }
 
-priv fn message_of<T>(result: Result<T, client_github.Error>) -> str {
+priv fn message_of<T>(result: Result<T, core.http.Error>) -> str {
     match result {
         .Err(error) => "$error",
         .Ok(_) => "no error",

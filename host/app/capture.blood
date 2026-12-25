@@ -221,8 +221,11 @@ priv fn Camera.frame<S: dashboard.SpaceSet<M>, M: std.Clone + std.Storable>(mut 
     let active = c.scene.wants_frame()
     let _ = c.window.present_offscreen(mut c.scene, kind, active)
     if scroll_and_reveal(mut c.app, mut c.scene) is .Some(id) { c.send(.FocusSoon { id }) }
-    // Nothing leaves the capture: it has no clipboard.
+    // Nothing leaves the capture: it has no clipboard and no files.
     c.app.to_copy = .None
+    for request in std.mem.take(mut c.app.requests) {
+        if unsaved_reply(request) is .Some(reply) { c.send(.Stored { reply: reply.clone() }) }
+    }
     if c.filming {
         c.written += 1
         let name = ""
