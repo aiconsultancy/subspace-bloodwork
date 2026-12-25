@@ -112,8 +112,9 @@ What the numbers do not say:
 - They do not include the display, which adds up to one refresh.
 - They come from one computer: AMD Ryzen 7 H 255 with its Radeon 780M, and a compositor (Hyprland) without a
   screen, at 1280 by 800 and 60 Hz.
-- One very long message costs the engine more and more, because it copies the whole message for each piece.
-  During 4000 KiB, its task uses a full processor core. The window does not wait for it.
+- They are from before a fix in the engine. It copied the whole message for each piece, so 4000 KiB took 22 to 40
+  seconds with a full processor core. Now it takes 0.7 to 1.6 seconds, on the same computer with a load average of 10
+  to 26. This was measured without a window, with a program that takes the events each 16 ms.
 
 To measure again, run the app and `wtype` with `WAYLAND_DEBUG=1` in a compositor of its own, and compare the
 times of `zwp_virtual_keyboard_v1.key` and the next `wl_surface.commit`.

@@ -34,12 +34,32 @@ The environment of the system, `std.sys.SystemEnv` in `std.sys.Host`, cannot go 
 - `take_events` returns what waits, in order. At most 256 events wait. Streamed text (`ChatEvent.Delta`)
   can be lost when the queue is full; the complete row follows as `ChatEvent.Entry`.
 - A row replaces the earlier row with the same `id`.
+- A panel does not need a timer to look for events: see [Wake a window](#wake-a-window).
 - Every text is redacted before it waits. A word that still arrives is held back, so that a token in two
   pieces is not shown.
 - `Handle.attach_file` makes a private copy of a text file, and `Handle.read_attachment_image` reads an image.
   Both refuse links, and paths or text that look like credentials.
 - A test of the panel uses both ends: `link.with_events { queue => queue.push(..) }` and
   `link.next_command()`.
+
+## Wake a window
+
+`Bell` is a file descriptor that becomes readable when events wait. A window can watch it with `Shell.fd` of `ui.app`:
+
+```blood
+let bell = agent.Bell.open()?                   // one for the window; it can serve one engine after another
+scope {
+    let ringing = fork { link.ring(bell) }      // beside `agent.run`; it ends with the engine or the last handle
+    agent.run(link, setup, finder)
+    ringing.join_ok()
+}
+// In the window: `sh.fd(bell.fd(), Msg.Heard)`, and for that message:
+bell.hush()                                     // first this, so that a later event rings again
+for event in handle.take_events() { .. }
+```
+
+It rings one time for all events that wait, and one time when the engine stops. The tests watch the descriptor with
+`std.sys.Poll`. No window uses it yet.
 
 ## Only ACP
 

@@ -91,19 +91,17 @@ priv fn Transcript.add_chunk(mut t: Transcript, kind: EntryKind, update: std.jso
     let message = text_at(update, ["messageId"])
     let continues = t.open is .Some(open) && open.kind == kind && open.message == message
     let out = if continues { [] } else { t.confirm() }
-    let before = match t.open {
-        .Some(open) => open.clone(),
-        .None => Segment { id: t.next_row("text"), kind, message, text: "" },
-    }
-    t.open = .Some(Segment { text: "${before.text}$text", ..before })
+    // Taken out and put back, so that no piece copies the text before it. A long answer has many pieces.
+    let open = std.mem.replace<Option<Segment>>(mut t.open, .None) ?? Segment { id: t.next_row("text"), kind, message, text: "" }
+    open.text.push(text)
+    t.open = .Some(open)
     out.push(.Delta { kind, text })
     out
 }
 
 /// Confirms the streamed row, if one is open.
 priv fn Transcript.confirm(mut t: Transcript) -> Vec<Output> {
-    let .Some(open) = t.open.clone() else { return [] }
-    t.open = .None
+    let .Some(open) = std.mem.replace<Option<Segment>>(mut t.open, .None) else { return [] }
     let entry: Entry = match open.kind {
         .User => .User { text: open.text.clone() },
         .Thinking => .Thinking { text: open.text.clone() },
