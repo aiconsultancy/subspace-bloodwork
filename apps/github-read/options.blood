@@ -1,0 +1,96 @@
+/// The command line.
+namespace github_read
+
+/// Why the program does not start.
+@derive(Eq, Show)
+pub struct Refused { pub text: str }
+
+@derive(Eq)
+pub struct ReadOptions {
+    pub repo: str = ""
+    /// The account to read as. Without it, the client chooses as the app does.
+    pub login: Option<str> = .None
+    pub pull: u64 = 0
+    pub run: u64 = 0
+    pub commit: str = ""
+    pub folder: str = ""
+    pub destination: str = ""
+    pub pages: u64 = 3
+    pub per_page: u64 = 20
+}
+
+@derive(Eq)
+pub struct ProbeOptions {
+    pub api_url: str = ""
+    /// A file of certificates to trust in place of those of the computer.
+    pub ca: Option<str> = .None
+    pub private: bool = false
+}
+
+@derive(Eq)
+pub enum Command {
+    Help
+    Read(ReadOptions)
+    Probe(ProbeOptions)
+}
+
+priv fn number(name: str, value: str) -> u64 fails { Refused } {
+    std.num.parse_u64(value) ?? fail Refused { text: "$name needs a number" }
+}
+
+/// The pairs of a name and a value that follow the command.
+priv fn pairs(args: [str]) -> Vec<(str, str)> fails { Refused } {
+    let found: Vec<(str, str)> = []
+    let i: u64 = 1
+    while i < args.len {
+        if i + 1 == args.len { fail Refused { text: "${args[i]} needs a value" } }
+        found.push((args[i].clone(), args[i + 1].clone()))
+        i += 2
+    }
+    found
+}
+
+pub fn parse(args: Vec<str>) -> Command fails { Refused } {
+    if args.is_empty() || args.contains("--help") { return .Help }
+    match args[0] {
+        "read" => .Read(read_options(pairs(args.view_of())?)?),
+        "probe" => .Probe(probe_options(pairs(args.view_of())?)?),
+        _ => fail Refused { text: "the command is read or probe" },
+    }
+}
+
+priv fn read_options(given: [(str, str)]) -> ReadOptions fails { Refused } {
+    let options = ReadOptions {}
+    for (name, value) in given {
+        match name {
+            "--repo" => options.repo = value.clone(),
+            "--login" => options.login = .Some(value.clone()),
+            "--pull" => options.pull = number(name, value)?,
+            "--run" => options.run = number(name, value)?,
+            "--commit" => options.commit = value.clone(),
+            "--folder" => options.folder = value.clone(),
+            "--destination" => options.destination = value.clone(),
+            "--pages" => options.pages = number(name, value)?,
+            "--per-page" => options.per_page = number(name, value)?,
+            // A real token must not go to another server.
+            "--api-url" => fail Refused { text: "read asks GitHub only; use probe for another address" },
+            _ => fail Refused { text: "$name is not an option of read" },
+        }
+    }
+    if options.repo.is_empty() || options.destination.is_empty() { fail Refused { text: "read needs --repo and --destination" } }
+    options
+}
+
+priv fn probe_options(given: [(str, str)]) -> ProbeOptions fails { Refused } {
+    let options = ProbeOptions {}
+    for (name, value) in given {
+        match name {
+            "--api-url" => options.api_url = value.clone(),
+            "--ca" => options.ca = .Some(value.clone()),
+            "--private" => options.private = value == "true",
+            _ => fail Refused { text: "$name is not an option of probe" },
+        }
+    }
+    if options.api_url.is_empty() { fail Refused { text: "probe needs --api-url" } }
+    options
+}
