@@ -36,3 +36,4 @@ jobs:
       - run: blood test
       - run: blood run port_check.main -- parity
       - run: blood run port_check.main -- architecture
+      - run: blood run port_check.main -- evaluation

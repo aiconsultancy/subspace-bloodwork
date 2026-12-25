@@ -1,4 +1,4 @@
-/// `port-check`: checks `parity.json` and the layer rules against the packages in this repository.
+/// `port-check`: checks `parity.json`, the layer rules and the evaluation against the packages in this repository.
 Package {
     name: "port-check"
     entry: "port_check.main"

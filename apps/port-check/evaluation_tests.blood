@@ -1,0 +1,88 @@
+namespace port_check
+
+priv fn proof() -> Vec<Evidence> { [Evidence { label: "log", url: "docs/log.md#runs" }] }
+
+priv fn claim() -> Claim {
+    Claim {
+        id: "fast",
+        claim: "It is fast.",
+        source: Evidence { label: "README", url: "https://example.org/readme" },
+        verdict: .Held,
+        finding: "2 s",
+        evidence: proof(),
+    }
+}
+
+priv fn evaluation(move claims: Vec<Claim>) -> Evaluation {
+    let cells = Map.new<str, str>()
+    cells.insert("skill", "yes")
+    Evaluation {
+        updated: "2026-01-02",
+        commit: "abc",
+        tools: [Tool {
+            id: "tool",
+            name: "Tool",
+            version: "1",
+            document: "docs/tool.md",
+            summary: "A tool.",
+            claims,
+            pros: [Point { text: "short", evidence: proof() }],
+            cons: [],
+            adoption: [],
+        }],
+        comparison: Comparison {
+            title: "Skills",
+            summary: "",
+            columns: [Column { id: "skill", name: "Skill", basis: .Used, sources: [] }],
+            rows: [Criterion { criterion: "Typed input", cells }],
+        },
+        questions: [Question { id: "open", question: "Why?", settled_by: "work" }],
+    }
+}
+
+test "a claim with evidence has no problem" {
+    assert evaluation([claim()]).problems() == []
+    assert evaluation([Claim { verdict: .NotTested, evidence: [], ..claim() }]).problems() == []
+}
+
+test "a verdict, an advantage and a column from documents need evidence" {
+    let bad = evaluation([Claim { verdict: .Failed, evidence: [], ..claim() }])
+    bad.tools[0].cons.push(Point { text: "slow", evidence: [] })
+    bad.comparison.columns[0].basis = .Documents
+    assert bad.problems() == ["fast: needs evidence", "tool: slow: needs evidence", "column skill: needs evidence"]
+}
+
+test "an id is used once" {
+    let bad = evaluation([claim(), claim(), Claim { id: "open", ..claim() }])
+    assert bad.problems() == ["fast: listed twice", "open: listed twice"]
+}
+
+test "each row of the comparison has a text for each column" {
+    let bad = evaluation([])
+    bad.comparison.columns.push(Column { id: "script", name: "Script", basis: .Used, sources: [] })
+    bad.comparison.rows[0].cells.insert("other", "?")
+    bad.comparison.rows[0].cells.insert("third", "?")
+    assert bad.problems() == ["Typed input: no text for script", "Typed input: has a text for an unknown column"]
+}
+
+test "a link leads to a file of the repository or to https" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("repo/docs")?
+        std.sys.write_text("repo/docs/tool.md", "")?
+        std.sys.write_text("repo/docs/log.md", "")?
+        assert evaluation([claim()]).link_problems("repo")? == []
+        let bad = evaluation([Claim { source: Evidence { label: "x", url: "http://example.org" }, ..claim() }])
+        bad.tools[0].document = "docs/../../secret.md"
+        assert bad.link_problems("repo")? == [
+            "docs/../../secret.md: no such file in this repository",
+            "http://example.org: no such file in this repository",
+        ]
+    }
+}
+
+test "the verdict names are those that the site reads" {
+    let names: Vec<Verdict> = [.Held, .Partly, .Failed, .NotTested]
+    assert std.json.encode(names) == "[\"held\",\"partly\",\"failed\",\"not-tested\"]"
+    let answers: Vec<Answer> = [.Yes, .WithLimits, .No, .NotTested]
+    assert std.json.encode(answers) == "[\"yes\",\"with-limits\",\"no\",\"not-tested\"]"
+}
