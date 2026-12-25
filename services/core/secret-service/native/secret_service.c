@@ -14,6 +14,8 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #ifdef SUBSPACE_CHECK_HEADERS
 #include <libsecret/secret.h>
@@ -155,16 +157,19 @@ struct call {
 };
 
 /* Whether `bus` is the address that GLib takes for the session bus of this process. libsecret can
- * use no other bus, so a caller that means another one, such as a test, must not get through. */
+ * use no other bus, so a caller that means another one, such as a test, must not get through.
+ * Without the variable and without the socket, GLib would start a new bus with `dbus-launch`. */
 static int is_session_bus(const char *bus) {
     const char *address = getenv("DBUS_SESSION_BUS_ADDRESS");
     if (address && *address) return !strcmp(address, bus);
     const char *folder = getenv("XDG_RUNTIME_DIR");
     static const char prefix[] = "unix:path=";
-    size_t length = folder ? strlen(folder) : 0;
-    return length && !strncmp(bus, prefix, sizeof prefix - 1) &&
-           !strncmp(bus + sizeof prefix - 1, folder, length) &&
-           !strcmp(bus + sizeof prefix - 1 + length, "/bus");
+    if (!folder || !*folder || strncmp(bus, prefix, sizeof prefix - 1)) return 0;
+    const char *path = bus + sizeof prefix - 1;
+    size_t length = strlen(folder);
+    struct stat socket;
+    return !strncmp(path, folder, length) && !strcmp(path + length, "/bus") && !stat(path, &socket) &&
+           S_ISSOCK(socket.st_mode) && socket.st_uid == geteuid();
 }
 
 /* Notes that a person dismissed a prompt: libsecret does not report it. Runs on GLib's thread. */
