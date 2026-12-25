@@ -1,0 +1,213 @@
+/// Assays: a list Space with filters, a selection and a detail panel. All of its data is test data.
+namespace demo
+
+@derive(Eq, Show, Copy)
+pub enum AssayState { Queued, Running, Done, Failed }
+
+pub struct Assay {
+    pub id: str
+    pub name: str
+    pub state: AssayState
+    pub reading: str
+    pub note: str
+}
+
+@derive(Eq, Show, Copy)
+pub enum Filter { All, Only(AssayState) }
+
+pub enum AssayMsg {
+    Choose { filter: Filter }
+    Select { id: str }
+    /// Move the selection in the visible list.
+    Next
+    Previous
+    RunAgain { id: str }
+    /// Undo of `RunAgain`.
+    Restore { id: str, state: AssayState }
+    Loaded
+}
+
+pub struct Assays {
+    pub rows: Vec<Assay> = test_assays()
+    pub filter: Filter = .All
+    pub selected: str = ""
+    pub loading: bool = false
+}
+
+/// Invented rows. They do not come from a laboratory or a service.
+pub fn test_assays() -> Vec<Assay> {
+    [
+        Assay { id: "T-101", name: "Ferritin, sample A", state: .Done, reading: "84 test units", note: "Second run agrees with the first." }
+        Assay { id: "T-102", name: "Ferritin, sample B", state: .Running, reading: "", note: "Started by the test fixture." }
+        Assay { id: "T-103", name: "Haematocrit, sample A", state: .Done, reading: "41 test units", note: "" }
+        Assay { id: "T-104", name: "Haematocrit, sample C", state: .Failed, reading: "", note: "The fixture stops this run on purpose." }
+        Assay { id: "T-105", name: "Platelet count, sample B", state: .Queued, reading: "", note: "" }
+        Assay { id: "T-106", name: "Platelet count, sample D", state: .Done, reading: "230 test units", note: "" }
+        Assay { id: "T-107", name: "Clotting time, sample D", state: .Queued, reading: "", note: "Waits for T-106." }
+    ]
+}
+
+pub fn AssayState.title(s: AssayState) -> str {
+    match s { .Queued => "Queued", .Running => "Running", .Done => "Done", .Failed => "Failed" }
+}
+
+priv fn AssayState.tone(s: AssayState) -> dashboard.Tone {
+    match s { .Queued => .Muted, .Running => .Blue, .Done => .Green, .Failed => .Red }
+}
+
+priv const FILTERS: [Filter; 5] = [.All, .Only(.Queued), .Only(.Running), .Only(.Done), .Only(.Failed)]
+
+priv fn Filter.title(f: Filter) -> str { match f { .All => "All assays", .Only(s) => s.title() } }
+priv fn Filter.shows(f: Filter, a: Assay) -> bool { match f { .All => true, .Only(s) => a.state == s } }
+
+priv fn Assays.count(s: Assays, f: Filter) -> u64 {
+    let n: u64 = 0
+    for a in s.rows { if f.shows(a) { n += 1 } }
+    n
+}
+
+priv fn Assays.index(s: Assays, id: str) -> Option<u64> {
+    for i in 0..s.rows.len() { if s.rows[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Moves the selection by one visible row. It stops at the ends.
+priv fn Assays.step(mut s: Assays, down: bool) {
+    let shown: Vec<u64> = []
+    for i in 0..s.rows.len() { if s.filter.shows(s.rows[i]) { shown.push(i) } }
+    if shown.is_empty() { return }
+    let at: Option<u64> = .None
+    for i in 0..shown.len() { if s.rows[shown[i]].id == s.selected { at = .Some(i) } }
+    let next = match at {
+        .None => 0
+        .Some(i) => if down { std.num.min(i + 1, shown.len() - 1) } else { i.saturating_sub(1) }
+    }
+    s.selected = s.rows[shown[next]].id.clone()
+}
+
+impl dashboard.Space<AssayMsg> for Assays {
+    fn info() -> dashboard.Info {
+        dashboard.Info { id: "assays", title: "Assays", description: "Test runs with their state and readings. Test data only.", icon: .Flask }
+    }
+
+    fn on(mut s: Self, move msg: AssayMsg, mut out: dashboard.Outbox<AssayMsg>) {
+        match move msg {
+            .Choose { filter } => {
+                s.filter = filter
+                if s.index(s.selected) is .Some(i) && !filter.shows(s.rows[i]) { s.selected = "" }
+            }
+            .Select { id } => { out.events.push(.Opened { id: id.clone() }); s.selected = move id }
+            .Next => s.step(true)
+            .Previous => s.step(false)
+            .RunAgain { id } => {
+                let .Some(i) = s.index(id) else { return }
+                let before = s.rows[i].state
+                s.rows[i].state = .Queued
+                out.offer("$id is queued again.", "Undo", .Restore { id: move id, state: before })
+            }
+            .Restore { id, state } => if s.index(id) is .Some(i) { s.rows[i].state = state }
+            .Loaded => { s.loading = false; s.rows = test_assays(); out.info("Loaded the test data again.") }
+        }
+    }
+
+    fn reload(mut s: Self, mut out: dashboard.Outbox<AssayMsg>) {
+        if s.loading { return }
+        s.loading = true
+        out.cmds.after(std.time.millis(600), .Loaded)
+    }
+
+    fn signal(mut s: Self, sig: dashboard.Signal, mut out: dashboard.Outbox<AssayMsg>) {
+        if sig is .Open { id } && s.index(id) is .Some(_) {
+            s.filter = .All
+            out.cmds.send(.Select { id: id.clone() })
+        }
+    }
+
+    fn facts(s: Self) -> dashboard.Facts {
+        let failed = s.count(.Only(.Failed))
+        dashboard.Facts {
+            badge: if failed == 0 { "" } else { "$failed" }
+            status: if s.loading { "Test data · loading" } else { "Test data · ${s.rows.len()} assays" }
+            busy: s.loading
+        }
+    }
+
+    fn offers(s: Self) -> dashboard.Offers<AssayMsg> {
+        let o: dashboard.Offers<AssayMsg> = dashboard.Offers {}
+        if s.index(s.selected) is .Some(_) {
+            o.commands.push(dashboard.Command { label: "Run ${s.selected} again", keywords: "repeat retry", msg: .RunAgain { id: s.selected.clone() } })
+        }
+        for f in FILTERS {
+            if f != s.filter { o.commands.push(dashboard.Command { label: "Filter: ${f.title()}", keywords: "show state", msg: .Choose { filter: f } }) }
+        }
+        for a in s.rows { o.items.push(core.search.Document { id: a.id.clone(), title: a.name.clone(), meta: "${a.id} ${a.state.title()}" }) }
+        o
+    }
+
+    fn view(s: Self, t: dashboard.Tokens, mut v: ui.View<AssayMsg>) {
+        let w = v.width()
+        v.key(.Down, ui.Mods {}, .Next)
+        v.key(.Up, ui.Mods {}, .Previous)
+        v.row("page", ui.Box { h: .Fill }) { mut v =>
+            if w >= 620.0 {
+                dashboard.navigator(mut v, "Assays", t) { mut v =>
+                    for i in 0..FILTERS.len {
+                        let f = FILTERS[i]
+                        dashboard.nav_row(mut v, "filter-$i", f.title(), "${s.count(f)}", f == s.filter, t, .Choose { filter: f })
+                    }
+                }
+                dashboard.divider(mut v, "nav-line", t)
+            }
+            v.col("list", ui.Box { h: .Fill }) { mut v =>
+                v.row("head", ui.Box { h: .Fixed { pt: 40.0 }, align: .Center, gap: 10.0, pad: ui.Insets.xy(t.pad_x, 0.0) }) { mut v =>
+                    dashboard.heading(mut v, "title", s.filter.title(), t)
+                    dashboard.count(mut v, "test-data", "Test data", t.accent, t)
+                }
+                dashboard.hairline(mut v, "line", t)
+                v.scroll("rows", ui.Box { h: .Fill, pad: ui.Insets.all(6.0) }) { mut v =>
+                    for a in s.rows {
+                        if s.filter.shows(a) { assay_row(a, a.id == s.selected, t, mut v) }
+                    }
+                }
+            }
+            if w >= 860.0 {
+                dashboard.divider(mut v, "detail-line", t)
+                detail(s, t, mut v)
+            }
+        }
+    }
+}
+
+priv fn assay_row(a: Assay, selected: bool, t: dashboard.Tokens, mut v: ui.View<AssayMsg>) {
+    dashboard.row(mut v, a.id, "${a.id} ${a.name}, ${a.state.title()}", selected, t, .Select { id: a.id.clone() }) { mut v =>
+        dashboard.draw_icon(mut v, "mark", .Dot, 12.0, t.tone(a.state.tone()))
+        dashboard.key_hint(mut v, "id", a.id, t)
+        dashboard.body_text(mut v, "name", a.name, if selected { t.fg_strong } else { t.fg }, t)
+        v.space()
+        dashboard.caption(mut v, "state", a.state.title(), t.tone(a.state.tone()), t)
+    }
+}
+
+priv fn detail(s: Assays, t: dashboard.Tokens, mut v: ui.View<AssayMsg>) {
+    let st = v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets.all(t.pad_x) })
+    v.col("detail", ui.Box { w: .Fixed { pt: 288.0 }, h: .Fill, gap: 12.0, style: st }) { mut v =>
+        let .Some(i) = s.index(s.selected) else {
+            dashboard.body_text(mut v, "none", "Select an assay to see its detail.", t.muted, t)
+            return
+        }
+        let a = s.rows[i]
+        dashboard.heading(mut v, "name", a.name, t)
+        fact("Identifier", a.id, t, mut v)
+        fact("State", a.state.title(), t, mut v)
+        fact("Reading", if a.reading == "" { "No reading" } else { a.reading.clone() }, t, mut v)
+        if a.note != "" { fact("Note", a.note, t, mut v) }
+        dashboard.button(mut v, "again", "Run again", .Primary, t, .RunAgain { id: a.id.clone() })
+    }
+}
+
+priv fn fact(name: str, value: str, t: dashboard.Tokens, mut v: ui.View<AssayMsg>) {
+    v.col(name, ui.Box { gap: 2.0 }) { mut v =>
+        dashboard.caption(mut v, "name", name, t.muted, t)
+        dashboard.body_text(mut v, "value", value, t.fg, t)
+    }
+}

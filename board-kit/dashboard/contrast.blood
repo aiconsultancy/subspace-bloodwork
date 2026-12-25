@@ -1,0 +1,124 @@
+/// WCAG contrast for text, focus indicators and control outlines after sRGB alpha compositing.
+namespace dashboard.contrast
+
+// WCAG 2 relative luminance and sRGB transfer-function constants.
+priv const BLACK_LEVEL: f64 = 0.05
+priv const RED_WEIGHT: f64 = 0.2126
+priv const GREEN_WEIGHT: f64 = 0.7152
+priv const BLUE_WEIGHT: f64 = 0.0722
+priv const SRGB_LINEAR_THRESHOLD: f64 = 0.04045
+priv const SRGB_LINEAR_DIVISOR: f64 = 12.92
+priv const SRGB_OFFSET: f64 = 0.055
+priv const SRGB_SCALE: f64 = 1.055
+priv const SRGB_EXPONENT: f64 = 2.4
+
+/// A colour with sRGB channels and an alpha, each from 0 to 1.
+@derive(Copy, Eq, Show)
+pub struct Rgba { pub r: f64, pub g: f64, pub b: f64, pub a: f64 = 1.0 }
+
+@derive(Eq)
+pub enum Error {
+    BadColor { text: str }
+    BadChannel
+    NotOpaque
+}
+
+impl std.Show for Error {
+    fn show(e: Error, mut out: str) {
+        match e {
+            .BadColor { text } => out.push("invalid color $text")
+            .BadChannel => out.push("Contrast requires finite color channels between 0 and 1")
+            .NotOpaque => out.push("Contrast requires an opaque background or base color")
+        }
+    }
+}
+
+/// Composites `foreground` over an opaque background before measuring contrast.
+pub fn ratio(foreground: str, background: str) -> f64 fails { Error } {
+    let bg = opaque(parse(background)?)?
+    ratio_over(parse(foreground)?, bg)
+}
+
+/// Composites `bg` over an opaque base, then `fg` over that result.
+pub fn ratio_on(fg: str, bg: str, base: str) -> f64 fails { Error } {
+    let background = composite(parse(bg)?, opaque(parse(base)?)?)
+    ratio_over(parse(fg)?, background)
+}
+
+/// Composites `foreground` over an opaque `background` and measures the pair.
+pub fn ratio_over(foreground: Rgba, background: Rgba) -> f64 {
+    luminance_ratio(luminance(composite(foreground, background)), luminance(background))
+}
+
+/// The contrast of two opaque theme colours. `ui.Color` holds linear channels.
+pub fn ratio_of(first: ui.Color, second: ui.Color) -> f64 {
+    luminance_ratio(
+        weighted(first.r.to_f64(), first.g.to_f64(), first.b.to_f64()),
+        weighted(second.r.to_f64(), second.g.to_f64(), second.b.to_f64()),
+    )
+}
+
+pub fn composite(foreground: Rgba, background: Rgba) -> Rgba {
+    let remaining = 1.0 - foreground.a
+    Rgba {
+        r: foreground.r * foreground.a + background.r * remaining
+        g: foreground.g * foreground.a + background.g * remaining
+        b: foreground.b * foreground.a + background.b * remaining
+    }
+}
+
+/// Reads `#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`, `black` or `white`. A name can have an opacity in
+/// percent, as in `black/50`.
+pub fn parse(value: str) -> Rgba fails { Error } {
+    if value.starts_with("#") { return parse_hex(value)? }
+    let parts = value.split("/")
+    if parts.len() > 2 { fail .BadColor { text: value.clone() } }
+    let level: f64 = match parts[0] {
+        "black" => 0.0
+        "white" => 1.0
+        _ => fail .BadColor { text: value.clone() }
+    }
+    let a: f64 = if parts.len() == 1 { 1.0 } else {
+        let percent = try { std.num.parse_f64(parts[1])? } catch { _ => fail .BadColor { text: value.clone() } }
+        percent / 100.0
+    }
+    if !(a >= 0.0 && a <= 1.0) { fail .BadChannel }
+    Rgba { r: level, g: level, b: level, a }
+}
+
+priv fn parse_hex(value: str) -> Rgba fails { Error } {
+    let digits: Vec<u64> = []
+    for i in 1..value.len() {
+        let c = value.byte(i)
+        let d: u8 = if c >= '0' && c <= '9' { c - '0' }
+            else if c >= 'a' && c <= 'f' { c - 'a' + 10 }
+            else if c >= 'A' && c <= 'F' { c - 'A' + 10 }
+            else { fail .BadColor { text: value.clone() } }
+        digits.push(d.to_u64())
+    }
+    let n = digits.len()
+    let channels: Vec<f64> = []
+    if n == 3 || n == 4 {
+        for d in digits { channels.push((d * 17).to_f64() / 255.0) }
+    } else if n == 6 || n == 8 {
+        for i in 0..n / 2 { channels.push((digits[i * 2] * 16 + digits[i * 2 + 1]).to_f64() / 255.0) }
+    } else {
+        fail .BadColor { text: value.clone() }
+    }
+    Rgba { r: channels[0], g: channels[1], b: channels[2], a: if channels.len() == 4 { channels[3] } else { 1.0 } }
+}
+
+priv fn opaque(c: Rgba) -> Rgba fails { Error } { if c.a == 1.0 { c } else { fail .NotOpaque } }
+
+priv fn luminance(c: Rgba) -> f64 { weighted(linear(c.r), linear(c.g), linear(c.b)) }
+
+priv fn weighted(r: f64, g: f64, b: f64) -> f64 { RED_WEIGHT * r + GREEN_WEIGHT * g + BLUE_WEIGHT * b }
+
+priv fn luminance_ratio(first: f64, second: f64) -> f64 {
+    (std.f64.max(first, second) + BLACK_LEVEL) / (std.f64.min(first, second) + BLACK_LEVEL)
+}
+
+priv fn linear(channel: f64) -> f64 {
+    if channel <= SRGB_LINEAR_THRESHOLD { channel / SRGB_LINEAR_DIVISOR }
+    else { std.f64.pow((channel + SRGB_OFFSET) / SRGB_SCALE, SRGB_EXPONENT) }
+}

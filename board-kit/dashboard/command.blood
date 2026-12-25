@@ -1,0 +1,24 @@
+/// What a Space offers the palette. `core.palette` and `core.search` rank it.
+namespace dashboard
+
+/// A palette command. The shell sends `msg` when the person chooses it.
+pub struct Command<Msg> {
+    pub label: str
+    /// Extra words that match, separated by spaces.
+    pub keywords: str = ""
+    /// The key that does the same. The palette shows it.
+    pub shortcut: str = ""
+    /// What the recent commands store when the label changes with state, such as *Back to #ops*.
+    /// Empty stores the label.
+    pub recent_key: str = ""
+    pub msg: Msg
+}
+
+pub fn Command.recent<Msg>(c: Command<Msg>) -> str { if c.recent_key == "" { c.label.clone() } else { c.recent_key.clone() } }
+
+pub struct Offers<Msg> {
+    pub commands: Vec<Command<Msg>> = []
+    /// The things in the Space that search can find. The shell gives `id` back with
+    /// [[Signal.Open]], and shows `meta` at the right.
+    pub items: Vec<core.search.Document> = []
+}

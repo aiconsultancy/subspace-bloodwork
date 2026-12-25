@@ -1,0 +1,265 @@
+/// The app shell: view.
+namespace shell
+
+priv const ROOT: str = "app"
+/// Below this width the switcher shows icons only.
+priv const NARROW: f32 = 640.0
+
+priv fn root_id() -> ui.Id { ui.key(ROOT) }
+priv fn tab_id(ix: u64) -> ui.Id { root_id().child("shell").child("top").child("tabs").child("tab-$ix").child("action") }
+priv fn palette_field() -> ui.Id { root_id().child("palette").child("place").child("panel").child("query") }
+priv fn settings_page(p: Page) -> ui.Id { root_id().child("settings").child("place").child("panel").child("pages").child(page_key(p)).child("action") }
+
+pub fn draw<S: dashboard.SpaceSet<M>, M: std.Clone + std.Storable>(a: App<S, M>, mut v: ui.View<Msg<M>>) {
+    let t = a.tokens()
+    let root = v.style(ui.Style { bg: .Some(t.bg) })
+    v.stack(ROOT, ui.Box { h: .Fill, style: root }) { mut v =>
+        bind_keys(mut v)
+        v.col("shell", ui.Box { h: .Fill }) { mut v =>
+            top_bar(a, t, mut v)
+            dashboard.hairline(mut v, "top-line", t)
+            v.col("body", ui.Box { h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+                v.scope("space", |move m: M| -> Msg<M> { .Space { msg: move m } }, |mut v| { a.spaces.view(a.active, t, mut v) })
+            }
+            dashboard.hairline(mut v, "status-line", t)
+            status_bar(a, t, mut v)
+        }
+        if a.toasts.len() > 0 { toasts(a, t, mut v) }
+        match a.overlay {
+            .None => {}
+            .Palette { palette } => palette_view(palette, t, mut v)
+            .Settings { page } => settings_view(a, page, t, mut v)
+        }
+    }
+}
+
+priv fn top_bar<S: dashboard.SpaceSet<M>, M: std.Clone + std.Storable>(a: App<S, M>, t: dashboard.Tokens, mut v: ui.View<Msg<M>>) {
+    let narrow = v.width() < NARROW
+    let bar = v.style(ui.Style { bg: .Some(t.chrome), pad: ui.Insets.xy(t.pad_x, 0.0) })
+    v.row("top", ui.Box { h: .Fixed { pt: t.chrome_h }, align: .Center, gap: 12.0, style: bar }) { mut v =>
+        if !narrow {
+            let name = v.style(ui.Style { color: .Some(t.accent), font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD) })
+            v.text("product", a.product, name)
+        }
+        v.row("tabs", ui.Box { w: .Hug, gap: 2.0, align: .Center }) { mut v =>
+            for i in a.shown() { tab(a, i, narrow, t, mut v) }
+        }
+        v.space()
+        if narrow {
+            dashboard.icon_button(mut v, "find", "Open the command palette", .Search, t.fg, t, .OpenPalette { mode: .Commands })
+        } else {
+            find_box(t, mut v)
+        }
+        let busy = a.spaces.facts(a.active).busy
+        dashboard.icon_button(mut v, "reload", if busy { "Loading" } else { "Reload this Space" }, .Reload, if busy { t.accent } else { t.fg }, t, .Reload)
+        dashboard.icon_button(mut v, "settings", "Settings", .Sliders, t.fg, t, .OpenSettings { page: .Appearance })
+    }
+}
+
+priv fn tab<S: dashboard.SpaceSet<M>, M: std.Clone + std.Storable>(a: App<S, M>, ix: u64, narrow: bool, t: dashboard.Tokens, mut v: ui.View<Msg<M>>) {
+    let chosen = ix == a.active
+    let info = a.infos[ix]
+    let facts = a.spaces.facts(ix)
+    let ink = if chosen { t.fg_strong } else { t.muted }
+    let label = if facts.badge == "" { info.title.clone() } else { "${info.title}, ${facts.badge}" }
+    let b = ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, gap: 7.0, pad: ui.Insets.xy(10.0, 0.0) }
+    dashboard.press(mut v, "tab-$ix", label, b, dashboard.pick_look(t, chosen), if chosen { ui.SELECTED } else { 0 }, .Show { ix, item: "" }) { mut v =>
+        dashboard.draw_icon(mut v, "icon", info.icon, 14.0, if chosen { t.accent } else { t.muted })
+        if !narrow {
+            let label = v.style(ui.Style { color: .Some(ink), font: ui.Font.sized(12.5, ui.FACE_MEDIUM) })
+            v.text("title", info.title, label)
+        }
+        if facts.badge != "" { dashboard.count(mut v, "badge", facts.badge, ink, t) }
+    }
+}
+
+/// The control that opens the palette. It looks like a field because it leads to one.
+priv fn find_box<M: std.Clone + std.Storable>(t: dashboard.Tokens, mut v: ui.View<Msg<M>>) {
+    let look = ui.Style { bg: .Some(t.bg), border_w: 1.0, border: .Some(t.line), ..dashboard.pick_look(t, false) }
+    let b = ui.Box { w: .Fixed { pt: 232.0 }, h: .Fixed { pt: 28.0 }, gap: 7.0, pad: ui.Insets.xy(8.0, 0.0) }
+    dashboard.press(mut v, "find", "Open the command palette", b, look, 0, .OpenPalette { mode: .Commands }) { mut v =>
+        dashboard.draw_icon(mut v, "icon", .Search, 13.0, t.muted)
+        dashboard.caption(mut v, "label", "Find or run", t.muted, t)
+        v.space()
+        dashboard.key_hint(mut v, "key", palette_key(), t)
+    }
+}
+
+priv fn status_bar<S: dashboard.SpaceSet<M>, M: std.Clone + std.Storable>(a: App<S, M>, t: dashboard.Tokens, mut v: ui.View<Msg<M>>) {
+    let facts = a.spaces.facts(a.active)
+    let bar = v.style(ui.Style { bg: .Some(t.chrome), pad: ui.Insets.xy(t.pad_x, 0.0) })
+    v.row("status", ui.Box { h: .Fixed { pt: t.status_h }, align: .Center, gap: 12.0, style: bar }) { mut v =>
+        dashboard.caption(mut v, "text", if facts.status == "" { a.infos[a.active].title.clone() } else { facts.status.clone() }, t.muted, t)
+        v.space()
+        dashboard.key_hint(mut v, "keys", "${number_key(1)}–${std.num.min(a.shown().len(), 9)} Spaces", t)
+    }
+}
+
+priv fn toasts<S, M: std.Clone + std.Storable>(a: App<S, M>, t: dashboard.Tokens, mut v: ui.View<Msg<M>>) {
+    let pad = ui.Insets { left: t.pad_x, top: 0.0, right: t.pad_x, bottom: t.status_h + 12.0 }
+    v.col("toasts", ui.Box { h: .Fill, justify: .End, gap: 8.0, pad, style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { mut v =>
+        for shown in a.toasts {
+            let error = shown.toast.tone is .Error
+            let st = v.style(ui.Style {
+                overlay: true, radius: t.surface_radius, bg: .Some(t.surface), border_w: 1.0, border: .Some(if error { t.red } else { t.line })
+                pad: ui.Insets.xy(12.0, 8.0), shadow_blur: 16.0, shadow_dy: 4.0, shadow_alpha: 0.25, fade_enter: true, fade_exit: true
+            })
+            v.row("toast-${shown.id}", ui.Box { w: .Hug, max_w: 460.0, align: .Center, gap: 12.0, style: st }) { mut v =>
+                dashboard.body_text(mut v, "text", shown.toast.text, if error { t.red } else { t.fg }, t)
+                if shown.toast.action is .Some(action) { dashboard.button(mut v, "act", action.label, .Neutral, t, .ToastAct { id: shown.id }) }
+                dashboard.icon_button(mut v, "close", "Close this message", .Cross, t.muted, t, .ToastClose { id: shown.id })
+            }
+        }
+    }
+}
+
+/// A modal layer: a scrim that closes it, and a panel. Escape closes it too.
+@inline
+priv fn modal<M: std.Clone + std.Storable>(mut v: ui.View<Msg<M>>, key: str, title: str, top: f32, w: f32, t: dashboard.Tokens, body: |mut ui.View<Msg<M>>| -> ()) {
+    let room = v.width() - 24.0
+    let layer = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(t.scrim) })
+    v.stack(key, ui.Box { h: .Fill, style: layer }) { mut v =>
+        v.rect("scrim", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.clear()) }) })
+        v.on_click(.CloseOverlay)
+        v.decorative()
+        v.col("place", ui.Box { h: .Fill, align: .Center, pad: ui.Insets { left: 12.0, top, right: 12.0, bottom: 12.0 } }) { mut v =>
+            let panel = v.style(ui.Style {
+                overlay: true, blocks_input: true, radius: t.surface_radius, clip_children: true
+                bg: .Some(t.surface), border_w: 1.0, border: .Some(t.line), shadow_blur: 32.0, shadow_dy: 12.0, shadow_alpha: 0.35
+            })
+            v.col("panel", ui.Box { w: .Fixed { pt: std.num.min<f32>(w, room) }, style: panel }) { mut v =>
+                v.describe_dialog()
+                v.describe(0, title)
+                v.key(.Escape, ui.Mods {}, .CloseOverlay)
+                body(mut v)
+            }
+        }
+    }
+}
+
+priv fn palette_view<M: std.Clone + std.Storable>(p: Palette<M>, t: dashboard.Tokens, mut v: ui.View<Msg<M>>) {
+    let items_only = p.mode is .Items
+    modal(mut v, "palette", "Command palette", 72.0, 560.0, t) { mut v =>
+        let field = v.style(ui.Style {
+            pad: ui.Insets.xy(t.pad_x, 13.0), bg: .Some(t.surface), pressed_bg: .Some(t.surface)
+            color: .Some(if p.query == "" { t.muted } else { t.fg_strong })
+            font: ui.Font.sized(15.0, ui.FACE_REGULAR), caret_ink: .Some(t.accent)
+        })
+        let hint = if items_only { "Search items in this Space" } else { "Search commands and items" }
+        v.field("query", hint, p.query, ui.FieldSpec { h: .Fixed { pt: 46.0 }, style: field }) { move text => .Query { text: move text } }
+        // The field has the focus, so these come before its own editing keys.
+        v.on_key(.Down, ui.Mods {}, .Move { down: true })
+        v.on_key(.Up, ui.Mods {}, .Move { down: false })
+        v.on_key(.Enter, ui.Mods {}, .Run { at: p.at })
+        dashboard.hairline(mut v, "line", t)
+        v.col("results", ui.Box { pad: ui.Insets.all(6.0) }) { mut v =>
+            if p.len() == 0 {
+                let text = empty_text(p.query, "Search this Space")
+                v.col("empty", ui.Box { pad: ui.Insets.xy(8.0, 10.0) }) { mut v => dashboard.body_text(mut v, "text", text, t.muted, t) }
+            }
+            if p.command_hits.len() > 0 { section_title(mut v, "commands", "Commands", t) }
+            for i in 0..p.command_hits.len() {
+                let c = p.commands[p.command_hits[i]]
+                palette_row(i, i == p.at, c.label, "", c.shortcut, t, mut v)
+            }
+            if p.item_hits.len() > 0 { section_title(mut v, "items", if p.query.trim() == "" { "Recent" } else { "Items" }, t) }
+            for i in 0..p.item_hits.len() {
+                let d = p.items.docs()[p.item_hits[i]]
+                let at = p.command_hits.len() + i
+                palette_row(at, at == p.at, d.title, d.meta, "", t, mut v)
+            }
+        }
+    }
+}
+
+priv fn palette_row<M>(at: u64, selected: bool, label: str, meta: str, shortcut: str, t: dashboard.Tokens, mut v: ui.View<Msg<M>>) {
+    dashboard.row(mut v, "hit-$at", if meta == "" { label.clone() } else { "$label, $meta" }, selected, t, .Run { at }) { mut v =>
+        dashboard.body_text(mut v, "label", label, if selected { t.fg_strong } else { t.fg }, t)
+        v.space()
+        if meta != "" { dashboard.caption(mut v, "meta", meta, t.muted, t) }
+        if shortcut != "" { dashboard.key_hint(mut v, "key", shortcut, t) }
+    }
+}
+
+priv fn section_title<M>(mut v: ui.View<Msg<M>>, key: str, text: str, t: dashboard.Tokens) {
+    v.col(key, ui.Box { pad: ui.Insets { left: 8.0, top: 8.0, right: 8.0, bottom: 4.0 } }) { mut v =>
+        dashboard.caption(mut v, "text", text, t.muted, t)
+    }
+}
+
+priv const PAGES: [Page; 3] = [.Appearance, .Spaces, .Keys]
+priv fn page_key(p: Page) -> str { match p { .Appearance => "appearance", .Spaces => "spaces", .Keys => "keys" } }
+priv fn page_title(p: Page) -> str { match p { .Appearance => "Appearance", .Spaces => "Spaces", .Keys => "Keyboard" } }
+
+priv fn settings_view<S: dashboard.SpaceSet<M>, M: std.Clone + std.Storable>(a: App<S, M>, page: Page, t: dashboard.Tokens, mut v: ui.View<Msg<M>>) {
+    modal(mut v, "settings", "Settings", 72.0, 660.0, t) { mut v =>
+        v.row("head", ui.Box { h: .Fixed { pt: 44.0 }, align: .Center, pad: ui.Insets { left: t.pad_x, top: 0.0, right: 8.0, bottom: 0.0 } }) { mut v =>
+            dashboard.heading(mut v, "title", "Settings", t)
+            v.space()
+            dashboard.icon_button(mut v, "close", "Close settings", .Cross, t.muted, t, .CloseOverlay)
+        }
+        dashboard.hairline(mut v, "line", t)
+        // The page list comes first in the panel, so Tab reaches it before the page.
+        v.row("pages", ui.Box { gap: 2.0, pad: ui.Insets.xy(t.pad_x - 8.0, 6.0) }) { mut v =>
+            for p in PAGES {
+                let on = p == page
+                let b = ui.Box { w: .Hug, h: .Fixed { pt: 26.0 }, pad: ui.Insets.xy(8.0, 0.0) }
+                dashboard.press(mut v, page_key(p), page_title(p), b, dashboard.pick_look(t, on), if on { ui.SELECTED } else { 0 }, .OpenSettings { page: p }) { mut v =>
+                    dashboard.body_text(mut v, "label", page_title(p), if on { t.fg_strong } else { t.muted }, t)
+                }
+            }
+        }
+        dashboard.hairline(mut v, "pages-line", t)
+        v.col("page", ui.Box { min_h: 260.0, gap: 14.0, pad: ui.Insets.all(t.pad_x) }) { mut v =>
+            match page {
+                .Appearance => appearance_page(a, t, mut v)
+                .Spaces => spaces_page(a, t, mut v)
+                .Keys => keys_page(t, mut v)
+            }
+        }
+    }
+}
+
+priv fn appearance_page<S, M: std.Clone + std.Storable>(a: App<S, M>, t: dashboard.Tokens, mut v: ui.View<Msg<M>>) {
+    v.row("theme", ui.Box { align: .Center }) { mut v =>
+        dashboard.body_text(mut v, "label", "Theme", t.fg, t)
+        v.space()
+        dashboard.choice(mut v, "choice", ["Serum (dark)", "Plasma (light)"], .Some(if a.theme is .Serum { 0 } else { 1 }), t) { i =>
+            .SetTheme { theme: dashboard.THEMES[i] }
+        }
+    }
+    v.row("density", ui.Box { align: .Center }) { mut v =>
+        dashboard.body_text(mut v, "label", "Row spacing", t.fg, t)
+        v.space()
+        dashboard.choice(mut v, "choice", ["Compact", "Regular"], .Some(if a.density is .Compact { 0 } else { 1 }), t) { i =>
+            .SetDensity { density: if i == 0 { .Compact } else { .Regular } }
+        }
+    }
+    dashboard.caption(mut v, "note", "These choices last until you close the app.", t.muted, t)
+}
+
+priv fn spaces_page<S, M: std.Clone + std.Storable>(a: App<S, M>, t: dashboard.Tokens, mut v: ui.View<Msg<M>>) {
+    v.col("list", ui.Box { gap: 2.0 }) { mut v =>
+        for i in a.order {
+            let info = a.infos[i]
+            let last = a.on[i] && a.shown().len() == 1
+            dashboard.toggle_row(mut v, info.id, info.title, .new(a.on[i], last), t, .SwitchSpace { ix: i })
+            v.col("about-$i", ui.Box { pad: ui.Insets { left: 8.0, top: 0.0, right: 60.0, bottom: 6.0 } }) { mut v =>
+                dashboard.caption(mut v, "text", info.description, t.muted, t)
+            }
+        }
+    }
+    dashboard.caption(mut v, "note", "At least one Space stays on.", t.muted, t)
+}
+
+priv fn keys_page<M>(t: dashboard.Tokens, mut v: ui.View<Msg<M>>) {
+    v.col("list", ui.Box { gap: 6.0 }) { mut v =>
+        let rows = key_help()
+        for i in 0..rows.len() {
+            v.row_ix(i, ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+                v.row("key", ui.Box { w: .Fixed { pt: 200.0 } }) { mut v => dashboard.key_hint(mut v, "text", rows[i].0, t) }
+                dashboard.body_text(mut v, "what", rows[i].1, t.fg, t)
+            }
+        }
+    }
+}

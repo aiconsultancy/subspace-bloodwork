@@ -1,0 +1,85 @@
+namespace dashboard
+
+const LONG_LABEL: str = "An independent option with a long label that must wrap in a narrow panel"
+
+@derive(Copy, Eq) priv enum Ask { First, Second }
+
+priv struct Options { on: bool = false, locked: bool = false, requests: Vec<bool> = [] }
+
+priv struct Rig { state: Options, scene: ui.Scene<Ask>, shell: ui.FakeShell = ui.FakeShell {} }
+
+priv fn draw_options(s: Options, mut v: ui.View<Ask>) {
+    let t = Tokens.new(.Serum, .Regular)
+    v.col("root", ui.Box { pad: ui.Insets.all(16.0), gap: 12.0 }) { mut v =>
+        toggle_row(mut v, "option", LONG_LABEL, .new(s.on, s.locked), t, .First)
+        toggle_row(mut v, "second-option", "Short", .Off, t, .Second)
+    }
+}
+
+priv fn on_options(mut s: Options, move msg: Ask, move cmds: ui.Cmds<Ask>) -> ui.Cmds<Ask> {
+    if msg is .First { s.on = !s.on; s.requests.push(s.on) }
+    move cmds
+}
+
+priv fn mount_options(locked: bool) -> Rig {
+    let r = Rig { state: Options { locked }, scene: ui.Scene.open<Ask>(64, 260.0, 480.0) }
+    play(mut r, [.Tick { now_ns: 1 }])
+    r
+}
+
+priv fn play(mut r: Rig, move steps: Vec<ui.Input>) {
+    let tape = ui.Tape { steps: move steps }
+    let _ = tape.run_with(mut r.scene, mut r.state, mut r.shell, ui.OutlineText {}, draw_options, on_options)
+}
+
+priv fn option(name: str) -> ui.Id { action_id(ui.key("root").child(name)) }
+
+/// A pointer click in the middle of the control.
+priv fn click(mut r: Rig, id: ui.Id) fails { std.NotFound } {
+    let .Some(b) = r.scene.rect_of(id) else { fail std.NotFound {} }
+    let (x, y) = (b.x + b.w * 0.5, b.y + b.h * 0.5)
+    play(mut r, [.Move { x, y }, .Down { x, y }, .Up { x, y }])
+}
+
+/// What a screen reader says for the first option.
+priv fn spoken(r: Rig) -> str { r.scene.a11y.speak(option("option")) }
+
+test "native pointer updates the controlled value and accessible state" {
+    let r = mount_options(false)
+    assert spoken(r) == "$LONG_LABEL, switch"
+    click(mut r, option("option"))?
+    assert spoken(r) == "$LONG_LABEL, switch, checked"
+    assert r.state.requests == [true]
+    click(mut r, option("option"))?
+    assert spoken(r) == "$LONG_LABEL, switch"
+    assert r.state.requests == [true, false]
+}
+
+test "tab space and enter use the native switch callback" {
+    let r = mount_options(false)
+    play(mut r, [.Key { key: .Tab }])
+    assert r.scene.focused() == option("option")
+    play(mut r, [.Key { key: .Space }])
+    assert r.state.on
+    play(mut r, [.Key { key: .Enter }])
+    assert !r.state.on
+    assert r.state.requests == [true, false]
+    play(mut r, [.Key { key: .Tab }])
+    assert r.scene.focused() == option("second-option")
+}
+
+test "disabled switch rejects pointer and keyboard requests" {
+    let r = mount_options(true)
+    click(mut r, option("option"))?
+    play(mut r, [.Key { key: .Space }, .Key { key: .Enter }])
+    assert !r.state.on && r.state.requests.is_empty()
+    play(mut r, [.Key { key: .Tab }])
+    assert r.scene.focused() == option("second-option")
+}
+
+test "only a real choice is selected" {
+    assert selected_index(3, .Some(1)) == .Some(1)
+    assert selected_index(3, .None) == .None
+    assert selected_index(3, .Some(9)) == .None
+    assert selected_index(0, .Some(0)) == .None
+}

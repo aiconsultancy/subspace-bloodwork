@@ -1,0 +1,33 @@
+namespace dashboard.contrast
+
+priv fn near(a: f64, b: f64, within: f64) -> bool { (a - b).abs() < within }
+
+test "opaque contrast uses relative luminance" {
+    assert near(ratio("#000", "#fff")?, 21.0, 1e-6)
+    assert near(ratio("#fff", "#000")?, 21.0, 1e-6)
+    assert near(ratio("#ff0000", "#fff")?, 3.99847677, 1e-6)
+    assert near(ratio("#777", "#777")?, 1.0, 1e-6)
+}
+
+test "foreground alpha is composited before linearization" {
+    assert near(ratio("black/50", "white")?, 3.976653, 1e-5)
+    assert near(ratio("#0000", "#fff")?, 1.0, 1e-6)
+    assert near(ratio("#00000080", "#fff")?, 4.00410696, 1e-5)
+}
+
+test "selection background is composited before foreground" {
+    assert near(ratio_on("white/50", "black/50", "white")?, 2.16830435, 1e-5)
+    assert near(ratio_on("black", "white/0", "white")?, 21.0, 1e-6)
+}
+
+test "transparent background requires an opaque base" {
+    assert (try ratio("black", "white/50")) == .Err(.NotOpaque)
+    assert (try ratio_on("black", "white/50", "white/50")) == .Err(.NotOpaque)
+}
+
+test "invalid colors return errors" {
+    assert (try ratio("not-a-color", "white")).is_err()
+    assert (try ratio("black", "#xyz")).is_err()
+    assert (try ratio("black/NaN", "white")).is_err()
+    assert (try ratio_on("black", "white", "invalid")).is_err()
+}

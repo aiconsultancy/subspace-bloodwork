@@ -1,0 +1,51 @@
+/// The shell's keys. The view binds them and Settings lists them from the same functions.
+///
+/// On Linux the app keys use Ctrl+Shift, so that plain Ctrl keys can reach a terminal in a Space.
+/// `ui` reports Ctrl as `cmd` there. The Linux host of `ui` keeps Ctrl+Q for Quit and F11 for full
+/// screen, so F11 does not reach the shell.
+namespace shell
+
+/// The palette key as Settings and the top bar show it.
+pub fn palette_key() -> str { app_key("K") }
+pub fn settings_key() -> str { app_key(",") }
+pub fn reload_key() -> str { app_key("R") }
+
+priv fn app_key(key: str) -> str {
+    if std.os.macos() { "⌘$key" } else if std.os.linux() { "Ctrl+Shift+$key" } else { "Ctrl+$key" }
+}
+
+/// The key that shows the nth Space, from 1.
+pub fn number_key(n: u64) -> str { if std.os.macos() { "⌘$n" } else { "Ctrl+$n" } }
+
+/// The modifiers of an app key.
+pub fn chord_mods() -> ui.Mods { ui.Mods { cmd: true, shift: std.os.linux() } }
+
+/// Binds the shell's keys. An overlay that covers the window hides them.
+priv fn bind_keys<M>(mut v: ui.View<Msg<M>>) {
+    let mods = chord_mods()
+    v.key(.Char { ch: 'k' }, mods, .OpenPalette { mode: .Commands })
+    v.key(.Char { ch: 'r' }, mods, .Reload)
+    v.key(.Char { ch: ',' }, mods, .OpenSettings { page: .Appearance })
+    // With Shift held, a US layout reports the comma key as "<".
+    if mods.shift { v.key(.Char { ch: '<' }, mods, .OpenSettings { page: .Appearance }) }
+    // Some layouts type the slash with Shift.
+    v.key(.Char { ch: '/' }, ui.Mods {}, .OpenPalette { mode: .Items })
+    v.key(.Char { ch: '/' }, ui.Mods { shift: true }, .OpenPalette { mode: .Items })
+    let digit: u32 = '1'
+    for i in 0..9u64 { v.key(.Char { ch: digit + i.to_u32() }, ui.Mods { cmd: true }, .ShowNth { n: i }) }
+    for i in 0..12u64 { v.key(.F { n: i.to_u8() + 1 }, ui.Mods {}, .ShowNth { n: i }) }
+}
+
+/// Each key and what it does, for Settings.
+pub fn key_help() -> Vec<(str, str)> {
+    [
+        (palette_key(), "Open the command palette")
+        ("/", "Search items in this Space")
+        (reload_key(), "Reload this Space")
+        (settings_key(), "Open settings")
+        ("${number_key(1)} to 9, F1 to F12", "Show a Space")
+        ("Tab, Shift+Tab", "Move the focus")
+        ("Enter, Space", "Use the focused control")
+        ("Esc", "Close the palette or settings")
+    ]
+}

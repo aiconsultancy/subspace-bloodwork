@@ -1,0 +1,116 @@
+/// Notes: a Space with a text field, and a remove command that can be undone. All of its data is
+/// test data. The app keeps it in memory only.
+namespace demo
+
+pub struct Note { pub id: u64, pub text: str }
+
+pub enum NoteMsg {
+    Draft { text: str }
+    Add
+    Remove { id: u64 }
+    /// Undo of `Remove`.
+    PutBack { at: u64, id: u64, text: str }
+    GoToAssay { id: str }
+}
+
+pub struct Notes {
+    pub rows: Vec<Note> = test_notes()
+    pub draft: str = ""
+    pub next_id: u64 = 100
+    /// The note a search result opened.
+    pub shown: u64 = 0
+}
+
+pub fn test_notes() -> Vec<Note> {
+    [
+        Note { id: 1, text: "Test note: compare both ferritin samples." }
+        Note { id: 2, text: "Test note: T-104 fails on purpose." }
+        Note { id: 3, text: "Test note: check the light theme." }
+    ]
+}
+
+/// The most characters a note keeps.
+priv const MAX_NOTE: u64 = 200
+
+impl dashboard.Space<NoteMsg> for Notes {
+    fn info() -> dashboard.Info {
+        dashboard.Info { id: "notes", title: "Notes", description: "Short notes that you can add and remove. Test data only.", icon: .List }
+    }
+
+    fn on(mut s: Self, move msg: NoteMsg, mut out: dashboard.Outbox<NoteMsg>) {
+        match move msg {
+            .Draft { text } => s.draft = move text
+            .Add => {
+                let text = s.draft.trim().clone()
+                if text == "" { out.error("Type a note first."); return }
+                if text.len() > MAX_NOTE { out.error("A note can have at most $MAX_NOTE bytes."); return }
+                s.rows.push(Note { id: s.next_id, text: move text })
+                s.next_id += 1
+                s.draft = ""
+            }
+            .Remove { id } => {
+                for i in 0..s.rows.len() {
+                    if s.rows[i].id != id { continue }
+                    out.offer("Removed a note.", "Undo", .PutBack { at: i, id, text: s.rows[i].text.clone() })
+                    break
+                }
+                s.rows.retain({ n => n.id != id })
+            }
+            .PutBack { at, id, text } => {
+                let to = std.num.min(at, s.rows.len())
+                s.rows.insert(to, Note { id, text: move text }) ?? ()
+            }
+            .GoToAssay { id } => out.events.push(.Navigate { space: "assays", item: move id })
+        }
+    }
+
+    fn reload(mut s: Self, mut out: dashboard.Outbox<NoteMsg>) {
+        s.rows = test_notes()
+        out.info("Loaded the test notes again.")
+    }
+
+    fn signal(mut s: Self, sig: dashboard.Signal, mut out: dashboard.Outbox<NoteMsg>) {
+        match sig {
+            .Activate => out.cmds.focus(dashboard.space_root("notes").child("page").child("add").child("draft"))
+            .Open { id } => s.shown = std.num.parse_u64(id) ?? 0
+            _ => {}
+        }
+    }
+
+    fn facts(s: Self) -> dashboard.Facts {
+        dashboard.Facts { status: "Test data · ${s.rows.len()} notes" }
+    }
+
+    fn offers(s: Self) -> dashboard.Offers<NoteMsg> {
+        let o: dashboard.Offers<NoteMsg> = dashboard.Offers {
+            commands: [dashboard.Command { label: "Go to the failed assay", keywords: "open T-104", msg: .GoToAssay { id: "T-104" } }]
+        }
+        for n in s.rows { o.items.push(core.search.Document { id: "${n.id}", title: n.text.clone() }) }
+        o
+    }
+
+    fn view(s: Self, t: dashboard.Tokens, mut v: ui.View<NoteMsg>) {
+        v.col("page", ui.Box { h: .Fill, gap: 12.0, pad: ui.Insets.all(t.pad_x + 6.0) }) { mut v =>
+            v.row("head", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+                dashboard.heading(mut v, "title", "Notes", t)
+                dashboard.count(mut v, "test-data", "Test data", t.accent, t)
+            }
+            v.row("add", ui.Box { align: .Center, gap: 8.0, max_w: 760.0 }) { mut v =>
+                dashboard.field(mut v, "draft", "New note", s.draft, t) { move text => .Draft { text: move text } }
+                v.on_key(.Enter, ui.Mods {}, .Add)
+                dashboard.button(mut v, "save", "Add note", .Primary, t, .Add)
+            }
+            v.scroll("rows", ui.Box { h: .Fill, gap: 2.0, max_w: 760.0 }) { mut v =>
+                for n in s.rows {
+                    let on = n.id == s.shown
+                    let st = v.style(ui.Style { radius: t.control_radius, pad: ui.Insets.xy(8.0, 2.0), bg: .Some(if on { t.select } else { ui.Color.clear() }) })
+                    v.row("note-${n.id}", ui.Box { align: .Center, gap: 8.0, style: st }) { mut v =>
+                        dashboard.body_text(mut v, "text", n.text, t.fg, t)
+                        v.space()
+                        dashboard.icon_button(mut v, "remove", "Remove this note", .Cross, t.muted, t, .Remove { id: n.id })
+                    }
+                }
+            }
+        }
+    }
+}

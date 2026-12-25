@@ -1,0 +1,77 @@
+namespace shell
+
+/// The sections as the view shows them. Items show as `item ID`.
+priv fn labels<M>(p: Palette<M>) -> Vec<(str, Vec<str>)> {
+    let out: Vec<(str, Vec<str>)> = []
+    if p.command_hits.len() > 0 { out.push(("Commands", p.command_hits.map({ i => p.commands[i].label.clone() }))) }
+    if p.item_hits.len() > 0 {
+        out.push((if p.query.trim() == "" { "Recent" } else { "Items" }, p.item_hits.map({ i => "item ${p.items.docs()[i].id}" })))
+    }
+    out
+}
+
+priv fn command(label: str, keywords: str) -> dashboard.Command<Msg<()>> {
+    dashboard.Command { label: label.clone(), keywords: keywords.clone(), msg: .Reload }
+}
+
+priv fn palette(mode: dashboard.PaletteMode, move commands: Vec<dashboard.Command<Msg<()>>>, move docs: Vec<core.search.Document>) -> Palette<()> {
+    Palette { mode, commands: move commands, items: core.search.Index.new(move docs), space: 0 }
+}
+
+priv fn sample_docs() -> Vec<core.search.Document> {
+    [
+        core.search.Document { id: "1", title: "Plan crew onboarding" }
+        core.search.Document { id: "2", title: "Tidy the sample rules" }
+    ]
+}
+
+test "commands come before items and item mode hides commands" {
+    let commands: Vec<dashboard.Command<Msg<()>>> = [command("Wrap titles", "truncate"), command("Reload", "")]
+    let p = palette(.Commands, commands.clone(), sample_docs())
+    p.search("onbo", ["Reload"], [])
+    assert labels(p) == [("Items", ["item 1"])]
+    p.search("wr", [], [])
+    assert labels(p)[0] == ("Commands", ["Wrap titles"])
+    let q = palette(.Items, commands.clone(), sample_docs())
+    q.search("", [], ["2", "gone"])
+    assert labels(q) == [("Recent", ["item 2"])]
+}
+
+test "an empty query puts recent commands first without changing search ranking" {
+    let p = palette(.Commands, [command("Wrap titles", "truncate"), command("Reload", ""), command("Show logs", "")], [])
+    p.search("", ["Show logs", "Reload"], [])
+    assert labels(p)[0].1 == ["Show logs", "Reload", "Wrap titles"]
+    p.search("re", ["Show logs"], [])
+    assert labels(p)[0].1 == ["Reload", "Wrap titles"]
+    let toggled = palette(.Commands, [command("Truncate titles", "")], [])
+    toggled.search("", ["toggle-wrap"], [])
+    assert labels(toggled)[0].1 == ["Truncate titles"]
+}
+
+priv fn back(label: str) -> dashboard.Command<Msg<()>> { dashboard.Command { recent_key: "Back to issues", ..command(label, "") } }
+
+test "a command with a changing label is recent by its stable key" {
+    assert back("Back to #discovery").recent() == "Back to issues"
+    assert back("Back to PRs").recent() == "Back to issues"
+    assert command("Reload", "").recent() == "Reload"
+    let p = palette(.Commands, [command("Reload", ""), back("Back to #ops")], [])
+    p.search("", ["Back to issues"], [])
+    assert labels(p)[0].1 == ["Back to #ops", "Reload"]
+}
+
+test "an empty palette invites the dashboard search" {
+    assert empty_text("  ", "Search this board") == "Type to search this board"
+    assert empty_text("zz", "Search this board") == "No match"
+}
+
+test "a chosen entry gives its message, and only a command gives a label" {
+    let p = palette(.Commands, [command("Reload", "")], sample_docs())
+    p.search("", [], ["2"])
+    assert p.len() == 2
+    let .Some(first) = p.choose(0) else { fail std.NotFound {} }
+    assert first.0 is .Reload && first.1 == .Some("Reload")
+    let .Some(second) = p.choose(1) else { fail std.NotFound {} }
+    assert second.0 is .Show { ix: 0, item: "2" }
+    assert second.1 is .None
+    assert p.choose(2) is .None
+}

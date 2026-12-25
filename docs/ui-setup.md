@@ -43,11 +43,16 @@ draws N frames on the GPU, writes the last frame to a PNG file and stops. It
 does not open a window.
 
 ```sh
-blood build PROGRAM.main -o target/program
-./target/program --headless-render target/program.png --frames 20
+blood build demo.main -o target/demo
+./target/demo --headless-render target/demo.png --frames 30
 ```
 
 The exit status is 0 and the output shows more than zero quads and text runs.
+`./target/demo --help` lists the options that choose the Space, the theme and an
+open overlay.
+
+The Linux host of `ui` first sends its own input to a headless program: Tab,
+Space, Right, Down and the letter a. The image shows the effect of these keys.
 
 ![Blood's smoke example, drawn headless with this setup](images/ui-setup-smoke.png)
 

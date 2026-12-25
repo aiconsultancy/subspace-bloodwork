@@ -21,8 +21,9 @@
       "package": "dashboard",
       "rust_lines": 56734,
       "rust_tests": 619,
-      "ported_tests": 0,
-      "status": "todo"
+      "ported_tests": 9,
+      "status": "partial",
+      "note": "Ported: the Space contract, events, palette commands, contrast, and parts of tokens, toggle and segmented. The other modules are not."
     },
     {
       "name": "subspace-lucide",
@@ -61,8 +62,9 @@
       "package": "shell",
       "rust_lines": 57764,
       "rust_tests": 724,
-      "ported_tests": 0,
-      "status": "todo"
+      "ported_tests": 12,
+      "status": "partial",
+      "note": "Ported: board selection, palette sections, window title, toasts, app keys and a first Settings dialog. The other modules are not."
     },
     {
       "name": "subspace-board-command",

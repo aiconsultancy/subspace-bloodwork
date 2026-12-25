@@ -1,0 +1,72 @@
+/// Which Spaces an app shows, and in what order.
+///
+/// Ports the selection rules of `host/app/src/registry.rs`. The product lists the boards. The saved
+/// choices can put them in another order and turn them on or off, but cannot add one.
+namespace shell
+
+/// What a person saved about the Spaces. Later, the configuration of `core` supplies it.
+@derive(Eq, Show)
+pub struct Choices {
+    /// Space ids, first to last. Unknown and repeated ids have no effect.
+    pub order: Vec<str> = []
+    /// Space ids and whether each is on. The product decides for the others.
+    pub enabled: Vec<(str, bool)> = []
+}
+
+/// Positions in the list of Spaces, in switcher order.
+@derive(Eq, Show)
+pub struct Sets { pub included: Vec<u64>, pub active: Vec<u64> }
+
+/// Why an app cannot start with its product and its Spaces.
+@derive(Eq)
+pub enum RegistrationError {
+    Info { error: dashboard.InfoError }
+    /// The product lists a board that has no Space.
+    NoSpace { id: str }
+    /// The product and the choices turn every Space off.
+    AllOff
+}
+
+impl std.Show for RegistrationError {
+    fn show(e: RegistrationError, mut out: str) {
+        match e {
+            .Info { error } => std.Show.show(error, mut out)
+            .NoSpace { id } => out.push("no GUI provider for board $id")
+            .AllOff => out.push("every Space is off")
+        }
+    }
+}
+
+/// The Spaces of `product`: every one it includes, and those that are on.
+pub fn registration_sets(product: product.Product, infos: [dashboard.Info], choices: Choices) -> Sets fails { RegistrationError } {
+    try { dashboard.check_infos(infos)? } catch { e => fail .Info { error: e } }
+    let ids: Vec<str> = []
+    for b in product.boards {
+        let id = b.id.as_str().to_owned()
+        if position_of(infos, id) is .None { fail .NoSpace { id: move id } }
+        ids.push(move id)
+    }
+    let out = Sets { included: [], active: [] }
+    for id in normalize_order(ids, choices.order) {
+        let .Some(ix) = position_of(infos, id) else { continue }
+        out.included.push(ix)
+        let on = false
+        for b in product.boards { if b.id.as_str() == id { on = b.default_enabled } }
+        for c in choices.enabled { if c.0 == id { on = c.1 } }
+        if on { out.active.push(ix) }
+    }
+    out
+}
+
+/// `available` with the `saved` ids first. It drops repeated and unknown saved ids.
+pub fn normalize_order(available: Vec<str>, saved: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for id in saved { if available.contains(id) && !out.contains(id) { out.push(id.clone()) } }
+    for id in available { if !out.contains(id) { out.push(id.clone()) } }
+    out
+}
+
+priv fn position_of(infos: [dashboard.Info], id: str) -> Option<u64> {
+    for i in 0..infos.len { if infos[i].id == id { return .Some(i) } }
+    .None
+}
