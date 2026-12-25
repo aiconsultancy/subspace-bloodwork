@@ -1,0 +1,151 @@
+namespace core.diagnostics
+
+priv const TARGET: str = "diagnostics-logging-tests"
+priv const ENV_VALUE: str = "TEST_ONLY_LOG_ENV_VALUE"
+priv const FULL_PATH: str = "/test-only/one:/test-only/two"
+priv const SAFE_PAYLOAD: str = "Read ~/cache [redacted] [redacted] [redacted] [redacted] [redacted]"
+priv const MAX_VALUE_CHARS: u64 = 4_096
+
+priv fn payload() -> str {
+    "Read /Users/fixture/cache $ENV_VALUE target-private https://test-user:test-proxy-password@proxy.invalid CUSTOM_ENV='TEST_ONLY quoted environment value' $FULL_PATH"
+}
+
+priv fn logging_snapshot() -> LocalDiagnostics {
+    let snapshot = LocalDiagnostics.new(
+        BuildIdentity {
+            product_id: "subspace",
+            app_version: "1.2.3",
+            channel: .Some("beta"),
+            commit: .Some("abc123"),
+            os: .Some("macos"),
+            architecture: .Some("aarch64"),
+        },
+        "1.16.0",
+    )
+    snapshot.os_version = .Some("15.2")
+    snapshot.runtime = .Some(RuntimeDetails {
+        executable: "/Users/fixture/Apps/Test App",
+        launch: .Desktop,
+        path_source: "login shell /bin/zsh",
+    })
+    snapshot.redaction = RedactionContext.new(.Some("/Users/fixture"), [ENV_VALUE, FULL_PATH, "fixture", "1"])
+    snapshot
+}
+
+priv fn records_with(surface: str) -> Vec<core.log.Record> needs { core.log.Control } {
+    let found: Vec<core.log.Record> = []
+    for record in core.log.Control.recent() {
+        if record.message.contains(surface) || record.fields.any({ f => f.1.contains(surface) }) {
+            found.push(record.clone())
+        }
+    }
+    found
+}
+
+priv fn private_error() -> ErrorDetails fails { std.Malformed } {
+    let payload = payload()
+    ErrorDetails {
+        title: "Title $payload",
+        message: "Message $payload",
+        stage: "Stage $payload",
+        code: .Some("Code $payload"),
+        chain: .Some("Chain $payload\nUnderlying error."),
+        private_values: ["target-private"],
+        time: .Recorded(std.time.parse_rfc3339("2026-11-09T14:00:00Z")?),
+    }
+}
+
+test "logging and copy share sanitized error fields and the exact details block" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        provide { core.log.Sink(core.log.Setup.memory()) } {
+            let snapshot = logging_snapshot()
+            let error = private_error()?
+            let surface = "diagnostics-logging-privacy ${payload()}"
+            snapshot.log_error(TARGET, surface, error)
+            let records = records_with("diagnostics-logging-privacy")
+            assert records.len() == 1
+            let record = records[0].clone()
+            assert record.level == .Error
+            assert record.message == "Title $SAFE_PAYLOAD"
+            let copied = snapshot.local_copy(.Some(error.clone()))
+            let expected: Vec<(str, str)> = [
+                ("surface", "diagnostics-logging-privacy $SAFE_PAYLOAD"),
+                ("title", "Title $SAFE_PAYLOAD"),
+                ("message", "Message $SAFE_PAYLOAD"),
+                ("code", "Code $SAFE_PAYLOAD"),
+                ("stage", "Stage $SAFE_PAYLOAD"),
+                ("occurred_at", "2026-11-09T14:00:00Z"),
+                ("error_chain", "Chain $SAFE_PAYLOAD Underlying error."),
+                ("details", copied.markdown().to_owned()),
+            ]
+            assert record.fields == expected
+            let serialized = record.to_json()
+            for forbidden in [
+                ENV_VALUE,
+                "target-private",
+                "proxy.invalid",
+                "test-proxy-password",
+                "TEST_ONLY quoted environment value",
+                "/Users/fixture",
+                "/test-only/one",
+                "/test-only/two",
+            ] {
+                assert !serialized.contains(forbidden)
+            }
+        }
+    }
+}
+
+test "two accepted calls emit two records but copying is silent" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        provide { core.log.Sink(core.log.Setup.memory()) } {
+            let snapshot = LocalDiagnostics.unavailable()
+            let surface = "diagnostics-logging-occurrences"
+            let error = ErrorDetails {
+                title: "Operation failed $surface",
+                message: "Retry the operation.",
+                stage: "check",
+                time: .Observed(std.time.parse_rfc3339("2026-11-09T14:01:00Z")?),
+            }
+            let first = snapshot.local_copy(.Some(error.clone()))
+            let second = snapshot.local_copy(.Some(error.clone()))
+            assert first.markdown() == second.markdown()
+            assert records_with(surface).is_empty()
+            snapshot.log_error(TARGET, surface, error)
+            snapshot.log_error(TARGET, surface, error)
+            let records = records_with(surface)
+            assert records.len() == 2
+            assert records[0].seq < records[1].seq
+            let keys: Vec<str> = ["surface", "title", "message", "stage", "observed_at", "details"]
+            for record in records {
+                assert record.fields.map({ f => f.0.clone() }) == keys
+                assert record.fields.contains(("observed_at", "2026-11-09T14:01:00Z"))
+                assert record.fields.contains(("details", first.markdown().to_owned()))
+                assert !first.markdown().contains("- Error chain:")
+            }
+        }
+    }
+}
+
+test "chain is readable and bounded identically in copy and log" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        provide { core.log.Sink(core.log.Setup.memory()) } {
+            let snapshot = LocalDiagnostics.unavailable()
+            let surface = "diagnostics-logging-chain"
+            let error = ErrorDetails.new("Operation failed", "Retry the operation.", "check")
+            let cause = std.text.repeat("é", 5_000)
+            error.chain = .Some("Readable cause\n$cause")
+            snapshot.log_error(TARGET, surface, error)
+            let records = records_with(surface)
+            assert records.len() == 1
+            let chain = ""
+            for (key, value) in records[0].fields {
+                if key == "error_chain" { chain = value.clone() }
+            }
+            assert chain.starts_with("Readable cause ")
+            assert chain.ends_with(" [truncated]")
+            assert chain.char_count() == MAX_VALUE_CHARS + " [truncated]".len()
+            assert snapshot.local_copy(.Some(error.clone())).markdown().contains("- Error chain: $chain")
+        }
+    }
+}

@@ -1,0 +1,224 @@
+namespace core.diagnostics
+
+priv const MASK: str = "[redacted]"
+priv const MAX_FIELD_CHARS: u64 = 4_096
+priv const MAX_SHORT_ENVIRONMENT_CHARS: u64 = 3
+
+priv fn patterns() -> Vec<str> {
+    let found: Vec<str> = [
+        r#"(?i)\b[a-z][a-z0-9+.-]*://[^\s<>\"'`]+|\bwww\.[^\s<>\"'`]+|//[^\s<>\"'`]*@[^\s<>\"'`]+"#,
+        r#"\b[A-Za-z_][A-Za-z0-9_]*\s*=\s*(?:\"(?:\\.|[^\"])*\"|'(?:\\.|[^'])*'|[^\s,;]+)"#,
+        r##"(?i)\b[a-z0-9_-]*(?:token|secret|password|passwd|pwd|pat|api[_-]?key|apikey|private[_-]?key|signature)["']?\s*[:=]\s*(?:"(?:\\.|[^"])*"|'(?:\\.|[^'])*')"##,
+        r"(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)",
+        r#"(?:/(?:[^\s:\"'`;]+):)+/[^\s\"'`;]+|(?:[A-Za-z]:[\\/][^;\r\n\"'`]+;)+[A-Za-z]:[\\/][^;\r\n\"'`]+"#,
+    ]
+    found
+}
+
+/// Private inputs used only to remove values, never serialized or printed. The
+/// shell supplies environment values without collecting them on copy. Text
+/// removes literal values, while the home folder becomes `~`. Registered
+/// identities and the named executable, shell and Azure CLI paths are explicit
+/// exceptions, so common environment values cannot corrupt versions or paths.
+pub struct RedactionContext {
+    priv home: Option<Home>
+    priv environment_values: Vec<str>
+    priv rules: Vec<regex.Pike>
+    /// A rule did not compile: all text is masked.
+    priv broken: bool
+    priv log: core.log.Redactor
+}
+
+impl std.Show for RedactionContext {
+    fn show(_context: Self, mut s: str) { s.push("RedactionContext { private inputs omitted }") }
+}
+
+/// Empty values are ignored; longer values are removed before their parts.
+pub fn RedactionContext.new(home: Option<str> = .None, environment_values: Vec<str> = []) -> RedactionContext {
+    let found = match home {
+        .Some(path) => home_of(path),
+        .None => Option<Home>.None,
+    }
+    let values: Vec<str> = []
+    for value in environment_values {
+        if value.is_empty() { continue }
+        match found {
+            .Some(h) => if !home_matches(h, value) { values.push(replace_home(h, value)) },
+            .None => values.push(value.clone()),
+        }
+    }
+    let rules: Vec<regex.Pike> = []
+    let broken = false
+    for source in patterns() {
+        if (try regex.pike_unicode(source)) is .Ok(rule) {
+            rules.push(rule.clone())
+        } else {
+            broken = true
+        }
+    }
+    RedactionContext {
+        home: found,
+        environment_values: normalized(values),
+        rules,
+        broken,
+        log: core.log.Redactor.new(),
+    }
+}
+
+priv fn redact_text(context: RedactionContext, text: str) -> str {
+    let out = context.home_text(text)
+    for value in context.environment_values {
+        // Common flags and nesting levels are not secret identities. Do not
+        // erase HTTP codes or counts just because the environment has `1`.
+        if short_number(value) { continue }
+        out = out.replace(value, MASK)
+    }
+    bounded(context.scrub(out))
+}
+
+priv fn redact_error(context: RedactionContext, text: str, private_values: [str]) -> str {
+    let raw: Vec<str> = []
+    for value in private_values {
+        raw.push(value.clone())
+    }
+    let out = context.home_text(text)
+    for value in normalized(raw) {
+        let identity = context.home_text(value)
+        if identity != "~" { out = mask_identity(out, identity) }
+    }
+    redact_text(context, out)
+}
+
+/// Registered identities are not arbitrary environment text. In particular, an
+/// environment value of `1` must not erase version numbers.
+priv fn redact_public(context: RedactionContext, text: str) -> str {
+    bounded(context.scrub(context.home_text(text)))
+}
+
+/// Named paths permit short environment values and absolute path values, but
+/// opaque values of four or more characters are still private. This keeps
+/// `/bin/zsh` and version segments when the environment has `1`.
+priv fn redact_path(context: RedactionContext, text: str) -> str {
+    let out = context.home_text(text)
+    if path_list(out) { return MASK.clone() }
+    for value in context.environment_values {
+        if value.char_count() > MAX_SHORT_ENVIRONMENT_CHARS && !absolute_path(value) {
+            out = out.replace(value, MASK)
+        }
+    }
+    bounded(context.scrub(out))
+}
+
+/// The path source names the shell path explicitly. Other descriptions are
+/// untrusted prose, including inherited-PATH failure reasons.
+priv fn redact_source(context: RedactionContext, text: str) -> str {
+    if text.starts_with("login shell ") {
+        let path = text["login shell ".len()..text.len()].clone()
+        if absolute_path(path) { return "login shell ${redact_path(context, path)}" }
+    }
+    redact_text(context, text)
+}
+
+priv fn RedactionContext.home_text(context: RedactionContext, text: str) -> str {
+    match context.home {
+        .Some(h) => replace_home(h, text),
+        .None => text.clone(),
+    }
+}
+
+priv fn RedactionContext.scrub(context: RedactionContext, text: str) -> str {
+    if context.broken { return MASK.clone() }
+    let out = text.clone()
+    for rule in context.rules {
+        out = masked(rule, out)
+    }
+    context.log.redact(out)
+}
+
+priv fn masked(rule: regex.Pike, text: str) -> str {
+    let result: str = ""
+    let cursor: u64 = 0
+    for (from, to) in spans(rule, text) {
+        result.push(text[cursor..from])
+        result.push(MASK)
+        cursor = to
+    }
+    result.push(text[cursor..text.len()])
+    result
+}
+
+priv fn short_number(value: str) -> bool {
+    let bytes: [u8] = value
+    value.len() <= MAX_SHORT_ENVIRONMENT_CHARS && bytes.all { b => std.text.is_ascii_digit(b) }
+}
+
+priv fn absolute_path(value: str) -> bool {
+    value.starts_with("/") || value.starts_with("~/") || value.starts_with("~\\") || windows_path(value)
+}
+
+priv fn path_list(text: str) -> bool {
+    text.contains(";") || (text.contains(":") && !windows_path(text))
+}
+
+priv fn windows_path(value: str) -> bool {
+    value.len() >= 3 && std.text.is_ascii_alpha(value.byte(0)) && value.byte(1) == ':'
+        && (value.byte(2) == '/' || value.byte(2) == '\\')
+}
+
+/// The non-empty values, longest first, then in byte order, each once.
+priv fn normalized(move values: Vec<str>) -> Vec<str> {
+    values.sort_by({ a, b => if a.len() == b.len() { std.text.cmp(a, b) } else if a.len() > b.len() { .Less } else { .Greater } })
+    let out: Vec<str> = []
+    for value in values {
+        if value.is_empty() || (out.len() > 0 && out[out.len() - 1] == value) { continue }
+        out.push(value.clone())
+    }
+    out
+}
+
+priv fn mask_identity(text: str, value: str) -> str {
+    if value.is_empty() { return text.clone() }
+    let result: str = ""
+    let cursor: u64 = 0
+    let from: u64 = 0
+    while (try text.find_from(value, from)) is .Ok(start) {
+        let end = start + value.len()
+        from = end
+        if last_char(text[0..start]) is .Some(c) && identity_char(c) { continue }
+        if end < text.len() && identity_char(text.decode_char(end).c) { continue }
+        result.push(text[cursor..start])
+        result.push(MASK)
+        cursor = end
+    }
+    result.push(text[cursor..text.len()])
+    result
+}
+
+priv fn identity_char(c: std.text.Char) -> bool {
+    std.text.is_alphanumeric(c) || c == '_' || c == '-'
+}
+
+/// One line, with each run of Unicode white space as one space, capped at
+/// [[MAX_FIELD_CHARS]] characters.
+priv fn bounded(text: str) -> str {
+    let out: str = ""
+    let count: u64 = 0
+    let gap = false
+    for c in text.chars() {
+        if std.text.is_whitespace(c) {
+            gap = !out.is_empty()
+            continue
+        }
+        let needed: u64 = if gap { 2 } else { 1 }
+        if count + needed > MAX_FIELD_CHARS {
+            if gap && count < MAX_FIELD_CHARS { out.push(" ") }
+            out.push(" [truncated]")
+            return out
+        }
+        if gap { out.push(" ") }
+        out.push_scalar(c)
+        count += needed
+        gap = false
+    }
+    out
+}

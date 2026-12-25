@@ -1,0 +1,35 @@
+namespace core.diagnostics
+
+/// Emits one sanitized error record for one accepted occurrence. Owners call
+/// this at the acceptance boundary, never from render or copy. It does not
+/// deduplicate later identical failures or change logger policy.
+pub fn LocalDiagnostics.log_error(snapshot: LocalDiagnostics, target: str, surface: str, error: ErrorDetails)
+    needs { std.Log } {
+    let redaction = snapshot.redaction
+    let pairs: Vec<(str, str)> = [("surface", redact_error(redaction, surface, error.private_values))]
+    for fact in error_fields(snapshot, error) {
+        pairs.push((fact.key.clone(), fact.value.clone()))
+    }
+    let copy = snapshot.local_copy(.Some(error.clone()))
+    pairs.push(("details", copy.markdown().to_owned()))
+    log_pairs(target, redact_error(redaction, error.title, error.private_values), pairs)
+}
+
+/// A field borrows its text, so no `Vec` can hold the fields. There are six to
+/// eight pairs; the slice drops the repeats of the last one.
+priv fn log_pairs(target: str, message: str, pairs: [(str, str)]) needs { std.Log } {
+    let last = pairs.len() - 1
+    let code = std.num.min(6, last)
+    let chain = std.num.min(7, last)
+    let fields: [std.log.Field; 8] = [
+        .Str(pairs[0].0, pairs[0].1),
+        .Str(pairs[1].0, pairs[1].1),
+        .Str(pairs[2].0, pairs[2].1),
+        .Str(pairs[3].0, pairs[3].1),
+        .Str(pairs[4].0, pairs[4].1),
+        .Str(pairs[5].0, pairs[5].1),
+        .Str(pairs[code].0, pairs[code].1),
+        .Str(pairs[chain].0, pairs[chain].1),
+    ]
+    std.Log.log(.Error, target, message, fields[0..pairs.len()])
+}

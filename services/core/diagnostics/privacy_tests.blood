@@ -1,0 +1,192 @@
+namespace core.diagnostics
+
+priv fn failure(title: str, message: str, stage: str) -> ErrorDetails fails { std.Malformed } {
+    ErrorDetails {
+        title: title.clone(),
+        message: message.clone(),
+        stage: stage.clone(),
+        time: .Observed(std.time.parse_rfc3339("1970-01-01T00:00:00Z")?),
+    }
+}
+
+priv fn snapshot_with(move redaction: RedactionContext) -> LocalDiagnostics {
+    let snapshot = LocalDiagnostics.unavailable()
+    snapshot.redaction = redaction
+    snapshot
+}
+
+test "redacts private values in every untrusted text field" {
+    let planted = "TEST_ONLY_ENVIRONMENT_VALUE"
+    let snapshot = LocalDiagnostics.new(BuildIdentity { product_id: "subspace", app_version: "1.2.3" }, "1.16.0")
+    snapshot.runtime = .Some(RuntimeDetails { executable: "/opt/app", launch: .Terminal, path_source: planted.clone() })
+    snapshot.redaction = RedactionContext.new(.None, [planted.clone()])
+    let error = failure(planted, planted, planted)?
+    error.code = .Some(planted.clone())
+    let copy = snapshot.local_copy(.Some(error))
+    assert !copy.markdown().contains(planted)
+    assert copy.markdown().contains("- App version: 1.2.3")
+}
+
+test "unix home replacement matches whole paths not neighbouring users" {
+    let snapshot = snapshot_with(RedactionContext.new(.Some("/Users/test")))
+    let message = "Open /Users/test/a and '/Users/test/b', (/Users/test). Home /Users/test. Keep /Users/test-other/a /Users/testing/a /prefix/Users/test/a unchanged."
+    let copy = snapshot.local_copy(.Some(failure("Read failed", message, "read")?))
+    assert copy.markdown().contains("Open ~/a and '~/b', (~). Home ~.")
+    assert copy.markdown().contains("/Users/test-other/a /Users/testing/a /prefix/Users/test/a unchanged.")
+}
+
+test "windows home replacement handles case slashes spaces and boundaries" {
+    let snapshot = LocalDiagnostics.new(BuildIdentity { product_id: "subspace", app_version: "1" }, "1")
+    snapshot.runtime = .Some(RuntimeDetails {
+        executable: r"c:\users\test person\App\app.exe",
+        launch: .Desktop,
+        path_source: "login shell C:/Users/TEST PERSON/bin/bash.exe",
+        az_path: .Some(r"C:\Users\Test Person\bin\az.cmd"),
+    })
+    snapshot.redaction = RedactionContext.new(.Some(r"C:\Users\Test Person\"))
+    let message = r"Open C:\Users\Test Person\config. Keep C:\Users\Test Person-other\x unchanged."
+    let copy = snapshot.local_copy(.Some(failure("Read failed", message, "read")?))
+    assert copy.markdown().contains(r"Open ~\config.")
+    assert copy.markdown().contains(r"C:\Users\Test Person-other\x unchanged.")
+    assert copy.markdown().contains(r"- Executable: ~\App\app.exe")
+    assert copy.markdown().contains("- PATH source: login shell ~/bin/bash.exe")
+    assert copy.markdown().contains(r"- Azure CLI: ~\bin\az.cmd")
+}
+
+test "local copy removes credentials urls environment assignments and full paths" {
+    // Readable, non-working fixtures only. There are no real credentials here.
+    let full_path = "/test-only/first:/test-only/second:/test-only/third"
+    let message = "Could not launch Azure CLI. $full_path PATH = '$full_path' CUSTOM = \"test spaced value\" https://test-user:test-proxy-password@proxy.invalid:8080/a socks5://proxy.invalid:9 Authorization: Bearer test-only-nonworking-credential"
+    let snapshot = snapshot_with(RedactionContext.new(.None, [full_path.clone()]))
+    let copy = snapshot.local_copy(.Some(failure("Azure CLI missing", message, "start")?))
+    assert copy.markdown().contains("- Message: Could not launch Azure CLI.")
+    for forbidden in [
+        full_path,
+        "test spaced value",
+        "test-proxy-password",
+        "proxy.invalid",
+        "test-only-nonworking-credential",
+    ] {
+        assert !copy.markdown().contains(forbidden)
+    }
+}
+
+test "about copy has no error and legacy errors label observation time" {
+    provide { std.sys.Clock.Test } {
+        let snapshot = LocalDiagnostics.unavailable()
+        assert !snapshot.local_copy().markdown().contains("## Error details")
+        let legacy = ErrorDetails.new("Legacy failure", "Try again.", "check")
+        assert snapshot.local_copy(.Some(legacy)).markdown().contains("- Observed at (UTC):")
+        let error = ErrorDetails.new("Legacy failure", "Try again.", "check")
+        error.time = .Observed(std.time.parse_rfc3339("2026-11-09T12:34:56Z")?)
+        let copy = snapshot.local_copy(.Some(error))
+        assert copy.markdown().contains("- Observed at (UTC): 2026-11-09T12:34:56Z")
+        assert !copy.markdown().contains("Occurred at")
+        assert copy.markdown().contains("not found on the app's PATH")
+        assert copy.markdown().contains("- Launch: unknown")
+    }
+}
+
+test "terminal and desktop launches keep their distinct classifications" {
+    let cases: Vec<(LaunchKind, str)> = [(.Terminal, "terminal"), (.Desktop, "desktop")]
+    for (launch, expected) in cases {
+        let snapshot = LocalDiagnostics.unavailable()
+        snapshot.runtime = .Some(RuntimeDetails { executable: "/opt/app", launch, path_source: "inherited" })
+        assert snapshot.local_copy().markdown().contains("- Launch: $expected")
+    }
+}
+
+test "bounds untrusted unicode fields and prevents markdown field injection" {
+    let error = failure("Safe\n- Injected: no", std.text.repeat("é", 5_000), "check")?
+    let copy = LocalDiagnostics.unavailable().local_copy(.Some(error))
+    assert copy.markdown().contains("- Title: Safe - Injected: no\n")
+    assert !copy.markdown().contains("\n- Injected:")
+    assert copy.markdown().contains(" [truncated]")
+    assert copy.markdown().len() < 10_000
+}
+
+test "never renders a path list as the executable" {
+    let snapshot = LocalDiagnostics.unavailable()
+    snapshot.runtime = .Some(RuntimeDetails {
+        executable: r"C:\test-only\bin;D:\test-only\other",
+        launch: .Desktop,
+        path_source: "inherited",
+    })
+    let copy = snapshot.local_copy(.Some(failure("Start failed", "Try again.", "start")?))
+    assert copy.markdown().contains("- Message: Try again.")
+    assert !copy.markdown().contains("test-only")
+}
+
+test "home values become tilde and private environment paths remain hidden" {
+    let home = "/Users/Test Person"
+    let private_value = "/Users/Test Person/private-test-environment-file"
+    let snapshot = snapshot_with(RedactionContext.new(.Some(home.clone()), [home.clone(), private_value.clone()]))
+    let message = "Read $home/config but never include $private_value."
+    let copy = snapshot.local_copy(.Some(failure("Read failed", message, "read")?))
+    assert copy.markdown().contains("Read ~/config")
+    assert !copy.markdown().contains("private-test-environment-file")
+    assert !copy.markdown().contains(home)
+}
+
+test "username values do not destroy home paths and normalized private paths stay hidden" {
+    let home = "/Users/fixture"
+    let snapshot = snapshot_with(RedactionContext.new(.Some(home.clone()), [
+        "fixture",
+        home.clone(),
+        "/Users/fixture/project",
+        "/Users/fixture/private-test-file",
+    ]))
+    let error = failure(
+        "Read failed",
+        "Read /Users/fixture/cache. Working dir /Users/fixture/project. File /Users/fixture/private-test-file. User fixture.",
+        "read",
+    )?
+    error.code = .Some("Home is /Users/fixture")
+    error.private_values.push("fixture")
+    let copy = snapshot.local_copy(.Some(error))
+    assert copy.markdown().contains("Read ~/cache. Working dir [redacted]. File [redacted]. User [redacted].")
+    assert copy.markdown().contains("- Code: Home is ~\n")
+    assert !copy.markdown().contains("private-test-file")
+    assert !copy.markdown().contains("/Users/")
+}
+
+test "private error values append and match whole identities not words" {
+    let error = failure(
+        "Cannot connect to test-private-host",
+        "Check subscription permissions for b in rg. Retry after signing in.",
+        "connect test-private-host",
+    )?
+    error.private_values.push("test-private-host")
+    error.private_values.push("b")
+    error.private_values.push("rg")
+    error.private_values.push("")
+    error.code = .Some("test-private-host")
+    let copy = LocalDiagnostics.unavailable().local_copy(.Some(error))
+    assert copy.markdown().contains(
+        "Check subscription permissions for [redacted] in [redacted]. Retry after signing in.",
+    )
+    assert !copy.markdown().contains("test-private-host")
+}
+
+test "quoted credentials and incomplete private keys never leave the error block" {
+    // Synthetic, deliberately incomplete data. The marker is built here so that
+    // the private-key hook does not mistake this redaction fixture for a key.
+    let marker = "PRIVATE KEY"
+    let incomplete_key = "Request failed. -----BEGIN $marker-----\nTEST_ONLY incomplete key material"
+    let cases: Vec<(str, str)> = [
+        (
+            r#"Request failed. {"client_secret": "TEST_ONLY quoted secret words"}"#,
+            "quoted secret words",
+        ),
+        (
+            "Request failed. password: 'TEST_ONLY spaced password words'",
+            "spaced password words",
+        ),
+        (incomplete_key, "incomplete key material"),
+    ]
+    for (message, forbidden) in cases {
+        let copy = LocalDiagnostics.unavailable().local_copy(.Some(failure("Request failed", message, "connect")?))
+        assert copy.markdown().contains("- Message: Request failed.")
+        assert !copy.markdown().contains(forbidden)
+    }
+}

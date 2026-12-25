@@ -1,0 +1,13 @@
+namespace core.diagnostics
+
+/// Issue-only allowlist. Paths need a separately sanitized, explicit opt-in
+/// projection; this type cannot receive local errors, logs or runtime state.
+@derive(Show)
+pub struct IssueDiagnostics {
+    pub identity: BuildIdentity
+    pub active_board: Option<str> = .None
+    pub theme_id: Option<str> = .None
+    /// Semantic global size key, not physical pixels or a resolved glyph size.
+    pub icon_size: Option<str> = .None
+    pub paths: Option<IssuePaths> = .None
+}

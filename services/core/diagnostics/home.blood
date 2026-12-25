@@ -1,0 +1,106 @@
+namespace core.diagnostics
+
+/// Finds the home folder in text. Without a `pattern` (it did not compile), all
+/// text is masked.
+priv struct Home {
+    pattern: Option<regex.Pike>
+}
+
+/// `.None` when `home` is empty or only separators.
+priv fn home_of(home: str) -> Option<Home> {
+    let root = trim_separators(home)
+    if root.is_empty() { return .None }
+    let windows = root.contains("\\") || (root.len() > 1 && root.byte(1) == ':')
+    let source = if windows {
+        let parts: Vec<str> = []
+        for part in root.replace("\\", "/").split("/") {
+            parts.push(escape_pattern(part))
+        }
+        "(?i:${std.text.join(parts, r"[\\/]")})"
+    } else {
+        escape_pattern(root)
+    }
+    let pattern = if (try regex.pike_unicode(source)) is .Ok(compiled) {
+        Option<regex.Pike>.Some(compiled.clone())
+    } else {
+        Option<regex.Pike>.None
+    }
+    .Some(Home { pattern })
+}
+
+priv fn trim_separators(value: str) -> str {
+    let end = value.len()
+    while end > 0 && (value.byte(end - 1) == '/' || value.byte(end - 1) == '\\') {
+        end -= 1
+    }
+    value[0..end].clone()
+}
+
+priv fn escape_pattern(value: str) -> str {
+    let meta = r"\.+*?()|[]{}^$#&-~"
+    let out: str = ""
+    for c in value.chars() {
+        if one_of(c, meta) { out.push_byte('\\') }
+        out.push_scalar(c)
+    }
+    out
+}
+
+/// The byte ranges of all matches, in order and without overlap.
+priv fn spans(pattern: regex.Pike, text: str) -> Vec<(u64, u64)> {
+    let bytes: [u8] = text
+    let work = pattern.work()
+    let found: Vec<(u64, u64)> = []
+    let all = regex.find_all_first_bytes(pattern, mut work, bytes)
+    for i in 0..all.len() {
+        found.push((all.get(i).lo, all.get(i).hi))
+    }
+    found
+}
+
+/// Whether the whole of `value` is the home folder.
+priv fn home_matches(home: Home, value: str) -> bool {
+    let .Some(pattern) = home.pattern else { return false }
+    let root = trim_separators(value)
+    let found = spans(pattern, root)
+    found.len() > 0 && found[0] == (0, root.len())
+}
+
+/// `text` with each whole-path occurrence of the home folder as `~`.
+priv fn replace_home(home: Home, text: str) -> str {
+    let .Some(pattern) = home.pattern else { return MASK.clone() }
+    let result: str = ""
+    let cursor: u64 = 0
+    for (from, to) in spans(pattern, text) {
+        if !has_boundaries(text, from, to) { continue }
+        result.push(text[cursor..from])
+        result.push("~")
+        cursor = to
+    }
+    result.push(text[cursor..text.len()])
+    result
+}
+
+priv fn has_boundaries(text: str, from: u64, to: u64) -> bool {
+    if last_char(text[0..from]) is .Some(c) && (std.text.is_alphanumeric(c) || one_of(c, "_/\\.-")) {
+        return false
+    }
+    if to == text.len() { return true }
+    let right = text.decode_char(to).c
+    if !std.text.is_alphanumeric(right) && !one_of(right, "_.-") { return true }
+    if right != '.' { return false }
+    let after = to + 1
+    after == text.len() || std.text.is_whitespace(text.decode_char(after).c)
+}
+
+priv fn last_char(text: str) -> Option<std.text.Char> {
+    if text.is_empty() { return .None }
+    .Some(text.decode_char(text.floor_char_boundary(text.len() - 1)).c)
+}
+
+priv fn one_of(c: std.text.Char, set: str) -> bool {
+    for s in set.chars() {
+        if s == c { return true }
+    }
+    false
+}

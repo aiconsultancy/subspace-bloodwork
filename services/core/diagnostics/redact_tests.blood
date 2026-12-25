@@ -1,0 +1,75 @@
+namespace core.diagnostics
+
+test "removes urls assignments and planted values without losing friendly text" {
+    let context = RedactionContext.new(.None, ["test-only-environment-value"])
+    let input = "Azure CLI was not found. Try again after installing it. https://test-user:test-proxy-password@proxy.invalid:8080/path HTTP_PROXY = 'test spaced proxy value' CUSTOM_ENV=\"another test value\" test-only-environment-value"
+    let result = redact_text(context, input)
+    assert result.starts_with("Azure CLI was not found. Try again after installing it.")
+    for forbidden in [
+        "proxy.invalid",
+        "test-proxy-password",
+        "test spaced proxy value",
+        "another test value",
+        "test-only-environment-value",
+    ] {
+        assert !result.contains(forbidden)
+    }
+    assert !"$context".contains("test-only-environment-value")
+}
+
+test "each rule masks exactly its match" {
+    let context = RedactionContext.new()
+    let cases: Vec<(str, str)> = [
+        ("see HTTPS://host.invalid/a, then", "see [redacted] then"),
+        ("see www.host.invalid/a end", "see [redacted] end"),
+        ("see //user@host.invalid end", "see [redacted] end"),
+        ("a NAME = \"q \\\" r\" b", "a [redacted] b"),
+        ("a NAME=value, b", "a [redacted], b"),
+        ("a \"client-secret\": 'x y' b", "a \"[redacted] b"),
+        ("a ſecret: 'x y' b", "a [redacted] b"),
+        ("a -----BEGIN RSA PRIVATE KEY-----\nk\n-----END RSA PRIVATE KEY----- b", "a [redacted] b"),
+        ("a -----BEGIN PRIVATE KEY-----\nk\nmore", "a [redacted]"),
+        ("a /one/bin:/two/bin b", "a [redacted] b"),
+        (r"a C:\one;D:\two", "a [redacted]"),
+    ]
+    for (input, expected) in cases {
+        assert redact_text(context, input) == expected
+    }
+}
+
+test "a rule that does not compile masks all text" {
+    let context = RedactionContext.new()
+    context.broken = true
+    assert redact_text(context, "anything") == MASK
+    assert redact_public(context, "anything") == MASK
+    assert redact_path(context, "/opt/app") == MASK
+    let home = Home { pattern: .None }
+    assert replace_home(home, "anything") == MASK
+    assert !home_matches(home, "anything")
+}
+
+test "a home folder with pattern characters is matched as text" {
+    let home = r"/home/a.b (c)+[d]{e}^$#&-~|*?"
+    let context = RedactionContext.new(.Some(home.clone()))
+    assert redact_public(context, "$home/x") == "~/x"
+    assert redact_public(context, "/home/aXb/x") == "/home/aXb/x"
+    let windows = RedactionContext.new(.Some(r"C:\Users\Zoë (x86)"))
+    assert redact_public(windows, r"c:/users/ZOË (X86)/y") == "~/y"
+}
+
+test "home boundaries follow unicode letters and a closing full stop" {
+    let context = RedactionContext.new(.Some("/home/zoe///"))
+    assert redact_public(context, "/home/zoeé /home/zoe.txt é/home/zoe") == "/home/zoeé /home/zoe.txt é/home/zoe"
+    assert redact_public(context, "at /home/zoe.") == "at ~."
+    assert RedactionContext.new(.Some(r"/\")).home is .None
+}
+
+test "unicode white space collapses and the cap counts characters" {
+    let context = RedactionContext.new()
+    assert redact_public(context, "\u{00a0}a\u{2028}\u{3000}b\u{00a0}") == "a b"
+    let full = std.text.repeat("é", 4_096)
+    assert redact_public(context, "$full  ") == full
+    assert redact_public(context, "$full x") == "$full [truncated]"
+    let short = std.text.repeat("é", 4_095)
+    assert redact_public(context, "$short x") == "$short  [truncated]"
+}

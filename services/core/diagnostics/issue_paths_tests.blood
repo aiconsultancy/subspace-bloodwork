@@ -1,0 +1,185 @@
+namespace core.diagnostics
+
+priv fn snapshot_of(move runtime: RuntimeDetails, move redaction: RedactionContext) -> LocalDiagnostics {
+    let snapshot = LocalDiagnostics.unavailable()
+    snapshot.runtime = .Some(runtime)
+    snapshot.redaction = redaction
+    snapshot
+}
+
+priv fn released(move runtime: RuntimeDetails, move redaction: RedactionContext) -> LocalDiagnostics {
+    let snapshot = LocalDiagnostics.new(BuildIdentity { product_id: "subspace", app_version: "1.2.3" }, "1")
+    snapshot.runtime = .Some(runtime)
+    snapshot.redaction = redaction
+    snapshot
+}
+
+test "common numeric environment values do not rewrite error codes" {
+    let snapshot = LocalDiagnostics.unavailable()
+    snapshot.redaction = RedactionContext.new(.None, ["1", "2", "TEST_ONLY_PRIVATE_ENV"])
+    let error = ErrorDetails {
+        title: "HTTP 401",
+        message: "HTTP 401 after 2 attempts; password=1; TEST_ONLY_PRIVATE_ENV",
+        stage: "request",
+        code: .Some("401"),
+        time: .Observed(std.time.parse_rfc3339("1970-01-01T00:00:00Z")?),
+    }
+    let copy = snapshot.local_copy(.Some(error))
+    assert copy.markdown().contains("- Title: HTTP 401\n")
+    assert copy.markdown().contains("- Code: 401\n")
+    assert copy.markdown().contains("HTTP 401 after 2 attempts;")
+    assert !copy.markdown().contains("password=1")
+    assert !copy.markdown().contains("TEST_ONLY_PRIVATE_ENV")
+}
+
+priv struct HomeCase {
+    home: str
+    exe: str
+    source: str
+    az: str
+    config: str
+    expected_exe: str
+    expected_source: str
+    expected_az: str
+    expected_config: str
+}
+
+test "issue paths share home redaction without short environment values corrupting paths" {
+    let cases: Vec<HomeCase> = [
+        HomeCase {
+            home: "/Users/fixture",
+            exe: "/Users/fixture/Apps/v1/app",
+            source: "login shell /Users/fixture/bin/zsh",
+            az: "/Users/fixture/bin/az",
+            config: "/Users/fixture/My Config/config.json",
+            expected_exe: "~/Apps/v1/app",
+            expected_source: "login shell ~/bin/zsh",
+            expected_az: "~/bin/az",
+            expected_config: "~/My Config/config.json",
+        },
+        HomeCase {
+            home: r"C:\Users\fixture",
+            exe: r"c:\users\fixture\Apps\v1\app.exe",
+            source: r"login shell C:\Users\fixture\bin\bash.exe",
+            az: r"C:\Users\fixture\bin\az.cmd",
+            config: r"C:\Users\fixture\My Config\config.json",
+            expected_exe: r"~\Apps\v1\app.exe",
+            expected_source: r"login shell ~\bin\bash.exe",
+            expected_az: r"~\bin\az.cmd",
+            expected_config: r"~\My Config\config.json",
+        },
+    ]
+    for case in cases {
+        let runtime = RuntimeDetails {
+            executable: case.exe.clone(),
+            launch: .Desktop,
+            path_source: case.source.clone(),
+            az_path: .Some(case.az.clone()),
+        }
+        let redaction = RedactionContext.new(.Some(case.home.clone()), ["1", "fixture", case.home.clone()])
+        let paths = released(move runtime, move redaction).issue_paths(.Some(case.config.clone()))
+        let expected: Vec<(str, str)> = [
+            ("Executable", case.expected_exe.clone()),
+            ("Launch", "desktop"),
+            ("PATH source", case.expected_source.clone()),
+            ("Azure CLI", case.expected_az.clone()),
+            ("Configuration file", case.expected_config.clone()),
+        ]
+        assert paths.fields() == expected
+    }
+}
+
+test "issue paths scrub opaque environment values even inside named paths" {
+    let planted = "TEST_ONLY_OPAQUE_ENV_VALUE"
+    let runtime = RuntimeDetails {
+        executable: "/Users/fixture/$planted/app",
+        launch: .Terminal,
+        path_source: "login shell /Users/fixture/$planted/zsh",
+        az_path: .Some("/opt/$planted/az"),
+    }
+    let redaction = RedactionContext.new(.Some("/Users/fixture"), [planted.clone(), "1"])
+    let paths = snapshot_of(move runtime, move redaction).issue_paths(.Some("/Users/fixture/$planted/config.json"))
+    for (_, value) in paths.fields() {
+        assert !value.contains(planted)
+        assert !value.contains("/Users/fixture")
+    }
+    assert !"$paths".contains(planted)
+}
+
+test "issue paths never render full path values proxy urls or quoted assignments" {
+    let cases: Vec<(str, str)> = [
+        ("/Users/fixture", "/Users/fixture/bin:/usr/test-only-bin"),
+        (r"C:\Users\fixture", r"C:\Users\fixture\bin;D:\test-only-bin"),
+        ("/Users/fixture", "/Users/fixture/bin:relative-test-only-bin"),
+        (r"C:\Users\fixture", r"C:\Users\fixture\bin;relative-test-only-bin"),
+        ("/Users/fixture", "/Users/fixture/bin:"),
+    ]
+    for (home, full_path) in cases {
+        let runtime = RuntimeDetails {
+            executable: full_path.clone(),
+            launch: .Terminal,
+            path_source: "inherited (CUSTOM_ENV = 'TEST_ONLY spaced environment value' https://test-user:test-proxy-password@proxy.invalid:9)",
+            az_path: .Some("https://test-user:test-proxy-password@proxy.invalid/az"),
+        }
+        let redaction = RedactionContext.new(.Some(home.clone()), [full_path.clone()])
+        let paths = snapshot_of(move runtime, move redaction).issue_paths(.Some(full_path.clone()))
+        let text = "$paths"
+        for forbidden in [
+            "test-only-bin",
+            "test-proxy-password",
+            "proxy.invalid",
+            "TEST_ONLY spaced environment value",
+        ] {
+            assert !text.contains(forbidden)
+        }
+        let fields = paths.fields()
+        assert fields.len() == 5
+        assert fields[0].1 == "[redacted]"
+        assert fields[fields.len() - 1].1 == "[redacted]"
+    }
+}
+
+test "named executable shell and azure cli environment paths remain allowed" {
+    let runtime = RuntimeDetails {
+        executable: "/opt/test-app",
+        launch: .Terminal,
+        path_source: "login shell /bin/zsh",
+        az_path: .Some("/usr/bin/az"),
+    }
+    let redaction = RedactionContext.new(.None, ["/opt/test-app", "/bin/zsh", "/usr/bin/az"])
+    let expected: Vec<(str, str)> = [
+        ("Executable", "/opt/test-app"),
+        ("Launch", "terminal"),
+        ("PATH source", "login shell /bin/zsh"),
+        ("Azure CLI", "/usr/bin/az"),
+    ]
+    assert snapshot_of(move runtime, move redaction).issue_paths().fields() == expected
+}
+
+test "local copy and issue paths share sanitized runtime fields" {
+    let planted = "TEST_ONLY_OPAQUE_PATH_VALUE"
+    let cases: Vec<(Option<str>, str)> = [
+        (.Some("/opt/$planted/az"), "/opt/[redacted]/az"),
+        (.None, "not found on the app's PATH"),
+    ]
+    for (az_path, expected_az) in cases {
+        let runtime = RuntimeDetails {
+            executable: "/Users/fixture/$planted/v1/app",
+            launch: .Desktop,
+            path_source: "login shell /Users/fixture/$planted/zsh",
+            az_path: az_path.clone(),
+        }
+        let redaction = RedactionContext.new(.Some("/Users/fixture"), [planted.clone(), "1", "fixture", "found"])
+        let snapshot = released(move runtime, move redaction)
+        let local = snapshot.local_copy()
+        let fields = snapshot.issue_paths().fields()
+        assert fields.len() == 4
+        assert fields.contains(("Azure CLI", expected_az.clone()))
+        assert !local.markdown().contains(planted)
+        assert local.markdown().contains("- App version: 1.2.3\n")
+        for (name, value) in fields {
+            assert !value.contains(planted)
+            assert local.markdown().contains("- $name: $value")
+        }
+    }
+}
