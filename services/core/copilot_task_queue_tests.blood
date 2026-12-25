@@ -1,0 +1,240 @@
+namespace core.copilot_task_queue
+
+priv fn queue() -> TaskQueue { TaskQueue { file: "/data/state/copilot-task-queue.json" } }
+
+priv fn new_prompt(repo: str, subject: Option<str>, prompt: str) -> NewPrompt {
+    NewPrompt {
+        repo: repo.clone(),
+        source: "Test-only source",
+        subject: subject.clone(),
+        title: "Test-only finding",
+        prompt: prompt.clone(),
+    }
+}
+
+priv fn item(repo: str, title: str, prompt: str) -> QueuedPrompt {
+    QueuedPrompt {
+        id: "id-$title",
+        repo: repo.clone(),
+        source: "Test-only source",
+        title: title.clone(),
+        prompt: prompt.clone(),
+        queued_at: "2026-01-01T00:00:00Z",
+    }
+}
+
+priv fn at(text: str, needle: str) -> u64 fails { NotFound } { text.find(needle)? }
+
+priv fn occurrences(text: str, needle: str) -> u64 {
+    let parts: Vec<str> = text.split(needle)
+    parts.len() - 1
+}
+
+test "queued prompts persist in order for another handle" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let first = queue().add(new_prompt("example/one", .Some("test-kind:1"), "# First"))?
+        let _ = queue().add(new_prompt("example/two", .None, "# Second"))?
+        let items = TaskQueue { file: queue().file.clone() }.items()?
+        assert items.len() == 2
+        assert items[0] == first
+        assert items[1].repo == "example/two"
+        assert (try std.time.parse_rfc3339(items[0].queued_at)) is .Ok(_)
+        assert items[0].id != items[1].id
+        assert items[0].id.len() == 16
+        assert items[0].queued_at == "1970-01-01T00:00:00+00:00"
+    }
+}
+
+// The real disk: MemFs keeps no mode bits.
+@target(os: "linux", os: "macos")
+test "the queue file is owner only" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let state = dir.join("state")?
+        let queue = TaskQueue { file: dir.join("state/copilot-task-queue.json")? }
+        let _ = queue.add(new_prompt("example/one", .None, "# Prompt"))?
+        assert (std.sys.Fs.stat(queue.file)?.mode.to_u32() & 0o777) == 0o600
+        assert (std.sys.Fs.stat(state)?.mode.to_u32() & 0o777) == 0o700
+    }
+}
+
+test "a subject is queued once per repository" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let _ = queue().add(new_prompt("example/one", .Some("test-kind:1"), "# Old"))?
+        let _ = queue().add(new_prompt("Example/One", .Some("test-kind:1"), "# New"))?
+        let _ = queue().add(new_prompt("example/two", .Some("test-kind:1"), "# Elsewhere"))?
+        let prompts = queue().items()?.map { item => item.prompt.clone() }
+        assert prompts == ["# New", "# Elsewhere"]
+    }
+}
+
+test "invalid prompts are refused and a full queue says so" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let long = "x".repeat(MAX_PROMPT_UTF16 + 1)
+        let bad: Vec<NewPrompt> = [
+            new_prompt("not-a-repo", .None, "# Prompt"),
+            new_prompt("example/one", .None, "   "),
+            new_prompt("example/one", .None, long),
+            new_prompt("example/one", .Some("no-colon"), "# Prompt"),
+        ]
+        for prompt in bad { assert (try queue().add(prompt)) is .Err(.InvalidPrompt) }
+        for _ in 0..MAX_QUEUED { let _ = queue().add(new_prompt("example/one", .None, "# Prompt"))? }
+        let message = try {
+            let _ = queue().add(new_prompt("example/one", .None, "# Prompt"))?
+            ""
+        } catch { e => "$e" }
+        assert message.contains("Send or remove")
+    }
+}
+
+test "remove takes only the named items" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let one = queue().add(new_prompt("example/one", .None, "# One"))?
+        let two = queue().add(new_prompt("example/one", .None, "# Two"))?
+        let ids: Vec<str> = [one.id.clone(), "unknown"]
+        assert queue().remove(ids)? == 1
+        assert queue().items()? == [two.clone()]
+        let again: Vec<str> = [one.id.clone()]
+        assert queue().remove(again)? == 0
+    }
+}
+
+test "claiming requires the entire exact selection" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let one = queue().add(new_prompt("example/one", .None, "# One"))?
+        let two = queue().add(new_prompt("example/one", .None, "# Two"))?
+        let changed = QueuedPrompt { prompt: "# Different", ..two.clone() }
+        let both: Vec<QueuedPrompt> = [one.clone(), changed]
+        assert (try queue().claim(both)) is .Err(_)
+        assert queue().items()?.len() == 2
+        let ids: Vec<str> = [one.id.clone()]
+        assert queue().remove(ids)? == 1
+        let expected: Vec<QueuedPrompt> = [one.clone()]
+        assert (try queue().claim(expected)) is .Err(_)
+    }
+}
+
+test "a dropped claim cannot be replaced or removed by another handle" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let prompt = new_prompt("example/one", .Some("test-kind:1"), "# One")
+        let one = queue().add(prompt)?
+        let expected: Vec<QueuedPrompt> = [one.clone()]
+        let _ = queue().claim(expected)?
+
+        let reopened = TaskQueue { file: queue().file.clone() }
+        assert (try reopened.claim(expected)) is .Err(_)
+        assert (try reopened.add(prompt)) is .Err(_)
+        let ids: Vec<str> = [one.id.clone()]
+        assert reopened.remove(ids)? == 0
+    }
+}
+
+test "an unknown file version is not overwritten" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        std.sys.Fs.make_dir_all("/data/state")?
+        std.sys.write_text(queue().file, r#"{"version":9,"items":[]}"#)?
+        assert (try queue().items()) is .Err(_)
+        assert (try queue().add(new_prompt("example/one", .None, "# P"))) is .Err(_)
+        assert std.sys.Fs.read_text(queue().file)?.contains("\"version\":9")
+    }
+}
+
+test "a combined prompt has a shared goal then one section per item" {
+    let items: Vec<QueuedPrompt> = [
+        item("example/one", "Risk A", "# Fix A\n\n## Goal\n\nFix A.\n"),
+        item("example/one", "Risk B", "# Fix B\n\n## Goal\n\nFix B.\n"),
+    ]
+    let combined = combine(items, MAX_PROMPT_UTF16)?
+    let prompt = combined.prompt.clone()
+    assert combined.repo == "example/one"
+    assert prompt.starts_with("# Copilot task: 2 queued items in example/one\n")
+    let goal = at(prompt, "## Goal\n\nComplete each item")?
+    let done = at(prompt, "The work is done when")?
+    let list = at(prompt, "## Items\n\n1. Test-only source · Risk A\n2. Test-only source · Risk B")?
+    // The first item, its headings one level deeper.
+    let first = at(prompt, "# Item 1 of 2: Test-only source · Risk A\n\n## Fix A\n\n### Goal\n\nFix A.")?
+    let second = at(prompt, "# Item 2 of 2: Test-only source · Risk B")?
+    assert goal < done && done < list && list < first && first < second
+    assert combined.chars == utf16_len(prompt)
+}
+
+test "identical long sections appear once and short or fenced ones stay" {
+    let evidence = "## Evidence pack\n\n${"Shared evidence line. ".repeat(20)}\n"
+    let fenced = "```\n# not a heading\n```\n"
+    let a = "# Fix A\n\n## Notes\n\n$fenced\n## Authority\n\n- yes\n\n$evidence"
+    let b = "# Fix B\n\n## Notes\n\n$fenced\n## Authority\n\n- yes\n\n$evidence"
+    let items: Vec<QueuedPrompt> = [item("example/one", "A", a), item("example/one", "B", b)]
+    let combined = combine(items, MAX_PROMPT_UTF16)?
+    let prompt = combined.prompt.clone()
+    assert combined.shared == 1
+    assert occurrences(prompt, "Shared evidence line.") == 20
+    assert prompt.contains("### Evidence pack\n\nSame as this section in item 1.")
+    // Short sections repeat.
+    assert occurrences(prompt, "### Authority\n\n- yes") == 2
+    // Fenced text is not a heading.
+    assert occurrences(prompt, "# not a heading") == 2
+    assert !prompt.contains("\n## not a heading")
+}
+
+test "a batch spans one repository" {
+    let items: Vec<QueuedPrompt> = [
+        item("example/one", "A", "# A"),
+        item("Example/ONE", "B", "# B"),
+        item("example/two", "C", "# C"),
+    ]
+    let repos: Vec<str> = ["example/one", "example/two"]
+    let result = try combine(items, MAX_PROMPT_UTF16)
+    assert result == .Err(.MixedRepositories(repos))
+    let message = try { let _ = combine(items, MAX_PROMPT_UTF16)?; "" } catch { e => "$e" }
+    assert message.contains("example/one, example/two")
+    let none: Vec<QueuedPrompt> = []
+    assert (try combine(none, MAX_PROMPT_UTF16)) == .Err(.Empty)
+}
+
+test "a single prompt at the queue limit is sendable verbatim" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let text = "🔧".repeat(MAX_PROMPT_UTF16 / 2)
+        let items: Vec<QueuedPrompt> = [queue().add(new_prompt("example/one", .None, text))?]
+        let result = combine(items, MAX_PROMPT_UTF16)?
+        assert result.repo == "example/one"
+        assert result.chars == MAX_PROMPT_UTF16
+        assert result.prompt == text
+        assert result.shared == 0
+    }
+}
+
+test "a combined prompt over the limit says how long it is" {
+    let long = "x".repeat(400)
+    let items: Vec<QueuedPrompt> = [
+        item("example/one", "A", "# A\n\n$long"),
+        item("example/one", "B", "# B\n\n$long"),
+    ]
+    let fits = combine(items, MAX_PROMPT_UTF16)?
+    let result = try combine(items, fits.chars - 1)
+    assert result == .Err(.TooLong { chars: fits.chars, limit: fits.chars - 1 })
+    let message = try { let _ = combine(items, fits.chars - 1)?; "" } catch { e => "$e" }
+    assert message.contains("Select fewer items")
+}
+
+test "the queue file keeps the JSON shape of the Rust version" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let added = queue().add(new_prompt("example/one", .None, "# P"))?
+        assert std.sys.Fs.read_text(queue().file)? == """
+            {
+              "version": 3,
+              "items": [
+                {
+                  "id": "${added.id}",
+                  "repo": "example/one",
+                  "source": "Test-only source",
+                  "subject": null,
+                  "title": "Test-only finding",
+                  "prompt": "# P",
+                  "queuedAt": "1970-01-01T00:00:00+00:00"
+                }
+              ]
+            }
+            """
+    }
+}

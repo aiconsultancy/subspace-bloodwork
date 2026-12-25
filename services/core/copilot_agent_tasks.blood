@@ -1,0 +1,254 @@
+/// Private subject-to-task references. Prompts and credentials are never stored.
+namespace core.copilot_agent_tasks
+
+priv const MAX_SUBJECT_TASKS: u64 = 50
+priv const MAX_SUBJECT_ID_BYTES: u64 = 200
+priv const MAX_TASK_ID_BYTES: u64 = 100
+/// The current file version. Version 1 had no `monitor` flag.
+priv const FILE_VERSION: u32 = 2
+priv const FILE_NAME: str = "copilot-agent-tasks.json"
+
+/// Why a task reference was refused or the file could not be used.
+pub enum Error {
+    InvalidSubject
+    InvalidSubjectKind
+    InvalidReference
+    Io { error: std.sys.IoError }
+    File { error: core.state.VersionError }
+}
+
+impl std.Show for Error {
+    fn show(e: Self, mut s: str) {
+        match e {
+            .InvalidSubject => s.push("Invalid agent subject."),
+            .InvalidSubjectKind => s.push("Invalid agent subject kind."),
+            .InvalidReference => s.push("Invalid agent task reference."),
+            .Io(error) => s.push("$error"),
+            .File(error) => s.push("$error"),
+        }
+    }
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct TaskRef {
+    pub repo: str
+    pub task_id: str
+    pub created_at: str
+    /// Whether a finished or stuck task raises an alert. Version 1 files have no flag; they read
+    /// as monitored, which only affects active tasks because the watcher polls no others.
+    pub monitor: bool = true
+}
+
+/// One subject's reference, for a caller that works across subjects.
+@derive(Eq, Show)
+pub struct SubjectTaskRef {
+    pub subject: str
+    pub task: TaskRef
+}
+
+priv struct Contents {
+    subjects: std.BTreeMap<str, Vec<TaskRef>>
+}
+
+/// The `version` member, or 0 when there is no usable one.
+priv fn version_of(value: std.json.Value) -> u32 {
+    let .Some(version) = value.get_view("version") else { return 0 }
+    let .Some(version) = version.as_u64() else { return 0 }
+    if version > std.u32.MAX.to_u64() { 0 } else { version.to_u32() }
+}
+
+/// The subjects of a file that has a known version. Entries that are not valid are left out.
+priv fn contents_of(value: std.json.Value) -> Contents fails { Error } {
+    let .Some(subjects) = value.get_view("subjects") else { fail malformed("missing field `subjects`") }
+    let .Some(members) = core.config.object_of(subjects) else { fail malformed("`subjects` is not an object") }
+    let found = std.BTreeMap.new<str, Vec<TaskRef>>()
+    for (subject, list) in members.entries_cloned() {
+        let entries = try { std.json.decode<Vec<TaskRef>>(list.encode())? } catch { e => fail malformed("$e") }
+        if subject_kind(subject) is .Some(_) {
+            found.insert(subject.clone(), entries.filter { entry => valid_entry(entry) })
+        }
+    }
+    Contents { subjects: found }
+}
+
+priv fn malformed(message: str) -> Error { .File(.Malformed(message.clone())) }
+
+/// The file as one JSON object, with the subjects in name order.
+priv fn value_of_contents(contents: Contents) -> std.json.Value fails { Error } {
+    let subjects = std.BTreeMap.new<str, std.json.Value>()
+    for (subject, entries) in contents.subjects.entries_cloned() {
+        let list = try { std.json.Value.parse(std.json.encode(entries))? } catch { e => fail malformed("$e") }
+        subjects.insert(subject.clone(), list)
+    }
+    let keys: Vec<str> = ["version", "subjects"]
+    let values: Vec<std.json.Value> = [std.json.Value.from_u64(FILE_VERSION.to_u64()), core.config.value_of(subjects)]
+    .Object { keys: keys.items, values: values.items }
+}
+
+/// The task file. Each call reads it again, so separate handles agree.
+pub struct TaskStore {
+    pub file: str
+}
+
+/// `copilot-agent-tasks.json` beside the state file; `.None` without one.
+pub fn TaskStore.from_system() -> Option<TaskStore> needs { product.Naming, std.sys.Env } {
+    core.state.sibling(FILE_NAME).map { move file => TaskStore { file } }
+}
+
+priv fn TaskStore.read(store: TaskStore) -> Contents needs { std.sys.Fs } fails { Error } {
+    let found = try {
+        core.state.read_versioned_json<std.json.Value>(
+            store.file,
+            { value => version_of(value) },
+            FILE_VERSION,
+            "Unknown agent task file version.",
+        )?
+    } catch {
+        core.state.VersionError.Malformed(message) => fail Error.File(.Malformed(message.clone())),
+        core.state.VersionError.Unknown(message) => fail Error.File(.Unknown(message.clone())),
+        e => fail Error.Io(e.clone()),
+    }
+    match found {
+        .Some(value) => contents_of(value)?,
+        .None => Contents { subjects: std.BTreeMap.new<str, Vec<TaskRef>>() },
+    }
+}
+
+priv fn TaskStore.save(store: TaskStore, contents: Contents) needs { std.sys.Fs } fails { Error } {
+    let value = value_of_contents(contents)?
+    try { core.state.write_private_json(store.file, value)? } catch { e => fail Error.Io(e.clone()) }
+}
+
+priv fn TaskStore.lock(store: TaskStore) -> std.os.Fd needs { std.sys.Fs } fails { Error } {
+    try { core.state.lock_private_json(store.file)? } catch { e => fail Error.Io(e.clone()) }
+}
+
+/// The newest references of `subject`, oldest first.
+pub fn TaskStore.tasks(store: TaskStore, subject: str) -> Vec<TaskRef> needs { std.sys.Fs, SubjectKinds } fails {
+    Error,
+} {
+    if !valid_subject(subject) { fail .InvalidSubject }
+    let contents = store.read()?
+    let entries = contents.subjects.get_cloned(subject.clone()) ?? []
+    keep_newest(mut entries)
+    entries
+}
+
+pub fn TaskStore.record(store: TaskStore, subject: str, entry: TaskRef) needs { std.sys.Fs, SubjectKinds } fails {
+    Error,
+} {
+    let references: Vec<SubjectTaskRef> = [SubjectTaskRef { subject: subject.clone(), task: entry.clone() }]
+    store.record_many(references)?
+}
+
+/// Records references for multiple subjects in one read-modify-write. Every reference is
+/// validated before the file is changed.
+pub fn TaskStore.record_many(store: TaskStore, references: [SubjectTaskRef]) needs {
+    std.sys.Fs,
+    SubjectKinds,
+} fails { Error } {
+    store.write_references(references, false)?
+}
+
+/// Replays settled links without overwriting an existing monitor choice. For the task queue.
+pub fn TaskStore.record_missing(store: TaskStore, references: [SubjectTaskRef]) needs {
+    std.sys.Fs,
+    SubjectKinds,
+} fails { Error } {
+    store.write_references(references, true)?
+}
+
+priv fn TaskStore.write_references(store: TaskStore, references: [SubjectTaskRef], keep_existing: bool) needs {
+    std.sys.Fs,
+    SubjectKinds,
+} fails { Error } {
+    for reference in references {
+        if !valid_subject(reference.subject) || !valid_entry(reference.task) { fail .InvalidReference }
+    }
+    if references.len() == 0 { return }
+    let guard = store.lock()?
+    defer std.sys.Fs.close_quiet(move guard)
+    let contents = store.read()?
+    let changed = false
+    for reference in references {
+        let entries = contents.subjects.get_cloned(reference.subject.clone()) ?? []
+        if keep_existing && entries.any({ entry => same_task(entry, reference.task) }) { continue }
+        let kept = entries.filter { entry => !same_task(entry, reference.task) }
+        kept.push(reference.task.clone())
+        keep_newest(mut kept)
+        contents.subjects.insert(reference.subject.clone(), kept)
+        changed = true
+    }
+    if changed { store.save(contents)? }
+}
+
+/// Every reference whose subject kind is registered in this process.
+pub fn TaskStore.all(store: TaskStore) -> Vec<SubjectTaskRef> needs { std.sys.Fs, SubjectKinds } fails { Error } {
+    let contents = store.read()?
+    let all: Vec<SubjectTaskRef> = []
+    for (subject, entries) in contents.subjects.entries_cloned() {
+        if !valid_subject(subject) { continue }
+        for task in entries { all.push(SubjectTaskRef { subject: subject.clone(), task: task.clone() }) }
+    }
+    all
+}
+
+/// Turns alerts on or off for every reference to `task_id` under a registered subject. `false`
+/// means the file holds no such task there; references under unregistered subjects keep their flags.
+pub fn TaskStore.set_monitor(store: TaskStore, task_id: str, monitor: bool) -> bool needs {
+    std.sys.Fs,
+    SubjectKinds,
+} fails { Error } {
+    let guard = store.lock()?
+    defer std.sys.Fs.close_quiet(move guard)
+    let contents = store.read()?
+    let found = false
+    for (subject, entries) in contents.subjects.entries_cloned() {
+        if !valid_subject(subject) || !entries.any({ entry => entry.task_id == task_id }) { continue }
+        let next = entries.map { entry =>
+            if entry.task_id == task_id { TaskRef { monitor, ..entry.clone() } } else { entry.clone() }
+        }
+        contents.subjects.insert(subject.clone(), next)
+        found = true
+    }
+    if found { store.save(contents)? }
+    found
+}
+
+priv fn keep_newest(mut entries: Vec<TaskRef>) {
+    if entries.len() > MAX_SUBJECT_TASKS {
+        entries = entries.slice(entries.len() - MAX_SUBJECT_TASKS, entries.len())
+    }
+}
+
+priv fn same_task(left: TaskRef, right: TaskRef) -> bool {
+    left.task_id == right.task_id && std.text.eq_ignore_ascii_case(left.repo, right.repo)
+}
+
+/// Whether this key can be recorded under a registered subject kind.
+pub fn valid_subject(subject: str) -> bool needs { SubjectKinds } {
+    match subject_kind(subject) {
+        .Some(kind) => is_registered_subject_kind(kind),
+        .None => false,
+    }
+}
+
+/// The kind of a well-formed `kind:id` key.
+priv fn subject_kind(subject: str) -> Option<str> {
+    let parts = std.text.split_once(subject, ":") ?? return .None
+    let id: [u8] = parts.after
+    let valid = valid_kind(parts.before)
+        && !id.is_empty()
+        && id.len() <= MAX_SUBJECT_ID_BYTES
+        && id.all { b => std.text.is_ascii_alnum(b) || b == '.' || b == '_' || b == ':' || b == '/' || b == '-' }
+    if valid { .Some(parts.before.clone()) } else { .None }
+}
+
+priv fn valid_entry(entry: TaskRef) -> bool {
+    let id: [u8] = entry.task_id
+    core.config.is_repo(entry.repo)
+        && !id.is_empty()
+        && id.len() <= MAX_TASK_ID_BYTES
+        && id.all { b => std.text.is_ascii_alnum(b) || b == '-' }
+}

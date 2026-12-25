@@ -9,7 +9,7 @@ Ported so far: `Secret`, `text`, `features`, `keyed_request`, `task_state`,
 `search`, `palette`, `file_id`, `private_file`,
 `path`, `keychain`, `vault`,
 `former_ids`, `state`, `config`, `log`, `run_day_log`,
-`settings`.
+`settings`, `copilot_agent_tasks`, `copilot_task_queue`.
 
 ## Differences from Rust
 
@@ -200,3 +200,22 @@ test the conversion of `keyring` errors.
 - A file that is not UTF-8 gives `Error.Io` with a different detail text.
 - A save also syncs the directory.
 - On Windows every save fails, because Blood cannot set an access control list.
+
+### copilot_agent_tasks
+
+- The service `SubjectKinds` holds the subject kinds of the app, in place of a process
+  global. `main` provides `SubjectKinds.Live`.
+- `Submission` is linear: `share` replaces `clone`, and each handle is closed. Its
+  deadline is a `std.sys.Clock.now` reading in nanoseconds.
+- A task file whose `version` is missing or not a number is refused as an unknown
+  version. Rust reports a parse error.
+- A default on the field `monitor` replaces the function `monitored_by_default`, so the
+  assertion on that function has no counterpart.
+
+### copilot_task_queue
+
+- `QueueClaim.release` and `QueueClaim.confirm` take the claim. As in Rust, a claim that
+  is dropped keeps its prompts held.
+- `queuedAt` ends in `+00:00`, as in Rust. The number of fraction digits can differ.
+- The test of the lock between processes uses a second thread with its own file
+  descriptor in place of a child process. An `flock` conflicts in the same way.

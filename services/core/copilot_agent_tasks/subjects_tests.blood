@@ -1,0 +1,15 @@
+namespace core.copilot_agent_tasks
+
+test "registration is validated idempotent and keeps builtins" {
+    provide { SubjectKinds.Live } {
+        let long = "a".repeat(65)
+        let bad: Vec<str> = ["", "Example-finding", "example:finding", "example/finding", "1finding", long.clone()]
+        for kind in bad { assert (try register_subject_kind(kind)) is .Err(_) }
+        register_subject_kind("example-finding")?
+        register_subject_kind("example-finding")?
+        assert is_registered_subject_kind("example-finding")
+        assert is_registered_subject_kind("chat")
+        assert is_registered_subject_kind("other")
+        assert !is_registered_subject_kind("not-registered")
+    }
+}

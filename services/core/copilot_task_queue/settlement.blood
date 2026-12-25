@@ -1,0 +1,69 @@
+/// Durable receipts for local settlement of confirmed tasks.
+namespace core.copilot_task_queue
+
+@derive(std.Json)
+priv struct ConfirmedBatch {
+    ids: Vec<str>
+    task: core.copilot_agent_tasks.TaskRef
+    subjects: Vec<str>
+}
+
+/// Saves the outcome while the prompts are still held. A new process can finish local settlement
+/// from this receipt without dispatching a task.
+pub fn QueueClaim.confirm(
+    move claim: QueueClaim,
+    task: core.copilot_agent_tasks.TaskRef,
+    subjects: Vec<str>,
+    store: core.copilot_agent_tasks.TaskStore,
+) needs { std.sys.Fs, core.copilot_agent_tasks.SubjectKinds } fails { Error } {
+    let guard = lock(claim.file)?
+    defer std.sys.Fs.close_quiet(move guard)
+    let contents = read(claim.file)?
+    let linked = subjects.clone()
+    if linked.is_empty() { linked.push("other:${task.task_id}") }
+    let batch = ConfirmedBatch { ids: claim.ids.clone(), task: task.clone(), subjects: linked.clone() }
+    let references = batch.references()
+    contents.confirmed.push(batch.clone())
+    save(claim.file, contents)?
+    try { store.record_missing(references)? } catch { e => fail Error.Tasks(e.clone()) }
+    forget(mut contents, claim.ids)
+    save(claim.file, contents)?
+}
+
+/// Links confirmed tasks and removes their prompts only after the links are saved. Unknown
+/// outcomes have no receipt and are never released. The desktop Queue calls this when reopened.
+pub fn TaskQueue.settle_confirmed(queue: TaskQueue, store: core.copilot_agent_tasks.TaskStore) needs {
+    std.sys.Fs,
+    core.copilot_agent_tasks.SubjectKinds,
+} fails { Error } {
+    let guard = lock(queue.file)?
+    defer std.sys.Fs.close_quiet(move guard)
+    let contents = read(queue.file)?
+    let failure: Option<core.copilot_agent_tasks.Error> = .None
+    let settled: Vec<Vec<str>> = []
+    for batch in contents.confirmed {
+        if (try store.record_missing(batch.references())) is .Err(error) {
+            if failure is .None { failure = .Some(error.clone()) }
+        } else {
+            settled.push(batch.ids.clone())
+        }
+    }
+    for ids in settled { forget(mut contents, ids) }
+    if !settled.is_empty() { save(queue.file, contents)? }
+    if failure is .Some(error) { fail .Tasks(error.clone()) }
+}
+
+priv fn forget(mut contents: Contents, ids: Vec<str>) {
+    let items = contents.items.filter { item => !ids.contains(item.id) }
+    contents.items = items
+    let claimed = contents.claimed.filter { id => !ids.contains(id) }
+    contents.claimed = claimed
+    let confirmed = contents.confirmed.filter { batch => batch.ids != ids }
+    contents.confirmed = confirmed
+}
+
+priv fn ConfirmedBatch.references(batch: ConfirmedBatch) -> Vec<core.copilot_agent_tasks.SubjectTaskRef> {
+    batch.subjects.map { subject =>
+        core.copilot_agent_tasks.SubjectTaskRef { subject: subject.clone(), task: batch.task.clone() }
+    }
+}

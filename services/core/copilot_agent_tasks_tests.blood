@@ -1,0 +1,169 @@
+namespace core.copilot_agent_tasks
+
+priv fn entry(id: str) -> TaskRef {
+    TaskRef { repo: "o/r", task_id: id.clone(), created_at: "2026-10-03T00:00:00Z", monitor: true }
+}
+
+priv fn store() -> TaskStore { TaskStore { file: "/data/tasks.json" } }
+
+priv fn put(text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/data")?
+    std.sys.write_text("/data/tasks.json", text)?
+}
+
+priv fn saved() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("/data/tasks.json")?
+}
+
+priv const UNREGISTERED: str = r#"{"version":2,"subjects":{"unregistered-finding:issue-7":[{"repo":"example-org/example-app","taskId":"task-7","createdAt":"2026-10-03T00:00:00Z","monitor":false}]}}"#
+
+priv fn saved_monitor(subject: str) -> (str, bool) needs { std.sys.Fs } fails {
+    std.sys.IoError,
+    std.Malformed,
+    std.json.Bad,
+} {
+    let value = std.json.Value.parse(saved()?)?
+    let .Some(subjects) = value.get_view("subjects") else { return ("", false) }
+    let .Some(list) = subjects.get_view(subject) else { return ("", false) }
+    let entries = std.json.decode<Vec<TaskRef>>(list.encode())?
+    (entries[0].task_id.clone(), entries[0].monitor)
+}
+
+test "app subject records survive reload" {
+    provide { std.sys.MemFs, SubjectKinds.Live } {
+        register_subject_kind("example-finding")?
+        store().record("example-finding:issue-7", entry("task-7"))?
+        let loaded = store().tasks("example-finding:issue-7")?
+        assert loaded == [entry("task-7")]
+    }
+}
+
+test "an existing app subject fixture loads" {
+    provide { std.sys.MemFs, SubjectKinds.Live } {
+        register_subject_kind("example-finding")?
+        put(r#"{"version":1,"subjects":{"example-finding:issue-7":[{"repo":"example-org/example-app","taskId":"task-7","createdAt":"2026-10-03T00:00:00Z"}]}}"#)?
+        let loaded = store().tasks("example-finding:issue-7")?
+        assert loaded.len() == 1
+        assert loaded[0].repo == "example-org/example-app"
+        assert loaded[0].task_id == "task-7"
+        assert loaded[0].monitor
+    }
+}
+
+test "unregistered subjects are rejected but not deleted by other writes" {
+    provide { std.sys.MemFs, SubjectKinds.Live } {
+        put(UNREGISTERED)?
+        assert (try store().tasks("unregistered-finding:issue-7")) is .Err(_)
+        assert (try store().record("unregistered-finding:issue-7", entry("task-8"))) is .Err(_)
+        assert store().all()?.is_empty()
+        store().record("chat:task-9", entry("task-9"))?
+        assert saved_monitor("unregistered-finding:issue-7")?.0 == "task-7"
+    }
+}
+
+test "broken files are not overwritten and invalid references are rejected" {
+    provide { std.sys.MemFs, SubjectKinds.Live } {
+        put("{broken")?
+        assert (try store().record("other:risk", entry("task"))) is .Err(_)
+        assert saved()? == "{broken"
+        assert (try store().tasks("bad:subject")) is .Err(_)
+        assert (try store().record("other:risk", entry("../unsafe"))) is .Err(_)
+    }
+}
+
+test "batch record validates every reference before writing" {
+    provide { std.sys.MemFs, SubjectKinds.Live } {
+        let references: Vec<SubjectTaskRef> = [
+            SubjectTaskRef { subject: "other:first", task: entry("task-1") },
+            SubjectTaskRef { subject: "bad subject", task: entry("task-2") },
+        ]
+        assert (try store().record_many(references)) is .Err(_)
+        // An invalid batch writes no partial links.
+        assert !std.sys.Fs.exists("/data/tasks.json")?
+    }
+}
+
+test "version 1 files load as monitored and save as version 2" {
+    provide { std.sys.MemFs, SubjectKinds.Live } {
+        put(r#"{"version":1,"subjects":{"chat:task-1":[{"repo":"o/r","taskId":"task-1","createdAt":"2026-10-03T00:00:00Z"}]}}"#)?
+        let loaded = store().tasks("chat:task-1")?
+        assert loaded.len() == 1
+        // A version 1 reference is monitored.
+        assert loaded[0].monitor
+        store().record("chat:task-1", entry("task-2"))?
+        assert saved()?.contains("\"version\": 2")
+        put(r#"{"version":3,"subjects":{}}"#)?
+        assert (try store().tasks("chat:task-1")) is .Err(_)
+    }
+}
+
+test "monitoring toggles by task id and every subject is listed" {
+    provide { std.sys.MemFs, SubjectKinds.Live } {
+        store().record("chat:task-1", entry("task-1"))?
+        store().record("other:issue", entry("task-2"))?
+        assert store().set_monitor("task-1", false)?
+        assert !store().set_monitor("missing", false)?
+        let all = store().all()?
+        assert all.len() == 2
+        assert all[0].subject == "chat:task-1"
+        assert !all[0].task.monitor
+        assert all[1].subject == "other:issue"
+        assert all[1].task.monitor
+        assert store().set_monitor("task-1", true)?
+        assert store().tasks("chat:task-1")?[0].monitor
+    }
+}
+
+test "monitoring changes only registered references" {
+    provide { std.sys.MemFs, SubjectKinds.Live } {
+        let fixture = r#"{"version":2,"subjects":{"unregistered-finding:issue-7":[{"repo":"example-org/example-app","taskId":"task-7","createdAt":"2026-10-03T00:00:00Z","monitor":true}]}}"#
+        put(fixture)?
+        assert !store().set_monitor("task-7", false)?
+        assert store().all()?.is_empty()
+        assert saved()? == fixture
+        store().record("chat:task-7", entry("task-7"))?
+        assert store().set_monitor("task-7", false)?
+        assert saved_monitor("unregistered-finding:issue-7")?.1
+        assert saved_monitor("chat:task-7")? == ("task-7", false)
+    }
+}
+
+// The real disk: MemFs keeps no mode bits.
+test "references are deduplicated capped and survive reload" {
+    provide { std.sys.Host } {
+        provide { SubjectKinds.Live } {
+            let dir = std.test.TempDir.new()?
+            defer std.test.TempDir.close_quiet(move dir)
+            let private = dir.join("private")?
+            let store = TaskStore { file: dir.join("private/tasks.json")? }
+            for id in 0..55 { store.record("other:issue", entry("$id"))? }
+            store.record("other:issue", entry("54"))?
+            let loaded = TaskStore { file: store.file.clone() }.tasks("other:issue")?
+            assert loaded.len() == 50
+            assert loaded[0].task_id == "5"
+            assert loaded[49].task_id == "54"
+            if !(std.os.target() is .Windows) {
+                assert (std.sys.Fs.stat(store.file)?.mode.to_u32() & 0o777) == 0o600
+                assert (std.sys.Fs.stat(private)?.mode.to_u32() & 0o777) == 0o700
+            }
+        }
+    }
+}
+
+// The real disk and threads: the lock must hold between descriptors.
+test "separate handles do not lose concurrent records" {
+    provide { std.sys.Host } {
+        provide { SubjectKinds.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+            let dir = std.test.TempDir.new()?
+            defer std.test.TempDir.close_quiet(move dir)
+            let file = dir.join("tasks.json")?
+            let ids: Vec<str> = []
+            for id in 0..20 { ids.push("$id") }
+            let recorded = std.tasks.par_map(ids, { id =>
+                (try TaskStore { file: file.clone() }.record("other:risk", entry(id))).is_ok()
+            })
+            assert recorded.len() == 20 && recorded.all({ ok => ok })
+            assert TaskStore { file: file.clone() }.tasks("other:risk")?.len() == 20
+        }
+    }
+}

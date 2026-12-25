@@ -1,0 +1,107 @@
+namespace core.copilot_task_queue
+
+priv fn confirmed_task() -> core.copilot_agent_tasks.TaskRef {
+    core.copilot_agent_tasks.TaskRef {
+        repo: "example/one",
+        task_id: "fixture-task",
+        created_at: "2026-01-01T00:00:00Z",
+        monitor: true,
+    }
+}
+
+test "a legacy queue can be claimed released and completed" {
+    provide { std.sys.MemFs, core.copilot_agent_tasks.SubjectKinds.Live } {
+        let one = item("example/one", "One", "# One")
+        std.sys.Fs.make_dir_all("/data/state")?
+        std.sys.write_text(queue().file, "{\"version\":1,\"items\":[${std.json.encode(one)}]}")?
+
+        let reopened = TaskQueue { file: queue().file.clone() }
+        let expected: Vec<QueuedPrompt> = [one.clone()]
+        let claim = queue().claim(expected)?
+        assert reopened.items()?.is_empty()
+        assert (try reopened.claim(expected)) is .Err(_)
+        claim.release()?
+        assert reopened.items()? == expected
+
+        let store = core.copilot_agent_tasks.TaskStore { file: "/data/state/tasks.json" }
+        let none: Vec<str> = []
+        reopened.claim(expected)?.confirm(confirmed_task(), none, store)?
+        assert read(queue().file)?.items.is_empty()
+    }
+}
+
+test "recovery preserves existing choices and never releases unknown claims" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, core.copilot_agent_tasks.SubjectKinds.Live } {
+        let path = "/data/state/tasks.json"
+        let store = core.copilot_agent_tasks.TaskStore { file: path.clone() }
+        let sent = queue().add(new_prompt("example/one", .None, "# Sent"))?
+        let unknown = queue().add(new_prompt("example/one", .None, "# Unknown"))?
+        let unknown_only: Vec<QueuedPrompt> = [unknown.clone()]
+        let _ = queue().claim(unknown_only)?
+        let sent_only: Vec<QueuedPrompt> = [sent.clone()]
+        let claim = queue().claim(sent_only)?
+        std.sys.write_text(path, "temporary invalid state")?
+        let subject = "other:fixture-task"
+        let subjects: Vec<str> = [subject.clone()]
+        assert (try claim.confirm(confirmed_task(), subjects, store)) is .Err(_)
+
+        std.sys.Fs.remove(path)?
+        let existing = core.copilot_agent_tasks.TaskRef { monitor: false, ..confirmed_task() }
+        store.record(subject, existing)?
+        let reopened = TaskQueue { file: queue().file.clone() }
+        reopened.settle_confirmed(store)?
+        reopened.settle_confirmed(store)?
+
+        assert store.tasks(subject)? == [existing.clone()]
+        let contents = read(queue().file)?
+        assert contents.confirmed.is_empty()
+        assert contents.claimed == [unknown.id.clone()]
+        assert contents.items == [unknown.clone()]
+    }
+}
+
+priv fn claim_all(file: str, events: std.sync.Channel<str>) needs { std.sys.Fs } {
+    let queue = TaskQueue { file: file.clone() }
+    let claimed = try {
+        let expected = queue.items()?
+        let _ = events.try_send("ready")
+        let _ = queue.claim(expected)?
+    }
+    let _ = events.try_send(if claimed is .Ok(_) { "claimed" } else { "refused" })
+}
+
+priv fn next(events: std.sync.Channel<str>, wait_ns: u64) -> str {
+    match events.recv_timeout(wait_ns) {
+        .Ok(event) => event.clone(),
+        .Err(_) => "nothing",
+    }
+}
+
+// The real disk and a second thread: an `flock` on a second descriptor waits as one in a second
+// process does.
+test "claims wait for the sibling lock across processes" {
+    provide { std.sys.Host } {
+        provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+            let dir = std.test.TempDir.new()?
+            defer std.test.TempDir.close_quiet(move dir)
+            let queue = TaskQueue { file: dir.join("state/copilot-task-queue.json")? }
+            let prompt = queue.add(new_prompt("example/one", .None, "# Prompt"))?
+            let events = std.sync.Channel.new<str>(0)
+            defer std.sync.Channel.release(move events)
+            let guard = core.state.lock_private_json(queue.file)?
+            scope {
+                let child = fork { claim_all(queue.file.clone(), events) }
+                let ready = next(events, 5_000_000_000)
+                let while_locked = next(events, 100_000_000)
+                std.sys.Fs.close_quiet(move guard)
+                let claimed = next(events, 5_000_000_000)
+                std.tasks.Task.join_ok(move child)
+                assert ready == "ready"
+                assert while_locked == "nothing"
+                assert claimed == "claimed"
+            }
+            let expected: Vec<QueuedPrompt> = [prompt.clone()]
+            assert (try queue.claim(expected)) is .Err(_)
+        }
+    }
+}
