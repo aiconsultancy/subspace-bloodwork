@@ -54,8 +54,8 @@ header { display: grid; grid-template-columns: 1fr auto; align-items: end; gap: 
 .theme circle { fill: none; stroke: currentColor; stroke-width: 1.6; }
 .theme path { fill: currentColor; }
 nav { grid-column: 1 / -1; border-bottom: 1px solid var(--line); }
-nav ul { display: flex; gap: 1.375rem; list-style: none; margin: 0; padding: 0; }
-nav a { display: block; padding: .7rem 0 .6rem; color: var(--muted); text-decoration: none; font: 500 1.0625rem/1.4 var(--display); border-bottom: 3px solid transparent; margin-bottom: -1px; }
+nav ul { display: flex; flex-wrap: wrap; gap: 0 1rem; list-style: none; margin: 0; padding: 0; }
+nav a { display: block; padding: .7rem 0 .6rem; color: var(--muted); text-decoration: none; font: 500 1rem/1.4 var(--display); border-bottom: 3px solid transparent; margin-bottom: -1px; }
 nav a:hover { color: var(--text); }
 nav [aria-current] { color: var(--text); border-color: var(--copper); }
 
@@ -169,6 +169,35 @@ summary:hover h3 { text-decoration: underline; text-decoration-thickness: 1px; t
 .abilities dt { font-weight: 600; }
 .abilities dd { margin: 0 0 .75rem; }
 
+/* Evaluation */
+.topic > div > h3 { font-size: 1.1875rem; margin: 2.25rem 0 .75rem; }
+.verdict { display: inline-flex; align-items: center; gap: .45rem; font: 600 1rem/1.4 var(--display); white-space: nowrap; }
+.verdict svg { width: 1.125rem; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+.verdict .half { fill: currentColor; stroke: none; }
+.key { display: flex; flex-wrap: wrap; gap: .25rem 1.5rem; list-style: none; padding: 0; }
+.topic > div > .findings, .points, .evidence { list-style: none; padding: 0; margin: 0; }
+.topic > div > .findings { max-width: none; border-bottom: 1px solid var(--line); }
+.findings > li, .points > li { border-top: 1px solid var(--line); margin: 0 !important; padding: .875rem 0; }
+.findings h3, .findings h4, .sides h4 { font: 600 1.0625rem/1.35 var(--body); max-width: 42rem; }
+.findings h3, .findings h4 { margin: .25rem 0; }
+.findings p, .points p { margin-bottom: .375rem; }
+.evidence { display: flex; flex-wrap: wrap; gap: 0 1.125rem; margin-bottom: .375rem !important; }
+.evidence li { margin: 0 !important; }
+.evidence a { display: inline-block; padding-block: .1rem; }
+.changed { color: var(--muted); font-size: .9375rem; }
+.topic .changed { margin-bottom: 0; }
+.sides h4 { font-family: var(--display); margin-bottom: .5rem; }
+.sides > div + div { margin-top: 1.5rem; }
+.usage dt { font-weight: 600; }
+.usage dd { margin: 0 0 .75rem; }
+.pick { margin: 1rem 0 0; }
+.versus { margin-top: 1.75rem; }
+.versus h4 { font: 600 1.125rem/1.3 var(--display); margin-bottom: .5rem; }
+.versus table { table-layout: fixed; margin-top: 1rem; }
+.versus td { vertical-align: top; overflow-wrap: anywhere; padding-right: 1rem; }
+.versus td:last-child { padding-right: 0; }
+.criterion th { font: 600 1.0625rem/1.3 var(--display); padding-top: 1rem; border: 0; }
+.dated > td { border: 0; }
 /* Footer */
 footer { display: grid; grid-template-columns: auto 1fr; gap: 1rem; margin-top: 2rem; padding-block: 1.5rem 2.5rem; font-size: .9375rem; color: var(--muted); }
 footer .mark { width: 2rem; color: var(--text); }
@@ -177,17 +206,25 @@ footer p { margin-bottom: .5rem; max-width: 46rem; }
 
 @media (min-width: 48rem) {
   :root { --side: 2.5rem; }
-  header { grid-template-columns: auto 1fr auto; column-gap: 3rem; padding-top: 1.75rem; }
+  header { grid-template-columns: auto 1fr auto; column-gap: 2rem; padding-top: 1.75rem; }
   header::after { content: ""; grid-column: 1 / -1; border-bottom: 1px solid var(--line); }
   nav { grid-column: 2; grid-row: 1; border: 0; }
-  nav ul { gap: 2rem; }
-  nav a { padding-bottom: .1rem; }
+  nav ul { gap: 0 1.25rem; }
+  nav a { padding-bottom: .1rem; font-size: 1.0625rem; }
   .theme { grid-column: 3; }
   .intro { padding-top: 3.5rem; }
   .tubes a { width: 1.75rem; }
   .bays { gap: 1.75rem 1.5rem; }
 }
+@media (min-width: 48rem) {
+  .findings > li { display: grid; grid-template-columns: 9.5rem minmax(0, 1fr); align-items: start; }
+  .findings h3, .findings h4 { margin-top: 0; }
+  .sides { display: grid; grid-template-columns: 1fr 1fr; gap: 0 2.5rem; }
+  .sides > div + div { margin-top: 0; }
+}
 @media (min-width: 64rem) {
+  header { column-gap: 3rem; }
+  nav ul { gap: 0 2rem; }
   .steps ul { display: grid; grid-template-columns: 1fr 1fr; gap: 0 2rem; }
   .tubes a { width: 2rem; padding-inline: .3125rem; }
   .bays { gap: 1.375rem; }

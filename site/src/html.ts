@@ -26,3 +26,6 @@ export const slug = (text: string) =>
   text.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
 
 export const number = (n: number) => n.toLocaleString("en-GB");
+
+export const day = (date: string | Date) =>
+  new Date(date).toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric", timeZone: "UTC" });

@@ -1,3 +1,4 @@
+import { $ } from "bun";
 import { describe, expect, test } from "bun:test";
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -6,6 +7,8 @@ import { ring, share } from "../src/art.ts";
 import {
   changedAreas, findExamples, isExcerpt, makeEntries, parseTitle, portingOrder, readAbilities, readCommits, readParity, statusLabel, type Crate,
 } from "../src/data.ts";
+import { evaluationParts } from "../src/evaluation-view.ts";
+import { changesByFinding, evidenceUrl, parseEvaluation, readEvaluation } from "../src/evaluation.ts";
 import { githubImage, imageSources, inspect } from "../src/images.ts";
 import { markdown } from "../src/markdown.ts";
 import { highlight, renderPages, type Site } from "../src/pages.ts";
@@ -194,7 +197,7 @@ describe("pages", () => {
   test("build with no merged pull request, parity.json or ability", async () => {
     const { crates, found } = await readParity("/nonexistent");
     const pages = await render(crates, found);
-    expect([...pages.keys()].sort()).toEqual(["changelog/index.html", "design/index.html", "icon.svg", "index.html", "process/index.html"]);
+    expect([...pages.keys()].sort()).toEqual(["changelog/index.html", "design/index.html", "evaluation/index.html", "icon.svg", "index.html", "process/index.html"]);
     expect(pages.get("index.html")).toContain("0 of 28 crates ported");
     for (const page of pages.values()) expect(page).not.toContain("{{");
   });
@@ -235,5 +238,114 @@ describe("pages", () => {
     const pages = await render([...active, crate("charts", "on <hold>", 40, 0)]);
     expect(pages.get("index.html")).toContain("1 of 4 crates ported");
     for (const page of ["index.html", "design/index.html"]) expect(pages.get(page)).toContain("on &#60;hold&#62;");
+  });
+});
+
+describe("evaluation", () => {
+  const link = { label: "Proof", url: "https://example.org/proof" };
+  const data = (claim: object = {}, extra: object = {}) => ({
+    commit: "4d377ae",
+    tools: [
+      {
+        id: "blood", name: "Blood", version: "0.0.23",
+        claims: [{ id: "blood-fast", claim: "Checks are `fast` <b>.", verdict: "failed", finding: "Slow.", evidence: [link], source: link, ...claim }],
+        cons: [{ text: "No keychain.", evidence: [link] }],
+        adoption: [{ id: "blood-app", use_case: "An app", answer: "with-limits", reason: "Small only.", evidence: [link] }],
+      },
+      { id: "suco", name: "suco", pros: [{ text: "Checked input.", evidence: [link] }] },
+    ],
+    comparison: {
+      columns: [{ id: "suco", name: "suco", basis: "used" }, { id: "alchemy", name: "Alchemy", basis: "documents", sources: [link] }, { id: "scripts", name: "Scripts" }],
+      rows: [{ criterion: "Cost", cells: { suco: "Free.", alchemy: "Free too." } }],
+    },
+    ...extra,
+  });
+  const page = (value?: unknown, history = new Map()) => {
+    const parts = evaluationParts({
+      evaluation: value === undefined ? undefined : parseEvaluation(value), history, commit: "abc1234",
+      abilities: [{ name: "blood-gate", description: "", path: "" }],
+    });
+    return Object.fromEntries(Object.entries(parts).map(([name, part]) => [name, part().text]));
+  };
+
+  test("shows every part as not tested yet without the file", () => {
+    const parts = page();
+    for (const part of Object.values(parts)) expect(part).toContain("Not tested yet");
+    expect(parts.blood!.match(/Not tested yet/g)!.length).toBe(5);
+    expect(parts.suco).toMatch(/<dt>blood-gate<\/dt><dd><span class="verdict">.*Not tested yet/);
+  });
+
+  test("shows a missing value as not tested yet", () => {
+    const parts = page(data({ verdict: undefined, evidence: undefined }));
+    expect(parts.blood).toMatch(/id="blood-fast"><span class="verdict">.*?Not tested yet/);
+    expect(parts.suco).toMatch(/<td>Free\.<\/td><td><span class="verdict">.*?Not tested yet/);
+  });
+
+  test("escapes text and marks code", () => {
+    expect(page(data()).blood).toContain("Checks are <code>fast</code> &#60;b&#62;.");
+    expect(page(data({ finding: "<script>alert(1)</script>" })).blood).not.toContain("<script>");
+  });
+
+  test("gives each verdict the same markup, apart from the shape and the word", () => {
+    const mark = (verdict: string) => page(data({ verdict })).blood!.match(/id="blood-fast">(<span class="verdict">.*?<\/span>)/)![1]!;
+    const plain = (text: string) => text.replace(/<path[^>]*>/, "").replace(/<\/svg>.*?<\/span>/, "");
+    expect(new Set(["held", "partly", "failed", "not-tested"].map((v) => plain(mark(v)))).size).toBe(1);
+    expect(new Set(["held", "partly", "failed", "not-tested"].map(mark)).size).toBe(4);
+  });
+
+  test("accepts only https links and files of this repository", () => {
+    expect(evidenceUrl("https://example.org/a?b#c")).toBe("https://example.org/a?b#c");
+    expect(evidenceUrl("docs/suco.md#port-status", "abc")).toEndWith("/blob/abc/docs/suco.md#port-status");
+    for (const url of [
+      "http://example.org", "javascript:alert(1)", "JavaScript:alert(1)", "data:text/html,x", "//example.org", "/etc/passwd", "../x", "docs/../../x",
+      "https://user:secret@example.org", "docs/a b", "", ".",
+    ]) {
+      expect(evidenceUrl(url)).toBeUndefined();
+      expect(() => parseEvaluation(data({ evidence: [{ label: "x", url }] }))).toThrow("blood-fast");
+    }
+  });
+
+  test("refuses a value that it cannot trust", () => {
+    expect(() => parseEvaluation(data({ verdict: "excellent" }))).toThrow('blood-fast: verdict: has the unknown value "excellent"');
+    expect(() => parseEvaluation(data({ verdict: "constructor" }))).toThrow("unknown value");
+    expect(() => parseEvaluation(data({ id: 'x" onclick="' }))).toThrow("not a valid id");
+    expect(() => parseEvaluation(data({ id: "blood-app" }))).toThrow("listed twice");
+    expect(() => parseEvaluation(data({ finding: 3 }))).toThrow("must be a text");
+    expect(() => parseEvaluation(data({}, { commit: "main" }))).toThrow("not a commit");
+    expect(() => parseEvaluation([])).toThrow("must be an object");
+  });
+
+  test("dates each finding by the commit that last changed it", () => {
+    const version = (day: number, pr: number, claim: object) => ({
+      commit: { sha: `${day}`.repeat(7), date: `2026-12-${day}T12:00:00Z`, subject: `docs: x (#${pr})` }, evaluation: parseEvaluation(data(claim)),
+    });
+    const history = changesByFinding([
+      version(20, 1, { verdict: "not-tested" }), version(21, 2, { verdict: "held" }), version(22, 3, { verdict: "held" }), version(23, 4, { verdict: "failed" }),
+    ]);
+    const text = (part: string) => part.replace(/<[^>]+>/g, "");
+    const { blood, suco } = page(data(), history);
+    expect(text(blood!)).toContain("Changed 23 December 2026 in #4. Before: not tested yet (20 December 2026, #1), held (21 December 2026, #2).");
+    expect(text(blood!)).toContain("No keychain.ProofAdded 20 December 2026 in #1.");
+    expect(text(suco!)).toContain("Free.Free too.Added 20 December 2026 in #1.");
+  });
+
+  test("reads the versions from Git, and survives one with another format", async () => {
+    const folder = await mkdtemp(join(tmpdir(), "evaluation-"));
+    const file = join(folder, "docs/evaluation/evaluation.json");
+    const git = (...args: string[]) => $`git -c user.name=x -c user.email=x@example.org -c commit.gpgsign=false ${args}`.cwd(folder).quiet().text();
+    await git("init", "-q");
+    const commits = [];
+    for (const [i, content] of [data({ verdict: "held" }), { tools: "old" }, data()].entries()) {
+      await Bun.write(file, JSON.stringify(content));
+      await git("add", ".");
+      await git("commit", "-qm", `docs: x (#${i + 1})`);
+      commits.unshift({
+        sha: (await git("rev-parse", "HEAD")).trim(), date: `2026-12-2${i}T00:00:00Z`, subject: `docs: x (#${i + 1})`,
+        body: "", files: ["docs/evaluation/evaluation.json"], added: 0, removed: 0,
+      });
+    }
+    const { history } = (await readEvaluation(commits, folder))!;
+    expect(history.get("blood-fast")!.map((change) => [change.pr, change.verdict])).toEqual([[1, "held"], [3, "failed"]]);
+    expect(await readEvaluation([], "/nonexistent")).toBeUndefined();
   });
 });
