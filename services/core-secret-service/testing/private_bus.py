@@ -2,8 +2,10 @@
 """A private D-Bus session for the tests, with a real or a scripted keyring.
 
     private_bus.py none                 a bus with no keyring
+    private_bus.py silent               a bus that accepts a connection and says nothing
     private_bus.py real [ANSWER...]     GNOME Keyring, unlocked. ANSWER is what the person does at
-                                        each prompt: `cancel`, `right` or `wrong` password
+                                        each prompt: `cancel`, `right` or `wrong` password.
+                                        `delay=MS` is the time that each answer takes
     private_bus.py fresh [ANSWER...]    the same, but no keyring was ever made
     private_bus.py fake [KEY=VALUE...]  a scripted service, see `Fake`
 
@@ -18,6 +20,7 @@ import ctypes
 import os
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -160,7 +163,9 @@ def answer_prompts(answers):
     except (OSError, AttributeError):
         missing("libgcr-base-3")
     for answer in answers:
-        if answer == "cancel":
+        if answer.startswith("delay="):
+            gcr.gcr_mock_prompter_set_delay_msec(int(answer[len("delay="):]))
+        elif answer == "cancel":
             gcr.gcr_mock_prompter_expect_password_cancel()
         else:
             password = PASSWORD if answer == "right" else "not-the-password"
@@ -199,6 +204,13 @@ def main(kind, options):
             ctypes.CDLL("libsecret-1.so.0")
         except OSError:
             missing("libsecret")
+        if kind == "silent":
+            silent = socket.socket(socket.AF_UNIX)
+            silent.bind(home + "/bus")
+            silent.listen()
+            print("ready unix:path=" + home + "/bus", flush=True)
+            sys.stdin.read()
+            return
         daemon = subprocess.Popen(["dbus-daemon", "--config-file=" + home + "/bus.conf", "--nofork", "--print-address=1"],
                                   env=environment, preexec_fn=with_parent, stdin=subprocess.DEVNULL,
                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)

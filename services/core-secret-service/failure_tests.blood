@@ -178,3 +178,19 @@ test "a keyring that does not answer is an error in time" {
         }
     }
 }
+
+// The connection has a limit of 10 seconds.
+@tag("slow")
+@timeout(ms: 60000)
+test "a bus that accepts and says nothing is an error in time" {
+    provide { std.sys.Host, TestProcess } {
+        let .Some(session) = start_session(["silent"])? else { return }
+        defer stop(move session)
+        provide { std.sys.Env.Fixed(session_env(session.address)?), LibSecret, Live } {
+            let started = std.sys.Clock.now()
+            assert first_error() == .Some(.Unavailable)
+            let waited = std.sys.Clock.now() - started
+            assert waited > 5_000_000_000 && waited < 30_000_000_000
+        }
+    }
+}

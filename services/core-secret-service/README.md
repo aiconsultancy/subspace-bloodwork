@@ -20,8 +20,9 @@ provide { std.sys.Host, core_secret_service.LibSecret, core_secret_service.Live 
 }
 ```
 
-- An operation waits while a person answers the prompt of the keyring, and up to 25 seconds for
-  each answer of a keyring that hangs. Do not call it on the thread that draws.
+- **Do not call an operation on the task that draws the window.** It waits while a person answers the
+  prompt of the keyring, without limit. The other waits have one: 10 seconds for the connection
+  to the session bus, and 25 seconds for each answer of a keyring that hangs.
 - There is no fallback. Without a keyring each operation fails.
 - The program starts without libsecret, and links only the C library. Without
   `libsecret-1.so.0` each operation fails with `NoLibrary`. A package of the app must name it as a
@@ -93,7 +94,7 @@ person who runs the tests is not used.
 
 They need `python3` with GObject introspection, `dbus-daemon` and libsecret, and those with the real
 keyring also `gnome-keyring-daemon` and `libgcr-base-3`. **If one is not installed, a test says so
-with `--show-output` and passes without a check.** To make it fail:
+with `--show-output` and passes without a check.** This makes it fail, and CI has it set:
 
 ```sh
 SUBSPACE_KEYRING_TESTS=require blood test services/core-secret-service
@@ -101,9 +102,10 @@ SUBSPACE_KEYRING_TESTS=require blood test services/core-secret-service
 
 | Against | What |
 | --- | --- |
-| GNOME Keyring | Save, read, replace, delete, missing, odd values and names, 1 MiB, locked, wrong password, cancelled, the first secret of a new user, 200 operations that leave no file or thread open |
+| GNOME Keyring | Save, read, replace, delete, missing, odd values and names, 1 MiB, locked, wrong password, an answer after 12 seconds, cancelled, the first secret of a new user, 200 operations that leave no file or thread open |
 | The scripted keyring | Locked without a prompt, no encryption, two items, a wrong answer, an end in the middle of each of 8 methods, no answer |
 | A bus without a keyring, no bus, the wrong bus | `NoService` |
+| A bus that accepts a connection and says nothing | `Unavailable` after 10 seconds |
 
 `testing/check-headers.sh` compares the declarations in the C file with the headers of libsecret, if
 its development files are installed. Run it after a change of that list.
@@ -125,7 +127,9 @@ the `main` above that calls `core.Vault.system(false, "org.example.keyring-check
   for the macOS Keychain, but `services` may not depend on `ui`.
 - The buffers of this package are cleared. The `core.Secret` that the caller gets is a `str`, and
   Blood does not clear it.
-- If the bus itself accepts a connection and then says nothing, the call waits without limit.
+- If the bus or the keyring hangs while a prompt is open, the call waits without limit. Nothing shows
+  the difference from a person who has not answered yet, and libsecret cannot stop this wait: when
+  it is cancelled, it asks the keyring to close the prompt and waits for the answer.
 - When no keyring answers, libsecret 0.21.8 prints
   `g_object_unref: assertion 'G_IS_OBJECT (object)' failed`. The mistake is in libsecret, and has no
   effect.

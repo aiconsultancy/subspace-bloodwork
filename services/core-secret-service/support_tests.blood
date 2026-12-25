@@ -63,6 +63,8 @@ priv fn start_session(arguments: [str]) -> Option<Session>
     if line.starts_with("ready ") {
         let address = line["ready ".len()..line.len()].clone()
         name_bus(address)?
+        // `blood test --show-output` shows what a test ran against.
+        std.sys.Stdio.eprintln("ran: private_bus.py ${std.text.join(arguments, " ")}")
         return .Some(Session { child, pending, address })
     }
     child.abort()
