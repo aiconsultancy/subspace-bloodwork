@@ -1,6 +1,10 @@
 /// The HTTP server that a person turns on in Settings, or starts with `mcp --http`.
 namespace mcp_server
 
+/// How many connections can wait until the server takes them. The system drops one that does not fit, and its client
+/// tries again after a second.
+priv const LISTEN_QUEUE: i32 = 1024
+
 /// Why the server cannot listen. It never chooses another port.
 @derive(Eq)
 pub enum BindError {
@@ -29,7 +33,7 @@ pub struct HttpServer {
 }
 
 pub fn HttpServer.bind(options: HttpOptions) -> HttpServer needs { std.sys.Net } fails { BindError } {
-    let listener = std.sys.Net.listen(options.bind, std.sys.ListenOptions {}) catch { error => fail bind_error(options.bind, error) }
+    let listener = std.sys.Net.listen(options.bind, std.sys.ListenOptions { backlog: LISTEN_QUEUE }) catch { error => fail bind_error(options.bind, error) }
     let port = match try std.sys.Net.local_port(listener) {
         .Ok(port) => port,
         .Err(error) => {

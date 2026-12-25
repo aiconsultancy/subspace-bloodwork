@@ -4,7 +4,9 @@
 namespace mcp_server
 
 priv const MCP_ROUTE: u32 = 1
-priv const MAX_CONNECTIONS: u64 = 1024
+/// The server closes a connection over this without an answer. A connection that ends still counts for a moment, so 1000
+/// busy clients need more than 1000.
+priv const MAX_CONNECTIONS: u64 = 2048
 /// The most tools that run at the same time. More requests wait.
 priv const MAX_WORKERS: u64 = 64
 /// How often a client hears from a call that takes long, for example while a person reads an approval card.

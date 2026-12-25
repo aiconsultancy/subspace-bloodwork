@@ -1,7 +1,7 @@
 # Blood
 
 What this port shows about [Blood](https://github.com/anomalyco/blood) 0.0.23. The text
-describes `main` at 2bb29e1, 25 December 2026. [friction.md](friction.md) has each
+describes `main` at 7e87b90, 25 December 2026. [friction.md](friction.md) has each
 problem with its workaround and its upstream issue.
 
 ## Short answer
@@ -10,11 +10,18 @@ problem with its workaround and its upstream issue.
   503 of 516 Rust tests in 2 hours and 7 minutes. The checks are as fast as Blood says, and
   tests can replace the network, files and the clock. Tests of the whole workspace are slower
   than the claim suggests.
-- **The platform is not ready for user data.** Blood's authors say so themselves. There is no
-  system keychain, TLS is unaudited, and nothing is stable before 1.0.
-- **Good for now**: internal command-line tools that you can afford to rewrite.
-- **Not known**: whether a server holds up under load, whether the interface stays smooth
-  while an agent streams text, and what an update of Blood costs.
+- **A local service works.** The port's MCP server answered 1.8 million requests in 15 minutes
+  without a failure, on about a fifth of a processor core. It has much less peak throughput than
+  the Rust original, and clients that stay silent can still lock out others.
+- **A window stays responsive while text streams**, with a scripted agent. No real agent was
+  used, so the question about desktop apps is still open.
+- **The platform is not ready for user data.** Blood's authors say so themselves. TLS is
+  unaudited, nothing is stable before 1.0, and only Linux has a store for secrets that this port
+  can use.
+- **Good for now**: internal command-line tools, and services on one computer, that you can
+  afford to rewrite.
+- **Not known**: TLS and public traffic, a real agent in the window, macOS and Windows, and what
+  an update of Blood costs.
 
 ## Blood's claims
 
@@ -24,12 +31,12 @@ The claims are those of [its README](https://github.com/anomalyco/blood/blob/v0.
 | --- | --- | --- |
 | Checks are incremental | Held | One changed line in the workspace: 0.11 s |
 | `blood test` skips tests whose results cannot have changed | Partly | Tests with simulated services always run again: 528 of 880 with no change |
-| Services make code easy to test | Held | No client test opens a socket, and no test needs global state |
-| Memory safety without lifetimes | Partly | No crash seen and no unsafe code, at the price of copies |
-| Structured concurrency | Partly | One scope runs the agent processes and joins them. `race` and time limits are not used |
+| Services make code easy to test | Held | Tests need no global state. Only the server tests open sockets, on the same computer |
+| Memory safety without lifetimes | Partly | No crash of a Blood program seen, at the price of copies |
+| Structured concurrency | Partly | Tasks run the server and the agents, and passed a load test. `race` and time limits are not used |
 | Code generation at compile time | Partly | JSON and command lines work. No files, variables or build profile |
-| Libraries included | Partly | `http`, `regex` and `ui` carried the port. SQLite search and secrets did not |
-| Native interface | Partly | Works on Wayland and without a window. Large gaps on Linux |
+| Libraries included | Partly | `http`, `mcp`, `regex` and `ui` carried the port. SQLite search and secrets did not |
+| Native interface | Partly | 60 frames a second while text streams. Large gaps in text and on Linux |
 | Small WebAssembly | Not tested | Not a part of this port |
 
 ### Incremental checks: held, with a limit for tests
@@ -63,16 +70,19 @@ that stops at each step of a save
 ([#19](https://github.com/aiconsultancy/subspace-bloodwork/pull/19)). The statics and thread
 locals of the Rust code became services, so each test has its own.
 
-Two limits. A real socket, TLS and a certificate were never tested, because nothing forced it.
-And the network access of `http` spreads: a package that depends on it asks for six
+Three limits. The clients were never tested against a real server, TLS or a certificate, because
+nothing forced it. Only the tests of the MCP server use real sockets, on the same computer
+([#54](https://github.com/aiconsultancy/subspace-bloodwork/pull/54)). A test cannot replace a C function, so the keyring tests start a real or a scripted
+keyring ([#59](https://github.com/aiconsultancy/subspace-bloodwork/pull/59)). And the network access of `http` spreads: a package that depends on it asks for six
 capabilities, so `core` leaves its transport to the caller
 ([README](../../services/core/README.md#http)).
 
 ### Memory safety without lifetimes: partly
 
 - **No memory error was seen.** The system has no core dump of a Blood program or of the
-  compiler from this day. The port has no `std.Unsafe` and no C code of its own. This is weak
-  evidence: no sanitizer ran, and Blood's
+  compiler from this day. Only one package has native code: the binding to the Linux keyring,
+  with about 340 lines of C ([#59](https://github.com/aiconsultancy/subspace-bloodwork/pull/59), [#60](https://github.com/aiconsultancy/subspace-bloodwork/pull/60)). There, an assertion in a system library can end the
+  program. This is weak evidence: no sanitizer ran, and Blood's
   [security policy](https://github.com/anomalyco/blood/blob/v0.0.23/.github/SECURITY.md) says
   that the checker still accepts some unsafe programs.
 - **The compiler caught real mistakes.** `linear` values must be closed. Seventeen steps in
@@ -80,35 +90,35 @@ capabilities, so `core` leaves its transport to the caller
   closed on each path.
 - **The price is copies.** Without lifetimes, a function cannot return a borrowed part of its
   input in a struct or an `Option`. Five crates (`core`, `web`, `search`, `product` and
-  `contracts`) have 186 calls of `.clone()` in Rust and 744 in Blood, without test files. Nobody measured what this costs at run time.
+  `contracts`) have 186 calls of `.clone()` in Rust and 744 in Blood, without test files. A copy
+  can be expensive, and the compiler does not warn: the chat engine copied the whole message for
+  each new piece, and a long answer took a full core ([#58](https://github.com/aiconsultancy/subspace-bloodwork/pull/58)).
 - **Some refusals are errors of the compiler.** Upstream has open issues where `view_escapes`
   refuses safe code, or where its hint does not help.
 
-The review findings about security were not about memory. Two examples from
-[#19](https://github.com/aiconsultancy/subspace-bloodwork/pull/19): a file was checked and
-then opened again, and a vault that could not be read counted as empty, so the next save would
-have erased the secrets. Blood's checker does not look for such mistakes, and neither does
-Rust's.
+The review findings about security were not about memory. Two of them were mistakes in how the
+file vault reads its file ([#19](https://github.com/aiconsultancy/subspace-bloodwork/pull/19)). Blood's checker does not look for such mistakes, and
+neither does Rust's.
 
 ### Structured concurrency: partly
 
-One part of the product uses tasks: the ACP engine
-([#49](https://github.com/aiconsultancy/subspace-bloodwork/pull/49)), merged on the same day.
+Two parts of the product use tasks: the ACP engine ([#49](https://github.com/aiconsultancy/subspace-bloodwork/pull/49)), and the MCP server
+([#53](https://github.com/aiconsultancy/subspace-bloodwork/pull/53), [#54](https://github.com/aiconsultancy/subspace-bloodwork/pull/54), [#56](https://github.com/aiconsultancy/subspace-bloodwork/pull/56)).
 
 - **Used and tested**: one scope starts a task for each agent process, waits for commands, reports
-  and deadlines at the same time, and joins every task before it returns. Tests cover Stop, an
-  agent that ignores it, and a shutdown. They use a scripted agent in memory and a test clock,
-  and one test starts a real process.
+  and deadlines at the same time, and joins every task before it returns. The server has one task
+  for all connections and up to 64 workers for the tools. A client that leaves cancels its call.
+- **Under load**: the server ran for 15 minutes with slow, broken and dropped clients beside the
+  normal ones. No request failed, and the open files were back at 7 at the end.
+- **The compiler stopped mistakes** before they ran: a service that is not safe to share cannot go
+  into a task (`worker_violation`).
 - **Not used**: `race`, and a block with a time limit. The port has no evidence for these.
 - **Not tried**: a real agent, and many agents at the same time.
 - **A gap**: `std` cannot wait for both pipes of a child process, so each idle agent task wakes
   50 times a second.
 - **A limit**: `std.sys.Env` and the credential stores are not shareable between tasks, so each
-  task needs its own layer over a shared lock
-  ([#38](https://github.com/aiconsultancy/subspace-bloodwork/pull/38)).
-
-The rest of the product code starts no task. Parallel requests are one call of
-`http.Client.execute_all` ([#35](https://github.com/aiconsultancy/subspace-bloodwork/pull/35)).
+  task needs its own layer over a shared lock ([#38](https://github.com/aiconsultancy/subspace-bloodwork/pull/38)), or a copy of the environment
+  ([#54](https://github.com/aiconsultancy/subspace-bloodwork/pull/54)).
 
 ### Compile-time generation, libraries and interface: partly
 
@@ -120,11 +130,17 @@ The rest of the product code starts no task. Parallel requests are one call of
   ([#34](https://github.com/aiconsultancy/subspace-bloodwork/pull/34)).
 - `bsqlite` needed most work. The port has its own index, ranking and excerpts
   ([#23](https://github.com/aiconsultancy/subspace-bloodwork/pull/23)).
-- The demo ran in a live Wayland window, from the keyboard only
-  ([#31](https://github.com/aiconsultancy/subspace-bloodwork/pull/31)). `ui` tests replay input
-  without a window. Of the 210 source components, 74 are available, 118 are to port and 18 are
-  blocked ([#24](https://github.com/aiconsultancy/subspace-bloodwork/pull/24)). No run on macOS
-  or Windows.
+- Blood's `mcp` library handles the versions of that protocol. The official TypeScript clients
+  worked with the port's server over standard input, HTTP and a relay ([#53](https://github.com/aiconsultancy/subspace-bloodwork/pull/53), [#56](https://github.com/aiconsultancy/subspace-bloodwork/pull/56)).
+- **Secrets**: Blood's `ui.desktop` has a binding for the macOS Keychain. `services` may not use
+  `ui` in this repository, so the port has no layer for it. For Linux the port wrote its own
+  binding, in C, to the system library libsecret ([#59](https://github.com/aiconsultancy/subspace-bloodwork/pull/59)). `std` has no D-Bus client and no
+  public AES-CBC, so the way without C needs our own cryptography. The binding is a package of its
+  own, because each package between a program and native code must allow it. No app uses it yet.
+  Windows has none.
+- The demo ran in a live Wayland window, from the keyboard only ([#31](https://github.com/aiconsultancy/subspace-bloodwork/pull/31)). `ui` tests replay input
+  without a window. Of the 210 source components, 74 were available, 118 were to port and 18 were
+  blocked when they were counted ([#24](https://github.com/aiconsultancy/subspace-bloodwork/pull/24)). No run on macOS or Windows.
 
 ## Measurements
 
@@ -147,8 +163,9 @@ packages. [measure.py](measure.py) has the method, and
   each run. *A public constant* changes `SUBSPACE_VERSION` in `services/product`.
 - Memory is the highest sum for the command and its children, read each 20 ms.
 - Jobs is `BLOOD_JOBS`. This project sets it to 2, to save memory. *All* means not set.
-- **There is no column for Rust.** The source needs Rust 1.100, and this computer has 1.99.
-  Nobody installed another one.
+- **There is no column for Rust.** The source asks for Rust 1.100, and this computer has 1.99.
+  The load test later built one crate with 1.99, so a comparison is possible for a part of the
+  source. Nobody made one.
 
 ### Check
 
@@ -197,6 +214,91 @@ The workspace had 880 tests at that commit, and `core` had 412.
 | Demo with interface | 2.5 MB | `libwgpu_native.so` (9.3 MB), Wayland, X11 and font libraries |
 
 `--help` ends before a window opens. "One frame" starts the program, draws and writes a PNG.
+
+### The server under load
+
+The MCP server of the port ([#56](https://github.com/aiconsultancy/subspace-bloodwork/pull/56)) and the Rust original, with the same two small tools, on one
+computer. [load-test.json](load-test.json) has the reviewed numbers and the method.
+
+- **The computer was shared.** The load generator ran on it too, and other work kept it busy. Each
+  short case ran one time, for 10 or 15 seconds.
+- **Rust has two columns.** As it is, Rust does not set `TCP_NODELAY`, and many answers wait
+  40 ms. That is a missing setting and not a property of the language, so the third column has it
+  set.
+- Both servers allow 60 requests each minute. The test raised that limit, so these are limits of
+  the programs and not what a user of the app gets.
+
+| Requests per second (p50 / p99, ms) | Blood | Rust as it is | Rust with `TCP_NODELAY` |
+| --- | --- | --- | --- |
+| List the tools, 1 client | **21,429** (0.04 / 0.10) | 149 (0.13 / 42) | 13,571 (0.07 / 0.14) |
+| List the tools, 64 clients | 33,205 (1.7 / 4.5) | 12,602 (0.10 / 42) | **114,553** (0.49 / 1.5) |
+| Call a small tool, 1 client | 7,911 (0.11 / 0.27) | **9,873** (0.07 / 0.14) | 9,518 (0.09 / 0.27) |
+| Call a small tool, 64 clients | 14,933 (3.7 / 12) | 44,964 (0.11 / 41) | **110,655** (0.53 / 1.6) |
+| Call a tool that takes 20 ms, 256 clients | 3,178 (80 / 83) | 11,506 (21 / 61) | **12,394** (20 / 23) |
+| Return 1 MiB, 8 clients | 173 (43 / 84) | 452 (11 / 56) | **769** (8.7 / 16) |
+
+- **Peak throughput: Rust wins clearly.** At 64 clients it had 3.4 times the lists and 7.4 times the
+  tool calls. It used about 9 cores for that. In Blood one task reads all requests, so the server
+  stays at about one core and stops at about 40,000 lists each second.
+- **One client: mixed.** Blood was faster for lists and slower for tool calls. A tool call opens a
+  new connection each time, because Blood's `http` closes a streamed answer.
+- **Processor time for each request: Blood is lower.** A list cost 21 to 34 µs in Blood and 75 to
+  83 µs in Rust with `TCP_NODELAY`. For a tool call it was 68 to 94 µs and 84 to 106 µs.
+
+**The long run**: 2,000 requests each second, with slow, broken and dropped clients beside them.
+Five percent of the calls take 20 ms on purpose, which sets p95 and p99.
+
+| | Blood, 15 minutes | Rust as it is, 10 minutes |
+| --- | --- | --- |
+| Requests that failed | 0 of 1,800,000 | 0 of 1,200,000 |
+| p50 / p95 / p99 / longest, ms | 1.3 / 21 / 22 / 430 | 1.4 / 43 / 63 / 209 |
+| Memory: start, highest, after a rest, MiB | 3.5, 171, 41 | 6, 336, 152 |
+| Open files: start, highest, end | 7, 188, 7 | 10, 126, 10 |
+| Cores used, mean | 0.21 | 0.36 |
+
+Blood's memory went up and down between 39 and 125 MiB in the samples of each second, with no upward trend. After
+the load it stayed at 41 MiB. Fifteen minutes can hide a slow leak.
+
+**What failed, in Blood's server:**
+
+1. **Silent clients lock out the others. Still open.** With 1,100 connections that sent nothing,
+   11,598 of 14,000 normal requests failed, until the time limit of 60 seconds closed the silent
+   ones. The limit was 1,024 connections then. [#61](https://github.com/aiconsultancy/subspace-bloodwork/pull/61) raised it to 2,048, so it now takes more
+   of them, and the weakness is the same. The Rust server answered each request in this test.
+2. **Slow readers are not cut off. Still open.** 100 clients that read slowly were all still
+   connected after 75 seconds, and each keeps its answer in memory. Clients that *send* slowly are
+   closed after 60 seconds.
+3. **One task reads all requests. Still open.** Ten requests of 3 MiB at the same time hold up
+   everybody for about 0.2 seconds ([README](../../host/mcp/README.md#limits-under-load)).
+4. **Waits of 1 to 4 seconds with 1,000 clients. Fixed in [#61](https://github.com/aiconsultancy/subspace-bloodwork/pull/61).** The queue for new connections
+   had 128 places, the default of Blood. The p99 went from 1,050 ms to between 85 and 97 ms.
+
+33 kinds of broken requests, 10 times each, and 20,000 dropped connections did not crash it.
+
+**Not tested**: TLS, a proxy in front, other computers, and public traffic. The long run used the
+build before [#61](https://github.com/aiconsultancy/subspace-bloodwork/pull/61), which changed two limits.
+
+### Text that streams into a window
+
+The Chat Space of the demo ([#55](https://github.com/aiconsultancy/subspace-bloodwork/pull/55)) with a scripted agent, at 60 Hz in a compositor without a
+screen. [docs/chat.md](../chat.md#does-the-window-stay-responsive) has the method and all runs.
+
+| 77 typed keys | Input delay p50 / p95 / longest | Frame time p50 / p95 / longest |
+| --- | --- | --- |
+| Nothing streams | 0.9 / 1.1 / 1.5 ms | one frame for each key |
+| 4,000 KiB without a pause | 9.5 / 17.6 / 18.0 ms | 16.7 / 16.9 / 17.4 ms |
+| The same, final build on a busy computer | 10.2 / 17.9 / 19.7 ms | 16.6 / 19.8 / 27.8 ms |
+
+- **It needed work.** `ui` lays out and paints each node of a scroll container, also far outside the
+  window. With 400 KiB in the transcript and all of it drawn, the delay was 33 / 54 / 63 ms. The app
+  now draws only the parts near the window, and the delay is 1.3 / 1.5 / 1.6 ms.
+- **The engine used a full core**, because it copied the message for each piece. 4,000 KiB took 22
+  to 40 seconds, and takes 0.7 to 1.6 seconds since [#58](https://github.com/aiconsultancy/subspace-bloodwork/pull/58). The window was not measured again
+  after that.
+- **Limits of the text**: one style in a paragraph, so bold and italic are lost and links cannot be
+  opened. The text cannot be selected, and the message field has one line.
+- **Not settled**: no real agent was used. The first approval card could not show each request in
+  full. [#57](https://github.com/aiconsultancy/subspace-bloodwork/pull/57) changed what the engine sends, and the card that shows it is still being built.
 
 ### The edit loop
 
@@ -256,11 +358,20 @@ Rust habits: methods that do not exist, an array for a `Vec`, or names of anothe
 | Finding | Pull request |
 | --- | --- |
 | Eleven chart types were missing while each ported test passed | [#16](https://github.com/aiconsultancy/subspace-bloodwork/pull/16) |
-| A vault that cannot be read counted as empty, so a save would erase it | [#19](https://github.com/aiconsultancy/subspace-bloodwork/pull/19) |
-| A file was checked and opened again, so it could be exchanged in between | [#19](https://github.com/aiconsultancy/subspace-bloodwork/pull/19) |
+| Two mistakes in how the file vault reads its file | [#19](https://github.com/aiconsultancy/subspace-bloodwork/pull/19) |
 | 380 lines copied the sort of a script engine that the app does not use | [#27](https://github.com/aiconsultancy/subspace-bloodwork/pull/27) |
 | A ported test passed without the code that it tests | [#31](https://github.com/aiconsultancy/subspace-bloodwork/pull/31) |
 | `gh_token` in lower case passed a filter on Windows | [#38](https://github.com/aiconsultancy/subspace-bloodwork/pull/38) |
+| The first approval card did not show each request in full | [#57](https://github.com/aiconsultancy/subspace-bloodwork/pull/57) |
+
+**A check that passes is not a build that passes.** In [#53](https://github.com/aiconsultancy/subspace-bloodwork/pull/53), `blood check` accepted a loop in
+`host/mcp/stdio.blood`, and `blood test` then refused the 15 tests that use it, with the ownership
+error `UseUninit` from a later stage. The loop had to be written in another way. The [friction log](friction.md#language-and-compiler)
+has two more cases. So run the tests of a package, and not only its check.
+
+**A test that passes is not a test that checked something.** 17 of the 19 keyring tests passed in
+CI without the tools that they need ([#60](https://github.com/aiconsultancy/subspace-bloodwork/pull/60)). They now fail when a tool is missing. This was our
+mistake and not one of Blood.
 
 **What helped**: the hints in the refusals, `blood guide`, and the list of traps in
 [AGENTS.md](../../AGENTS.md#traps-found-in-this-port). The list was there from the first port,
@@ -289,35 +400,27 @@ bundle, with 3,501 lines for 538.
 | For | Answer today | Why | What would change it |
 | --- | --- | --- | --- |
 | A small internal tool | **Yes, with limits** | `port-check` is one: 1,300 lines, used in each pull request. Fast checks, one file to copy, typed arguments and JSON. Pin the version, and expect to rewrite parts at each update | One update to a newer release, with its cost measured |
-| A service | **No** for the public internet. **Not known** behind a proxy | The port has no server. TLS is unaudited, and Blood's authors say to put another server in front. The HTTP client has no proxy support and uses IPv4 only | Port the HTTP server of `host/mcp` and put it under load |
-| A desktop app | **Not yet** | The demo works, but a release build cannot keep a sign-in. On Linux there is no screen reader support, no input method, no right-click and no file dialog. macOS and Windows were never run | A keychain through native code, a chat panel that streams, and one run on macOS |
-| A production app with user data | **No** | Pre-alpha, no compatibility before 1.0, unaudited cryptography, a checker with known gaps, no keychain, no private files on Windows, and deleted text can stay in a database file | An audit of TLS, a stable release and a store for secrets. All of these depend on upstream, which takes no outside pull requests |
+| A service on one computer | **Yes, with limits** | The MCP server ran 15 minutes under load without a failed request, with little memory and processor time. Set your own limits for connections and time. A client that stays silent can lock out others | A week of real use, and a fix for silent and slow clients |
+| A public service | **No** | TLS is unaudited and was not tested, and Blood's authors say to put another server in front. Nobody tested that. Silent clients can lock out others, and one task reads all requests | A test behind a proxy from another computer, and limits for each client |
+| A desktop app | **Not yet** | The window stays at 60 frames a second while a scripted agent streams, and Linux can keep a sign-in, but no app uses that yet. No real agent was used. Text has one style in a paragraph. On Linux there is no screen reader support, no input method, no right-click and no file dialog. macOS and Windows were never run | The new approval card, a day of work with a real agent, and one run on macOS |
+| A production app with user data | **No** | Pre-alpha, no compatibility before 1.0, unaudited cryptography, a checker with known gaps, secrets on Linux only, no private files on Windows, and deleted text can stay in a database file | An audit of TLS, a stable release, and a store for secrets on each system. The first two depend on upstream, which takes no outside pull requests |
 
-The Services work gives most of this evidence: 503 of 516 Rust tests are ported, and 13 are
-dropped with a reason in a README.
+In the seven service crates, 503 of 516 Rust tests are ported, and 13 are dropped with a reason in
+a README.
 
 ## What is not known, and what would answer it
 
-The crates that are complete have 37,778 of the 236,328 Rust lines in scope, which is 16%. Most
-of the rest would repeat what is known. Five pieces of work answer the open questions, in this
-order:
+Three of the five pieces of work that this page asked for are done: a chat tab, the MCP server
+under load, and a keychain for Linux. The crates that are complete now have 41,720 of the 236,328
+Rust lines in scope, which is 18%. The rest of the port would mostly repeat what is known.
 
-| # | Work | Size in Rust | Answers |
+| # | Work | State | Answers |
 | --- | --- | --- | --- |
-| 1 | One chat tab from `host/chat` on the merged ACP engine, with a real agent: transcript, composer and Stop | A part of 12,903 lines and 187 tests | The interface while text streams, tasks with a real process, and text with one style |
-| 2 | `host/mcp` with its HTTP server, then a load test behind a proxy | 3,942 lines, 56 tests | Whether Blood can be a service |
-| 3 | One system keychain through native code, in a local package | None, it is new | Whether you can fill a gap yourself, and what native code costs |
-| 4 | The next release of Blood, with the changed lines and the time counted | None | The cost of a language that changes |
-| 5 | One read from GitHub with `clients/github`, and one run of the demo on a Mac | None | Real sockets, TLS and macOS |
+| 1 | A real agent in the chat tab, with the new approval card | The card is being built. [docs/chat.md](../chat.md#use-a-real-agent) has the steps. It uses the account of a person | Whether the desktop app is usable for daily work |
+| 2 | The next release of Blood, with the cost counted | No release after 0.0.23 exists yet. The [plan](update-plan.md) is ready | The cost of a language that changes |
+| 3 | The demo on a Mac, with its keychain | Not started | Whether the interface and secrets work there |
+| 4 | One read from GitHub with `clients/github` | Not started | Real sockets, TLS and certificates in a client |
+| 5 | The server behind a proxy, from another computer | Not started. Only needed for a public service | Whether Blood can be a public service |
 
-The crates that are in scope and not complete have 198,550 lines. That number still counts the
-parts of them that are merged or deferred. The other Spaces, the sign-in services, the updater,
-and the rest of the GitHub client and of the board kit would show more of the same: that agents
-can port logic, and that `ui` lacks some controls.
-
-As a measure of pace: the seven service crates, with 31,448 Rust lines, took 2 hours and 7
-minutes with one lead and 13 agents. Work 1 to 3 is of another kind, so this is not a forecast.
-
-**If only one is done, do number 1.** A chat panel that streams is what the product is for. If
-text or tasks fail there, a desktop app in Blood has to wait, and the rest of the port does not
-matter for that decision.
+**If only one is done, do number 1.** Number 2 is the best second: each other answer here is worth
+less if every update breaks the code.

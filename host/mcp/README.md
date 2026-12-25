@@ -109,6 +109,14 @@ One task runs all connections and answers what needs no tool. A second task star
 workers, and writes their events. A client that ends its request cancels its call. Every 15 seconds without
 an end, a client gets a comment, so that it does not give up while a person reads a card.
 
+### Limits under load
+
+- The task of the connections also reads the JSON of each request. Ten requests of 3 MiB at the same time hold up all
+  other clients for about 0.2 seconds.
+- A client that sends nothing keeps its connection for 60 seconds. With 2048 of them, the server refuses every other
+  client in that time, also one with a valid token. Rust has no limit of its own here.
+- A client that reads its answer slowly keeps the answer in memory for as long as it reads.
+
 ## Calls
 
 - Each call runs on a task of its own, at most 64 for each client. The server reads while tools run, so a client
@@ -133,7 +141,7 @@ an end, a client gets a comment, so that it does not give up while a person read
 - A `Host` or `Origin` with a user name, a path or a wrong port is refused. Each `Origin` header is checked, and one
   that is not text is refused. Rust reads only the first.
 - A whole request must arrive in 60 seconds, the headers have a limit of 8 KiB and 32 lines, and a server has at most
-  1024 connections. Rust has none of these limits.
+  2048 connections. Rust has none of these limits.
 - A stream of events closes its connection at the end, because `pkg/http` does so. In Rust the connection stays open
   for the next request. An answer that needs no tool keeps it open here too.
 - `Mcp-Param-*` headers are not checked. No tool asks for one.

@@ -1,13 +1,13 @@
 {
   "updated": "2026-12-25",
-  "commit": "2bb29e1",
+  "commit": "7e87b90",
   "tools": [
     {
       "id": "blood",
       "name": "Blood",
       "version": "0.0.23",
       "document": "docs/evaluation/blood.md",
-      "summary": "The language is better than its age: fast checks, tests without global state, and few defects after it compiles. The platform is not ready for user data: no system keychain, unaudited TLS and no stable release.",
+      "summary": "The language is better than its age: fast checks, tests without global state, and a server that ran 15 minutes under load without a failure. The platform is not ready for user data: unaudited TLS, no stable release, and a store for secrets on Linux only. No real agent was used in the window yet.",
       "claims": [
         {
           "id": "blood-incremental",
@@ -41,7 +41,7 @@
             "url": "https://github.com/anomalyco/blood/blob/v0.0.23/README.md"
           },
           "verdict": "held",
-          "finding": "Tests replace DNS, the network, files, the clock and the port's own services without global state. Nothing forced a test of a real socket or of TLS, and there is none.",
+          "finding": "Tests replace DNS, the network, files, the clock and the port's own services without global state. A test cannot replace a C function. The tests of the server use real sockets on the same computer. No test uses TLS or a real server.",
           "evidence": [
             {
               "label": "#10: in-memory DNS and network",
@@ -52,8 +52,12 @@
               "url": "https://github.com/aiconsultancy/subspace-bloodwork/pull/20"
             },
             {
-              "label": "#19: a keychain that fails at a given step",
-              "url": "https://github.com/aiconsultancy/subspace-bloodwork/pull/19"
+              "label": "#54: real sockets for the server",
+              "url": "https://github.com/aiconsultancy/subspace-bloodwork/pull/54"
+            },
+            {
+              "label": "#59: a real keyring for the C code",
+              "url": "https://github.com/aiconsultancy/subspace-bloodwork/pull/59"
             }
           ]
         },
@@ -65,7 +69,7 @@
             "url": "https://github.com/anomalyco/blood/blob/v0.0.23/README.md"
           },
           "verdict": "partly",
-          "finding": "No crash of a Blood program was seen, and the port has no unsafe code. The price is copies: 744 calls of `.clone()` in five crates that have 186 in Rust. No sanitizer ran, and Blood says that its checker still accepts some unsafe programs.",
+          "finding": "No crash of a Blood program was seen. Only the binding to the Linux keyring has native code. The price is copies: 744 calls of `.clone()` in five crates that have 186 in Rust, and one hidden copy took a full core. No sanitizer ran, and Blood says that its checker still accepts some unsafe programs.",
           "evidence": [
             {
               "label": "Memory safety",
@@ -76,8 +80,12 @@
               "url": "https://github.com/anomalyco/blood/blob/v0.0.23/.github/SECURITY.md"
             },
             {
-              "label": "Blood issue 2417: a safe slice is refused",
-              "url": "https://github.com/anomalyco/blood/issues/2417"
+              "label": "#58: the hidden copy",
+              "url": "https://github.com/aiconsultancy/subspace-bloodwork/pull/58"
+            },
+            {
+              "label": "#59: the C binding",
+              "url": "https://github.com/aiconsultancy/subspace-bloodwork/pull/59"
             }
           ]
         },
@@ -89,15 +97,19 @@
             "url": "https://github.com/anomalyco/blood/blob/v0.0.23/README.md"
           },
           "verdict": "partly",
-          "finding": "The ACP engine runs one task for each agent process in one scope, and joins them all before it ends. Tests cover Stop and an agent that ignores it. `race` and time limits are not used, and no real agent was tried.",
+          "finding": "Tasks run the agent processes and the MCP server, and a scope joins them all. The server answered 1.8 million requests in 15 minutes without a failure, and a client that leaves cancels its call. `race` and time limits are not used, and no real agent was tried.",
           "evidence": [
             {
               "label": "#49: the ACP engine",
               "url": "https://github.com/aiconsultancy/subspace-bloodwork/pull/49"
             },
             {
-              "label": "runtimes/agent/acp/run.blood",
-              "url": "runtimes/agent/acp/run.blood"
+              "label": "#54: the server",
+              "url": "https://github.com/aiconsultancy/subspace-bloodwork/pull/54"
+            },
+            {
+              "label": "The server under load",
+              "url": "docs/evaluation/blood.md#the-server-under-load"
             },
             {
               "label": "Structured concurrency",
@@ -137,15 +149,19 @@
             "url": "https://github.com/anomalyco/blood/blob/v0.0.23/README.md"
           },
           "verdict": "partly",
-          "finding": "`http`, `regex`, `cli` and `ui` replace Rust crates. The port had to write its own full-text search, and it has no store for secrets, no proxy support and no private files on Windows.",
+          "finding": "`http`, `mcp`, `regex`, `cli` and `ui` replace Rust crates. The port had to write its own full-text search, and a C binding for the Linux keyring. There is no proxy support, and on Windows no private files and no store for secrets.",
           "evidence": [
             {
               "label": "#23: search without FTS5",
               "url": "https://github.com/aiconsultancy/subspace-bloodwork/pull/23"
             },
             {
-              "label": "#19: no production credential store",
-              "url": "https://github.com/aiconsultancy/subspace-bloodwork/pull/19"
+              "label": "#56: the MCP server",
+              "url": "https://github.com/aiconsultancy/subspace-bloodwork/pull/56"
+            },
+            {
+              "label": "#59: the Linux keyring",
+              "url": "https://github.com/aiconsultancy/subspace-bloodwork/pull/59"
             },
             {
               "label": "#34: 18,000 equal results with `regex`",
@@ -165,8 +181,16 @@
             "url": "https://github.com/anomalyco/blood/blob/v0.0.23/README.md"
           },
           "verdict": "partly",
-          "finding": "The demo works in a live Wayland window from the keyboard. Linux needs a compiler wrapper to build it, and 18 of 210 source components are blocked by missing features. No run on macOS or Windows.",
+          "finding": "The chat draws 60 frames each second while a scripted agent streams, and a typed key shows after 18 ms (p95). That needed our own code to draw only the visible part. Text has one style in a paragraph. Linux needs a compiler wrapper, and no run on macOS or Windows was made.",
           "evidence": [
+            {
+              "label": "#55: the chat tab",
+              "url": "https://github.com/aiconsultancy/subspace-bloodwork/pull/55"
+            },
+            {
+              "label": "docs/chat.md",
+              "url": "docs/chat.md#does-the-window-stay-responsive"
+            },
             {
               "label": "#1: the compiler wrapper",
               "url": "https://github.com/aiconsultancy/subspace-bloodwork/pull/1"
@@ -174,10 +198,6 @@
             {
               "label": "#24: the component gallery",
               "url": "https://github.com/aiconsultancy/subspace-bloodwork/pull/24"
-            },
-            {
-              "label": "#31: the live window check",
-              "url": "https://github.com/aiconsultancy/subspace-bloodwork/pull/31"
             }
           ]
         }
@@ -193,6 +213,36 @@
             {
               "label": "#10",
               "url": "https://github.com/aiconsultancy/subspace-bloodwork/pull/10"
+            }
+          ]
+        },
+        {
+          "text": "A local server is stable and cheap: 1.8 million requests in 15 minutes without a failure, on 0.21 of a core, with no upward trend in memory.",
+          "evidence": [
+            {
+              "label": "The server under load",
+              "url": "docs/evaluation/blood.md#the-server-under-load"
+            },
+            {
+              "label": "Load test, reviewed numbers",
+              "url": "docs/evaluation/load-test.json"
+            },
+            {
+              "label": "#56",
+              "url": "https://github.com/aiconsultancy/subspace-bloodwork/pull/56"
+            }
+          ]
+        },
+        {
+          "text": "Less processor time for each request than the Rust original with `TCP_NODELAY`: 21 to 34 µs for a tool list, against 75 to 83 µs.",
+          "evidence": [
+            {
+              "label": "The server under load",
+              "url": "docs/evaluation/blood.md#the-server-under-load"
+            },
+            {
+              "label": "Load test, reviewed numbers",
+              "url": "docs/evaluation/load-test.json"
             }
           ]
         },
@@ -239,15 +289,49 @@
       ],
       "cons": [
         {
-          "text": "No binding for the macOS Keychain, Windows Credential Manager or the Linux Secret Service. A release build of the port cannot save a secret.",
+          "text": "Secrets: the port has a store on Linux only, and it needed C code and a package of its own. macOS and Windows have none, so a release build cannot keep a sign-in there.",
           "evidence": [
+            {
+              "label": "#59: the Linux keyring",
+              "url": "https://github.com/aiconsultancy/subspace-bloodwork/pull/59"
+            },
+            {
+              "label": "#60",
+              "url": "https://github.com/aiconsultancy/subspace-bloodwork/pull/60"
+            },
             {
               "label": "#19",
               "url": "https://github.com/aiconsultancy/subspace-bloodwork/pull/19"
+            }
+          ]
+        },
+        {
+          "text": "Clients that stay silent lock out all others. With 1,100 of them, 11,598 of 14,000 normal requests failed until a limit of 60 seconds. A higher limit made this harder, not impossible.",
+          "evidence": [
+            {
+              "label": "The server under load",
+              "url": "docs/evaluation/blood.md#the-server-under-load"
             },
             {
-              "label": "#38",
-              "url": "https://github.com/aiconsultancy/subspace-bloodwork/pull/38"
+              "label": "Load test, reviewed numbers",
+              "url": "docs/evaluation/load-test.json"
+            },
+            {
+              "label": "#61",
+              "url": "https://github.com/aiconsultancy/subspace-bloodwork/pull/61"
+            }
+          ]
+        },
+        {
+          "text": "Lower peak throughput: one task reads all requests. With 64 clients, Rust with `TCP_NODELAY` had 3.4 times the tool lists and 7.4 times the tool calls, on about 9 cores.",
+          "evidence": [
+            {
+              "label": "The server under load",
+              "url": "docs/evaluation/blood.md#the-server-under-load"
+            },
+            {
+              "label": "Load test, reviewed numbers",
+              "url": "docs/evaluation/load-test.json"
             }
           ]
         },
@@ -278,19 +362,6 @@
           ]
         },
         {
-          "text": "No proxy support and IPv4 only in the HTTP client.",
-          "evidence": [
-            {
-              "label": "#35",
-              "url": "https://github.com/aiconsultancy/subspace-bloodwork/pull/35"
-            },
-            {
-              "label": "#10",
-              "url": "https://github.com/aiconsultancy/subspace-bloodwork/pull/10"
-            }
-          ]
-        },
-        {
           "text": "Slow tests for the whole workspace: 43.5 s after a one-line change in `core`, because tests with simulated services are never cached.",
           "evidence": [
             {
@@ -313,6 +384,66 @@
           ]
         },
         {
+          "text": "Early pre-alpha, with no backward compatibility before 1.0. Upstream takes no outside pull requests, so a fix waits for the maintainers.",
+          "evidence": [
+            {
+              "label": "Blood README",
+              "url": "https://github.com/anomalyco/blood/blob/v0.0.23/README.md"
+            },
+            {
+              "label": "Friction log",
+              "url": "docs/evaluation/friction.md"
+            }
+          ]
+        },
+        {
+          "text": "`blood check` can pass on code that does not build. In one case 15 tests were refused after `ok: check`.",
+          "evidence": [
+            {
+              "label": "#53",
+              "url": "https://github.com/aiconsultancy/subspace-bloodwork/pull/53"
+            },
+            {
+              "label": "How agents write Blood",
+              "url": "docs/evaluation/blood.md#how-agents-write-blood"
+            },
+            {
+              "label": "Blood issue 4408: the same error in another case",
+              "url": "https://github.com/anomalyco/blood/issues/4408"
+            }
+          ]
+        },
+        {
+          "text": "No proxy support and IPv4 only in the HTTP client.",
+          "evidence": [
+            {
+              "label": "#35",
+              "url": "https://github.com/aiconsultancy/subspace-bloodwork/pull/35"
+            },
+            {
+              "label": "#10",
+              "url": "https://github.com/aiconsultancy/subspace-bloodwork/pull/10"
+            }
+          ]
+        },
+        {
+          "text": "Text in the interface: one style in a paragraph, no selection, and links cannot be opened. All text in a scroll container is drawn, also when nobody sees it.",
+          "evidence": [
+            {
+              "label": "#55",
+              "url": "https://github.com/aiconsultancy/subspace-bloodwork/pull/55"
+            },
+            {
+              "label": "Text that streams into a window",
+              "url": "docs/evaluation/blood.md#text-that-streams-into-a-window"
+            },
+            {
+              "label": "Blood issue 3273: text with several styles",
+              "url": "https://github.com/anomalyco/blood/issues/3273"
+            }
+          ]
+        },
+        {
           "text": "On Linux the interface has no screen reader support, no input method on Wayland, no right-click and no file dialog.",
           "evidence": [
             {
@@ -328,19 +459,6 @@
               "url": "https://github.com/anomalyco/blood/issues/174"
             }
           ]
-        },
-        {
-          "text": "Early pre-alpha, with no backward compatibility before 1.0. Upstream takes no outside pull requests, so a fix waits for the maintainers.",
-          "evidence": [
-            {
-              "label": "Blood README",
-              "url": "https://github.com/anomalyco/blood/blob/v0.0.23/README.md"
-            },
-            {
-              "label": "Friction log",
-              "url": "docs/evaluation/friction.md"
-            }
-          ]
         }
       ],
       "adoption": [
@@ -349,7 +467,7 @@
           "use_case": "A small internal tool",
           "answer": "with-limits",
           "reason": "`port-check` is one, and CI runs it for each pull request. Checks are fast, the derives give arguments and JSON, and the result is one file. Pin the version, and expect to change code at each update.",
-          "changes": "One update to a newer release, with its cost measured.",
+          "changes": "One update to a newer release, with its cost measured. The plan is ready, and no newer release exists yet.",
           "evidence": [
             {
               "label": "apps/port-check",
@@ -362,27 +480,56 @@
             {
               "label": "#42: a new command in one pull request",
               "url": "https://github.com/aiconsultancy/subspace-bloodwork/pull/42"
+            },
+            {
+              "label": "The update plan",
+              "url": "docs/evaluation/update-plan.md"
+            }
+          ]
+        },
+        {
+          "id": "blood-local-service",
+          "use_case": "A service on one computer",
+          "answer": "with-limits",
+          "reason": "The MCP server ran 15 minutes under load without a failed request, with little memory and processor time. Clients that stay silent can lock out others, and slow readers are not cut off. No person used it for real work yet.",
+          "changes": "A week of real use, and a fix for silent and slow clients.",
+          "evidence": [
+            {
+              "label": "The server under load",
+              "url": "docs/evaluation/blood.md#the-server-under-load"
+            },
+            {
+              "label": "Load test, reviewed numbers",
+              "url": "docs/evaluation/load-test.json"
+            },
+            {
+              "label": "#56",
+              "url": "https://github.com/aiconsultancy/subspace-bloodwork/pull/56"
+            },
+            {
+              "label": "#61",
+              "url": "https://github.com/aiconsultancy/subspace-bloodwork/pull/61"
             }
           ]
         },
         {
           "id": "blood-service",
-          "use_case": "A service",
+          "use_case": "A public service",
           "answer": "no",
-          "reason": "Not for the public internet: TLS is unaudited, and Blood's authors say to put another server in front. Behind such a server it is not tested, because the port has no server. The HTTP client has no proxy support and uses IPv4 only.",
-          "changes": "The HTTP server of `host/mcp`, ported and put under load behind a proxy.",
+          "reason": "TLS is unaudited and was not tested, and Blood's authors say to put another server in front. Nobody tested that, or public traffic. Silent clients can lock out others, and one task reads all requests.",
+          "changes": "A test behind a proxy from another computer, and limits for each client.",
           "evidence": [
             {
               "label": "Blood security policy",
               "url": "https://github.com/anomalyco/blood/blob/v0.0.23/.github/SECURITY.md"
             },
             {
-              "label": "#35: no proxy support",
-              "url": "https://github.com/aiconsultancy/subspace-bloodwork/pull/35"
+              "label": "The server under load",
+              "url": "docs/evaluation/blood.md#the-server-under-load"
             },
             {
-              "label": "#10: IPv4 only",
-              "url": "https://github.com/aiconsultancy/subspace-bloodwork/pull/10"
+              "label": "#61",
+              "url": "https://github.com/aiconsultancy/subspace-bloodwork/pull/61"
             }
           ]
         },
@@ -390,20 +537,24 @@
           "id": "blood-desktop",
           "use_case": "A desktop app",
           "answer": "no",
-          "reason": "The demo works, but a release build cannot keep a sign-in, and a paragraph has only one text style. On Linux there is no screen reader support and no file dialog. macOS and Windows were never run.",
-          "changes": "A keychain through native code, a chat panel that streams, and a run on macOS.",
+          "reason": "Not settled. The window stays at 60 frames a second while a scripted agent streams, and Linux can keep a sign-in, but no app uses that yet. No real agent was used, and the approval card for it is still being built. Text has one style, Linux has no screen reader support, and macOS and Windows were never run.",
+          "changes": "The new approval card, a day of work with a real agent, and one run on macOS.",
           "evidence": [
             {
-              "label": "#19",
-              "url": "https://github.com/aiconsultancy/subspace-bloodwork/pull/19"
+              "label": "#55",
+              "url": "https://github.com/aiconsultancy/subspace-bloodwork/pull/55"
+            },
+            {
+              "label": "#57",
+              "url": "https://github.com/aiconsultancy/subspace-bloodwork/pull/57"
+            },
+            {
+              "label": "#59",
+              "url": "https://github.com/aiconsultancy/subspace-bloodwork/pull/59"
             },
             {
               "label": "#24",
               "url": "https://github.com/aiconsultancy/subspace-bloodwork/pull/24"
-            },
-            {
-              "label": "#31",
-              "url": "https://github.com/aiconsultancy/subspace-bloodwork/pull/31"
             }
           ]
         },
@@ -411,8 +562,8 @@
           "id": "blood-production",
           "use_case": "A production app with user data",
           "answer": "no",
-          "reason": "Blood's authors say not to use its cryptography and TLS in production, it gives no backward compatibility before 1.0, and it has no store for secrets. On Windows it cannot keep a file private.",
-          "changes": "An audit of TLS, a stable release and a keychain binding. All depend on upstream.",
+          "reason": "Blood's authors say not to use its cryptography and TLS in production, and it gives no backward compatibility before 1.0. Secrets have a store on Linux only, files cannot be private on Windows, and deleted text can stay in a database file.",
+          "changes": "An audit of TLS, a stable release, and a store for secrets on each system.",
           "evidence": [
             {
               "label": "Blood README",
@@ -423,8 +574,12 @@
               "url": "https://github.com/anomalyco/blood/blob/v0.0.23/.github/SECURITY.md"
             },
             {
-              "label": "#19",
-              "url": "https://github.com/aiconsultancy/subspace-bloodwork/pull/19"
+              "label": "#59",
+              "url": "https://github.com/aiconsultancy/subspace-bloodwork/pull/59"
+            },
+            {
+              "label": "#26",
+              "url": "https://github.com/aiconsultancy/subspace-bloodwork/pull/26"
             },
             {
               "label": "#23",
@@ -437,9 +592,9 @@
     {
       "id": "suco",
       "name": "suco",
-      "version": "1de2fb1 in the port, 0.3.0 in the test",
+      "version": "1de2fb1 and 6ba1b8b in the port, 0.3.0 in the test",
       "document": "docs/evaluation/suco.md",
-      "summary": "For one repository, a skill with a script is enough: it gave the same answers for less than a quarter of the tokens. Suco has a narrow place for checked functions that several repositories or agents share.",
+      "summary": "For one repository, a skill with a script is enough: it gave the same answers for less than a quarter of the tokens. The best case for suco so far is `land-pr`, which landed ten pull requests. Agents mostly do not find an ability by themselves with the present text.",
       "claims": [
         {
           "id": "suco-contract",
@@ -449,7 +604,7 @@
             "url": "https://github.com/aiconsultancy/suco/blob/1de2fb1/README.md"
           },
           "verdict": "partly",
-          "finding": "Bad paths are refused before any code runs. A misspelt field name is accepted without a message, also in 0.3.0.",
+          "finding": "Bad paths are refused before any code runs. A misspelt field name is accepted without a message, also in 0.3.0 and 6ba1b8b.",
           "evidence": [
             {
               "label": "docs/suco.md: what got in the way",
@@ -469,15 +624,19 @@
             "url": "https://github.com/aiconsultancy/suco/blob/1de2fb1/README.md"
           },
           "verdict": "held",
-          "finding": "`port-status` calls three other abilities and has no code of its own for processes.",
+          "finding": "`port-status` calls three other abilities, and `land-pr` calls the gate. Neither has code of its own for Blood.",
           "evidence": [
             {
               "label": "#11",
               "url": "https://github.com/aiconsultancy/subspace-bloodwork/pull/11"
             },
             {
-              "label": "docs/suco.md: port-status",
-              "url": "docs/suco.md#port-status"
+              "label": "#51",
+              "url": "https://github.com/aiconsultancy/subspace-bloodwork/pull/51"
+            },
+            {
+              "label": "docs/suco.md: what suco made easier",
+              "url": "docs/suco.md#what-suco-made-easier"
             }
           ]
         },
@@ -489,11 +648,15 @@
             "url": "https://github.com/aiconsultancy/suco/blob/1de2fb1/README.md"
           },
           "verdict": "held",
-          "finding": "`inspect-runs` shows the last five runs with every step. It does not keep input or output, so a run cannot be repeated from its history.",
+          "finding": "`inspect-runs` shows the last five runs with every step, and the table of measured use comes from the history. It does not keep input or output, so a run cannot be repeated from its history.",
           "evidence": [
             {
               "label": "docs/suco.md: what suco made easier",
               "url": "docs/suco.md#what-suco-made-easier"
+            },
+            {
+              "label": "docs/suco.md: measured use",
+              "url": "docs/suco.md#measured-use"
             }
           ]
         },
@@ -553,6 +716,23 @@
           ]
         },
         {
+          "text": "`land-pr` landed ten pull requests for four leads, and no run failed. It merges only the commit that passed the gate and CI.",
+          "evidence": [
+            {
+              "label": "Measured use, and land-pr",
+              "url": "docs/evaluation/suco.md#measured-use"
+            },
+            {
+              "label": "#51: the first one",
+              "url": "https://github.com/aiconsultancy/subspace-bloodwork/pull/51"
+            },
+            {
+              "label": "#61: the latest one",
+              "url": "https://github.com/aiconsultancy/subspace-bloodwork/pull/61"
+            }
+          ]
+        },
+        {
           "text": "Checked output: suco reported a form of Blood's output that the ability did not expect, and did not give a wrong count.",
           "evidence": [
             {
@@ -594,6 +774,32 @@
           ]
         },
         {
+          "text": "Agents mostly do not look for an ability. In a small test the description of its skill was chosen for 1 of 5 tasks of this port. A proposed text was chosen for 5 of 5. One answer for each task, from one small model.",
+          "evidence": [
+            {
+              "label": "Do agents find an ability?",
+              "url": "docs/evaluation/suco.md#do-agents-find-an-ability-by-themselves"
+            },
+            {
+              "label": "docs/suco.md: do agents find them?",
+              "url": "docs/suco.md#do-agents-find-them"
+            }
+          ]
+        },
+        {
+          "text": "It trusts a green check: `land-pr` landed 17 tests that passed in CI without checking anything.",
+          "evidence": [
+            {
+              "label": "#59",
+              "url": "https://github.com/aiconsultancy/subspace-bloodwork/pull/59"
+            },
+            {
+              "label": "#60: corrected",
+              "url": "https://github.com/aiconsultancy/subspace-bloodwork/pull/60"
+            }
+          ]
+        },
+        {
           "text": "More context than a script on both tasks, and more than prose when the work is only three commands: 88,896 tokens against 53,859. One search for a tool returned 10 to 29 KB of contracts.",
           "evidence": [
             {
@@ -630,12 +836,16 @@
           "id": "suco-one-repository",
           "use_case": "Repeated work in one repository",
           "answer": "with-limits",
-          "reason": "It works, but a skill with a script does the same with less set-up and fewer tokens.",
+          "reason": "Agents used the list of missing tests and the gate by choice, and `land-pr` for ten pull requests. For the two tasks that were compared, a skill with a script did the same with less set-up and fewer tokens.",
           "changes": "Shorter results, and a test where checked input prevents a real mistake.",
           "evidence": [
             {
               "label": "The skills test",
               "url": "docs/evaluation/suco.md#is-it-better-than-a-skill"
+            },
+            {
+              "label": "Measured use, and land-pr",
+              "url": "docs/evaluation/suco.md#measured-use"
             },
             {
               "label": "Suco in this port",
@@ -650,6 +860,118 @@
           "reason": "This is the case that suco is made for. The port has one repository.",
           "changes": "Use the same ability in a second repository, with the plugin installed.",
           "evidence": []
+        }
+      ],
+      "usage": [
+        {
+          "ability": "check-port-parity",
+          "finding": "60 calls by agents and 14 by another ability, from 10:09 to 12:31 on 25 December. 14 of the 60 are one cross-check.",
+          "evidence": [
+            {
+              "label": "docs/suco.md: measured use",
+              "url": "docs/suco.md#measured-use"
+            }
+          ]
+        },
+        {
+          "ability": "map-rust-crate",
+          "finding": "57 calls by agents and 88 by another ability, from 10:09 to 12:31 on 25 December. 55 of the 57 are one cross-check, so almost nobody calls it alone.",
+          "evidence": [
+            {
+              "label": "docs/suco.md: measured use",
+              "url": "docs/suco.md#measured-use"
+            }
+          ]
+        },
+        {
+          "ability": "blood-gate",
+          "finding": "34 calls by agents and 14 by another ability, from 10:09 to 12:31 on 25 December.",
+          "evidence": [
+            {
+              "label": "docs/suco.md: measured use",
+              "url": "docs/suco.md#measured-use"
+            }
+          ]
+        },
+        {
+          "ability": "port-status",
+          "finding": "14 calls, from 10:09 to 12:31 on 25 December. All come from one script of one lead.",
+          "evidence": [
+            {
+              "label": "docs/suco.md: measured use",
+              "url": "docs/suco.md#measured-use"
+            }
+          ]
+        },
+        {
+          "ability": "trace-feature-use",
+          "finding": "No call from 10:09 to 12:31 on 25 December: it came later. Not measured after that.",
+          "evidence": [
+            {
+              "label": "docs/suco.md: measured use",
+              "url": "docs/suco.md#measured-use"
+            }
+          ]
+        },
+        {
+          "ability": "compare-with-rust",
+          "finding": "No call from 10:09 to 12:31 on 25 December: it came later. Not measured after that.",
+          "evidence": [
+            {
+              "label": "docs/suco.md: measured use",
+              "url": "docs/suco.md#measured-use"
+            }
+          ]
+        },
+        {
+          "ability": "land-pr",
+          "finding": "Ten pull requests landed from 13:04 to 16:39 on 25 December, each with a dry run first. All 20 runs succeeded.",
+          "evidence": [
+            {
+              "label": "Measured use, and land-pr",
+              "url": "docs/evaluation/suco.md#measured-use"
+            },
+            {
+              "label": "#51",
+              "url": "https://github.com/aiconsultancy/subspace-bloodwork/pull/51"
+            },
+            {
+              "label": "#53",
+              "url": "https://github.com/aiconsultancy/subspace-bloodwork/pull/53"
+            },
+            {
+              "label": "#54",
+              "url": "https://github.com/aiconsultancy/subspace-bloodwork/pull/54"
+            },
+            {
+              "label": "#55",
+              "url": "https://github.com/aiconsultancy/subspace-bloodwork/pull/55"
+            },
+            {
+              "label": "#56",
+              "url": "https://github.com/aiconsultancy/subspace-bloodwork/pull/56"
+            },
+            {
+              "label": "#57",
+              "url": "https://github.com/aiconsultancy/subspace-bloodwork/pull/57"
+            },
+            {
+              "label": "#58",
+              "url": "https://github.com/aiconsultancy/subspace-bloodwork/pull/58"
+            },
+            {
+              "label": "#59",
+              "url": "https://github.com/aiconsultancy/subspace-bloodwork/pull/59"
+            },
+            {
+              "label": "#60",
+              "url": "https://github.com/aiconsultancy/subspace-bloodwork/pull/60"
+            },
+            {
+              "label": "#61",
+              "url": "https://github.com/aiconsultancy/subspace-bloodwork/pull/61"
+            }
+          ]
         }
       ]
     }
@@ -800,7 +1122,7 @@
           "scripts": "Only if a document names it",
           "alchemy": "Documents and the skills in its repository. No list of tools",
           "swamp": "Instruction files, skills and a search command",
-          "suco": "A skill, and a tool for each ability"
+          "suco": "A skill, and a tool for each ability. In a small test, its text was chosen for 1 of 5 tasks"
         }
       },
       {
@@ -844,7 +1166,7 @@
           "scripts": "The rules of the agent",
           "alchemy": "A plan to approve before a change",
           "swamp": "A list of trusted publishers, vaults and approval steps. Extensions run with your rights",
-          "suco": "Abilities run with your rights. Hints for read and write. Project abilities need trust, now in 0.3.0"
+          "suco": "Abilities run with your rights. An ability can be marked as one that destroys, so that the agent asks first. Project abilities need trust, now in 0.3.0"
         }
       },
       {
@@ -928,24 +1250,24 @@
   },
   "questions": [
     {
-      "id": "q-server",
-      "question": "Is Blood's HTTP server fit for a service?",
-      "settled_by": "Port the HTTP server of `host/mcp`, and put it under load."
-    },
-    {
       "id": "q-streaming",
-      "question": "Does the interface stay responsive while a real agent streams text?",
-      "settled_by": "One chat tab from `host/chat` on the merged ACP engine."
-    },
-    {
-      "id": "q-keychain",
-      "question": "Can you fill a gap of the platform yourself?",
-      "settled_by": "Bind one system keychain through native code in a local package."
+      "question": "Is the chat window good enough for daily work with a real agent?",
+      "settled_by": "The new approval card, and then a day of work with an account of a person. `docs/chat.md` has the steps."
     },
     {
       "id": "q-update",
       "question": "What does an update of Blood cost?",
-      "settled_by": "Move this repository to the next release, and count the changed lines and the time."
+      "settled_by": "The plan in `docs/evaluation/update-plan.md`, when a release after 0.0.23 exists."
+    },
+    {
+      "id": "q-server",
+      "question": "Can Blood be a public service, with TLS, a proxy and many silent clients?",
+      "settled_by": "A test of the MCP server behind a proxy, from another computer."
+    },
+    {
+      "id": "q-keychain",
+      "question": "Can the port keep secrets on macOS and Windows, and does an app work with the Linux keyring?",
+      "settled_by": "A layer for each system, and one app that uses the package for Linux."
     },
     {
       "id": "q-network",
@@ -959,8 +1281,8 @@
     },
     {
       "id": "q-suco-use",
-      "question": "Do agents choose suco without being told, and how often?",
-      "settled_by": "The measured use in `docs/suco.md`, and a session with the plugin installed."
+      "question": "How often do agents choose suco in real sessions, with the plugin installed?",
+      "settled_by": "A session with the plugin, and the run history after it."
     },
     {
       "id": "q-suco-shared",
