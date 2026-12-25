@@ -1,0 +1,18 @@
+namespace client_github.internal
+
+/// The target of `rel="next"` in the `Link` header.
+pub fn next_link(headers: http.ClientHeaders) -> Option<str> {
+    for part in (headers.get("link") ?? "").split(",") {
+        let link = part.trim().split_once(";") ?? continue
+        if !link.after.split(";").any({ parameter => parameter.trim() == "rel=\"next\"" }) { continue }
+        let target = link.before.trim()
+        if target.len() >= 2 && target.starts_with("<") && target.ends_with(">") { return .Some(target[1..target.len() - 1].clone()) }
+    }
+    .None
+}
+
+/// `link` as it reads on the page `from`.
+pub fn join_url(from: str, link: str) -> str fails { client_github.Error } {
+    let joined = std.url.resolve(from, link) ?? fail unexpected("pagination link")
+    joined.href()
+}

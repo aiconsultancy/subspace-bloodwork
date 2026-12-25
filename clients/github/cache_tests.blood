@@ -1,0 +1,30 @@
+namespace client_github
+
+test "the lru evicts the least recently used by size" {
+    let lru: Lru<str> = Lru.new(6)
+    lru.set("a", "aa", 2)
+    lru.set("b", "bb", 2)
+    assert lru.get("a") == .Some("aa")
+    lru.set("c", "cccc", 4)
+    assert lru.get("b") == .None
+    assert lru.get("a") == .Some("aa")
+    lru.set("big", "x".repeat(7), 7)
+    assert lru.get("big") == .None
+    lru.set("a", "a", 1)
+    assert lru.get("c") == .Some("cccc")
+}
+
+test "an owner is found by its fingerprint until it is forgotten" {
+    provide { std.sys.Clock.Test, Cache.Memory } {
+        let ann = Owner { login: "ann", account_id: "U_ann" }
+        let print = std.crypto.sha256(std.bytes.of_str("t"))
+        let other = std.crypto.sha256(std.bytes.of_str("u"))
+        assert Cache.owner(print) == .None
+        Cache.keep_owner(print, ann)
+        assert Cache.owner(other) == .None
+        Cache.forget_owner(other)
+        assert Cache.owner(print) == .Some(ann)
+        Cache.forget_owner(print)
+        assert Cache.owner(print) == .None
+    }
+}

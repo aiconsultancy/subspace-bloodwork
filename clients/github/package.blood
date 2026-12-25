@@ -4,9 +4,12 @@
 /// and unaudited. Do not rely on it in production.
 Package {
     name: "client-github"
-    caps: []
-    test_caps: [.Clock]
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
     deps: [
         Dep { name: "core" }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    test_deps: [
+        Dep { name: "client-test-support", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
 }

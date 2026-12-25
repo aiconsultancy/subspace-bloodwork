@@ -1,0 +1,138 @@
+/// The work credential of one operation.
+///
+/// [[Client.pin_work]] resolves the credential of the work account once and verifies, with that same
+/// credential, whose it is. Every request that the operation then sends uses it. No request looks
+/// the credential up again, and a rejected one is not replaced by what the account holds by then. So
+/// an answer is always for the account that the operation names.
+namespace client_github
+
+/// A verified credential for one operation. It has no `Show` and no `Json`. Do not store it.
+pub struct PinnedWork {
+    priv api_url: str
+    priv credential: Credential
+    priv owner: Owner
+}
+
+priv fn no_work_account(message: str) -> Error { client_github.internal.failed(502, message) }
+
+priv fn fingerprint(credential: Credential) -> [u8; 32] {
+    let token: str = credential.value.expose().to_owned()
+    std.crypto.sha256(token)
+}
+
+/// The account that `credential` belongs to: what GitHub said for the same credential before, or
+/// what it says now.
+priv fn credential_owner(client: Client, credential: Credential, login: str) -> Owner needs { Online, Cache } fails { Error } {
+    let print = fingerprint(credential)
+    if Cache.owner(print) is .Some(owner) { return owner }
+    let viewer = client_github.internal.Call.graphql(client.api_url, "query WorkViewer { viewer { id login } }", NoVars {})
+    let owner = owner_from(client_github.internal.send(credential, .Some(login.clone()), viewer)?.data(false)?)?
+    Cache.keep_owner(print, owner)
+    owner
+}
+
+/// `chosen` in the spelling of `logins`, or else the first enterprise (EMU) login.
+priv fn pick_work_login(logins: [str], chosen: Option<str>) -> Option<str> {
+    if chosen is .Some(choice) {
+        for login in logins {
+            if std.text.eq_ignore_ascii_case(login, choice) { return .Some(login.clone()) }
+        }
+    }
+    for login in logins {
+        let parts = login.rsplit_once("_") ?? continue
+        if is_shortcode(parts.after) { return .Some(login.clone()) }
+    }
+    .None
+}
+
+/// A preference never permits a token of another account.
+priv fn verify_work_login(login: str, actual: str) fails { Error } {
+    if login != actual { fail no_work_account("The selected work GitHub credential belongs to another account.") }
+}
+
+priv fn work_credential(login: str) -> Credential needs { Credentials } fails { Error } {
+    Credentials.github(.Some(login.clone())) catch { error => fail no_work_account(error.message) }
+}
+
+/// Pins the credential of the work account: the chosen gh account, or else the first enterprise
+/// (EMU) login. A credential that was verified before needs no request, so this also works offline.
+pub fn Client.pin_work(client: Client) -> PinnedWork needs { Online, Cache } fails { Error } {
+    client.pin_work_for(client.work_account.clone())?
+}
+
+/// As [[Client.pin_work]], for a caller that reads the choice from a live preference.
+pub fn Client.pin_work_for(client: Client, account: Option<str>) -> PinnedWork needs { Online, Cache } fails { Error } {
+    let accounts = Credentials.accounts() catch { _ => fail no_work_account("No GitHub accounts are configured for the work account.") }
+    let .Some(login) = pick_work_login(accounts.logins, account) else {
+        fail no_work_account("No work (EMU) or chosen GitHub account is configured.")
+    }
+    client.pin_account(login)?
+}
+
+/// Pins exactly `login`, without another choice.
+///
+/// A credential that GitHub rejects is dropped and resolved once more before anything is pinned.
+pub fn Client.pin_account(client: Client, login: str) -> PinnedWork needs { Online, Cache } fails { Error } {
+    check_login(login)?
+    let credential = work_credential(login)?
+    let owner = try credential_owner(client, credential, login)
+    if client_github.internal.is_rejected(owner) {
+        Credentials.invalidate(credential)
+        credential = work_credential(login)?
+        owner = try credential_owner(client, credential, login)
+        if client_github.internal.is_rejected(owner) { Credentials.invalidate(credential) }
+    }
+    let verified = (move owner)?
+    verify_work_login(login, verified.login)?
+    PinnedWork { api_url: client.api_url.clone(), credential, owner: verified }
+}
+
+/// The verified login of the work account. To send requests as that account, pin it instead.
+pub fn Client.work_login(client: Client) -> str needs { Online, Cache } fails { Error } { client.pin_work()?.owner.login }
+
+/// The login that GitHub verified, as gh spells it.
+pub fn PinnedWork.login(work: PinnedWork) -> view str { work.owner.login }
+
+/// The verified node ID. Use it as the key for what is kept for each account: a login can be renamed
+/// and used again.
+pub fn PinnedWork.account_id(work: PinnedWork) -> view str { work.owner.account_id }
+
+pub fn PinnedWork.api_url(work: PinnedWork) -> view str { work.api_url }
+
+/// Sends `calls` once, as one batch, with the pinned credential. After a 401 the next operation
+/// resolves and verifies a credential again; this one does not.
+pub fn PinnedWork.send(work: PinnedWork, calls: [client_github.internal.Call]) -> Vec<Result<client_github.internal.Answer, Error>>
+    needs { Online, Cache } {
+    let account = work.credential.account(.Some(work.owner.login.clone()))
+    let answers: Vec<Result<client_github.internal.Answer, Error>> = []
+    let at: u64 = 0
+    for result in move client_github.internal.exchange(work.credential, calls) {
+        answers.push(try { (move result)?.checked(work.credential, account, calls[at])? })
+        at += 1
+    }
+    if answers.any({ answer => client_github.internal.is_rejected(answer) }) {
+        Credentials.invalidate(work.credential)
+        Cache.forget_owner(fingerprint(work.credential))
+    }
+    answers
+}
+
+/// As [[PinnedWork.send]], for one call.
+pub fn PinnedWork.send_one(work: PinnedWork, move call: client_github.internal.Call) -> client_github.internal.Answer
+    needs { Online, Cache }
+    fails { Error } {
+    let answers = work.send([call])
+    (answers.pop() ?? .Err(client_github.internal.unreachable()))?
+}
+
+/// One GraphQL read with the pinned credential.
+pub fn PinnedWork.graphql<V: std.Json, T: std.Json>(work: PinnedWork, query: str, variables: V) -> T
+    needs { Online, Cache }
+    fails { Error } {
+    client_github.internal.decode<T>(work.send_one(client_github.internal.Call.graphql(work.api_url, query, variables))?.data(false)?)?
+}
+
+/// One REST read of JSON with the pinned credential.
+pub fn PinnedWork.rest_json<T: std.Json>(work: PinnedWork, url: str) -> T needs { Online, Cache } fails { Error } {
+    client_github.internal.decode<T>(work.send_one(client_github.internal.Call.get(url))?.body.view_of())?
+}

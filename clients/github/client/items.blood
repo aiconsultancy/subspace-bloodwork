@@ -1,0 +1,227 @@
+namespace client_github
+
+/// Which issue or pull request a document is about.
+@derive(std.Json)
+priv struct ItemVars {
+    owner: str
+    name: str
+    number: u32
+}
+
+priv fn item_vars(item: ItemRef) -> ItemVars {
+    ItemVars { owner: item.repo.owner.clone(), name: item.repo.name.clone(), number: item.number }
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct DetailRepository {
+    @std.Json(flatten: true)
+    merge_settings: MergeSettings
+    issue_or_pull_request: Option<client_github.internal.RawDetail> = .None
+}
+
+@derive(std.Json)
+priv struct DetailData {
+    repository: Option<DetailRepository> = .None
+}
+
+/// The detail with the facts that only a live read has.
+priv fn detail_from(data: DetailData, login: str) -> ItemDetail fails { Error } {
+    let .Some(repository) = data.repository else { fail client_github.internal.not_found() }
+    let .Some(node) = repository.issue_or_pull_request else { fail client_github.internal.not_found() }
+    let detail = client_github.internal.to_detail(node)
+    detail.merge_target = merge_target(repository.merge_settings, node, detail.item)
+    detail.viewer_approved = client_github.internal.viewer_approved(node, login)
+    detail
+}
+
+priv fn detail_call(api_url: str, item: ItemRef) -> client_github.internal.Call {
+    client_github.internal.Call.graphql(api_url, client_github.internal.detail_query(), item_vars(item))
+}
+
+priv fn load_detail(client: Client, login: str, item: ItemRef) -> ItemDetail needs { Online } fails { Error } {
+    let data = client_github.internal.graphql<DetailData>(.Some(login.clone()), detail_call(client.api_url, item), false)?
+    detail_from(data, login)?
+}
+
+/// The issue or pull request `key`, such as `owner/name#7`.
+pub fn Client.item(client: Client, login: str, key: str) -> ItemDetail needs { Online } fails { Error } {
+    check_login(login)?
+    load_detail(client, login, ItemRef.parse(key)?)?
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct AssignableRepository {
+    assignable_users: client_github.internal.Nodes<client_github.internal.RawActor>
+}
+
+@derive(std.Json)
+priv struct AssignableData {
+    repository: Option<AssignableRepository> = .None
+}
+
+@derive(std.Json)
+priv struct RepoVars {
+    owner: str
+    name: str
+}
+
+/// The people who can be assigned in `repo`. A good answer is kept for 10 minutes.
+pub fn Client.assignable(client: Client, login: str, repo: str) -> AssignableResponse needs { Online, Cache } fails { Error } {
+    check_login(login)?
+    let Repo { owner, name } = Repo.parse(repo)?
+    let key = "$login:$owner/$name".lower()
+    if Cache.assignable(key) is .Some(users) { return AssignableResponse { users } }
+    let call = client_github.internal.Call.graphql(client.api_url, client_github.internal.ASSIGNABLE_QUERY, RepoVars { owner, name })
+    let data = client_github.internal.graphql<AssignableData>(.Some(login.clone()), call, false)?
+    let .Some(found) = data.repository else { fail client_github.internal.failed(404, "Repository not found on GitHub.") }
+    let users: Vec<User> = [client_github.internal.to_user(actor) for actor in found.assignable_users.present()]
+    Cache.keep_assignable(key, users)
+    AssignableResponse { users }
+}
+
+/// The node that a write is about.
+@derive(std.Json)
+priv struct Subject {
+    @std.Json(rename: "__typename")
+    typename: str
+    id: str
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct SubjectRepository {
+    issue_or_pull_request: Option<Subject> = .None
+}
+
+@derive(std.Json)
+priv struct SubjectData {
+    repository: Option<SubjectRepository> = .None
+}
+
+priv fn subject_call(api_url: str, item: ItemRef) -> client_github.internal.Call {
+    client_github.internal.Call.graphql(api_url, client_github.internal.SUBJECT_QUERY, item_vars(item))
+}
+
+priv fn subject_from(data: SubjectData) -> Subject fails { Error } {
+    if data.repository is .Some(repository) && repository.issue_or_pull_request is .Some(subject) { return subject.clone() }
+    fail client_github.internal.not_found()
+}
+
+priv fn load_subject(client: Client, login: str, item: ItemRef) -> Subject needs { Online } fails { Error } {
+    subject_from(client_github.internal.graphql<SubjectData>(.Some(login.clone()), subject_call(client.api_url, item), false)?)?
+}
+
+@derive(std.Json)
+priv struct ReviewVars {
+    id: str
+    event: str
+    body: Option<str>
+}
+
+/// Approves, requests changes or comments, and returns the new detail. Only an approval can have an
+/// empty body. The write and the read after it use the one credential that was verified to belong to
+/// `login`.
+pub fn Client.review(client: Client, login: str, key: str, event: ReviewEvent, body: str) -> ItemDetail needs { Online } fails { Error } {
+    let item = ItemRef.parse(key)?
+    check_review_body(event, body)?
+    let account = client.bind_read(login)?
+    let subject = subject_from(client_github.internal.decode<SubjectData>(bound_data(account, subject_call(client.api_url, item))?)?)?
+    if subject.typename != "PullRequest" { fail Error.invalid("Reviews apply only to pull requests.") }
+    let vars = ReviewVars { id: subject.id, event: event.name(), body: if body.is_empty() { .None } else { .Some(body.clone()) } }
+    let _ = bound_data(account, client_github.internal.Call.graphql(client.api_url, client_github.internal.REVIEW_MUTATION, vars))?
+    account.item(key)?
+}
+
+@derive(std.Json)
+priv struct CommentVars {
+    id: str
+    body: str
+}
+
+/// Comments on an issue or pull request, and returns the new detail.
+pub fn Client.comment(client: Client, login: str, key: str, body: str) -> ItemDetail needs { Online } fails { Error } {
+    check_login(login)?
+    let item = ItemRef.parse(key)?
+    check_body(body, true)?
+    let subject = load_subject(client, login, item)?
+    let vars = CommentVars { id: subject.id, body: body.clone() }
+    let call = client_github.internal.Call.graphql(client.api_url, client_github.internal.COMMENT_MUTATION, vars)
+    let _ = client_github.internal.send_one_as(.Some(login.clone()), call)?.data(false)?
+    load_detail(client, login, item)?
+}
+
+/// The text at `path` in `value`.
+priv fn text_at(value: std.json.Value, path: [str]) -> Option<str> {
+    let at = value.clone()
+    for key in path { at = at.get(key) ?? return .None }
+    at.as_str()
+}
+
+/// A JSON list of texts.
+priv fn json_list(texts: [str]) -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for text in texts { items.push(.Str(text.clone())) }
+    .List(items)
+}
+
+/// Adds and removes assignees, at most 10 each and at least one in all, and returns the new detail.
+pub fn Client.set_assignees(client: Client, login: str, key: str, add: [str], remove: [str]) -> ItemDetail needs { Online } fails { Error } {
+    check_login(login)?
+    let item = ItemRef.parse(key)?
+    let added = check_logins("add", add)?
+    let removed = check_logins("remove", remove)?
+    let change: client_github.internal.AssigneeChange = match (added.is_empty(), removed.is_empty()) {
+        (true, true) => fail Error.invalid("add or remove must name at least one login."),
+        (false, true) => .Add,
+        (true, false) => .Remove,
+        (false, false) => .Both,
+    }
+    let all = added.clone()
+    for user in removed {
+        if !all.contains(user) { all.push(user.clone()) }
+    }
+    let vars = std.json.object()
+    vars.push("owner", .Str(item.repo.owner.clone()))
+    vars.push("name", .Str(item.repo.name.clone()))
+    vars.push("number", std.json.Value.from_u64(item.number.to_u64()))
+    for i in 0..all.len() { vars.push("l$i", .Str(all[i].clone())) }
+    let lookup = client_github.internal.Call.graphql(client.api_url, client_github.internal.assignee_lookup_query(all.len()), vars.finish())
+    // Partial data is kept, so that an unknown login is reported by its name.
+    let data = client_github.internal.graphql<std.json.Value>(.Some(login.clone()), lookup, true)?
+    let id = text_at(data, ["repository", "issueOrPullRequest", "id"]) ?? fail client_github.internal.not_found()
+    let ids_of = std.json.object()
+    ids_of.push("id", .Str(id))
+    if !added.is_empty() { ids_of.push("add", json_list(user_ids(data, all, added)?)) }
+    if !removed.is_empty() { ids_of.push("remove", json_list(user_ids(data, all, removed)?)) }
+    let mutation = client_github.internal.Call.graphql(client.api_url, client_github.internal.assignee_mutation(change), ids_of.finish())
+    let _ = client_github.internal.send_one_as(.Some(login.clone()), mutation)?.data(false)?
+    load_detail(client, login, item)?
+}
+
+/// The user IDs of `logins` in the answer to a lookup of `all`.
+priv fn user_ids(data: std.json.Value, all: Vec<str>, logins: [str]) -> Vec<str> fails { Error } {
+    let ids: Vec<str> = []
+    for login in logins {
+        let at = all.index_of(login) ?? 0
+        ids.push(text_at(data, ["u$at", "id"]) ?? fail Error.invalid("Unknown GitHub user: $login."))
+    }
+    ids
+}
+
+@derive(std.Json)
+priv struct DefaultBranch {
+    default_branch: Option<str> = .None
+}
+
+/// The branch that a cloud agent task starts from when the caller names none.
+pub fn Client.default_branch(client: Client, login: str, repo: str) -> str needs { Online } fails { Error } {
+    check_login(login)?
+    let Repo { owner, name } = Repo.parse(repo)?
+    let url = client_github.internal.rest_url(client.api_url, ["repos", owner, name], [])?
+    let .Some(branch) = client_github.internal.rest_json<DefaultBranch>(login, url)?.default_branch else {
+        fail Error.invalid("The repository reports no default branch.")
+    }
+    branch
+}

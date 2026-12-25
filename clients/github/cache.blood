@@ -1,0 +1,142 @@
+namespace client_github
+
+/// How long the people who can be assigned are kept.
+priv const ASSIGNABLE_TTL_NS: u64 = 10 * 60 * 1_000_000_000
+priv const DIFF_ENTRIES: u64 = 20
+priv const FILE_BYTES: u64 = 50 * 1024 * 1024
+
+/// Keeps values up to a total size and drops the least recently used first. It searches from start
+/// to end, which is enough for 20 diffs and a few hundred files.
+pub struct Lru<V> {
+    /// Oldest first.
+    priv entries: Vec<Entry<V>> = []
+    priv size: u64 = 0
+    priv max_size: u64
+}
+
+priv struct Entry<V> {
+    key: str
+    value: V
+    size: u64
+}
+
+pub fn Lru.new<V>(max_size: u64) -> Lru<V> { Lru { max_size } }
+
+/// Takes out the entry of `key`.
+priv fn take_entry<V>(mut lru: Lru<V>, key: str) -> Option<Entry<V>> {
+    let at = lru.entries.find_index({ entry => entry.key == key }) ?? return .None
+    lru.entries.try_remove(at)
+}
+
+pub fn Lru.get<V: Clone>(mut lru: Lru<V>, key: str) -> Option<V> {
+    let .Some(entry) = take_entry(mut lru, key) else { return .None }
+    let value = entry.value.clone()
+    lru.entries.push(entry)
+    .Some(value)
+}
+
+/// Keeps `value`, which counts as `size`. A value larger than the whole cache is not kept.
+pub fn Lru.set<V>(mut lru: Lru<V>, key: str, move value: V, size: u64) {
+    if take_entry(mut lru, key) is .Some(old) { lru.size -= old.size }
+    if size > lru.max_size { return }
+    lru.entries.push(Entry { key: key.clone(), value, size })
+    lru.size += size
+    while lru.size > lru.max_size {
+        let .Some(oldest) = lru.entries.try_remove(0) else { return }
+        lru.size -= oldest.size
+    }
+}
+
+/// The account that GitHub says a credential belongs to.
+@derive(Eq)
+pub struct Owner {
+    pub login: str
+    /// The node ID, which stays the same when the login changes.
+    pub account_id: str
+}
+
+/// What the client keeps between calls. It holds no credential: an owner is found by the SHA-256 of
+/// its token.
+pub shareable service Cache {
+    fn assignable(key: str) -> Option<Vec<User>>;
+    fn keep_assignable(key: str, users: Vec<User>);
+    fn diff(key: str) -> Option<DiffResponse>;
+    fn keep_diff(key: str, diff: DiffResponse);
+    fn file(key: str) -> Option<str>;
+    fn keep_file(key: str, text: str);
+    /// The owner of the last credential that was verified, if it has this fingerprint.
+    fn owner(fingerprint: [u8; 32]) -> Option<Owner>;
+    fn keep_owner(fingerprint: [u8; 32], owner: Owner);
+    fn forget_owner(fingerprint: [u8; 32]);
+    /// The base address of the Copilot API.
+    fn copilot_api() -> Option<str>;
+    fn keep_copilot_api(url: str);
+}
+
+priv struct Assignable {
+    kept_at: u64
+    users: Vec<User>
+}
+
+priv struct Verified {
+    fingerprint: [u8; 32]
+    owner: Owner
+}
+
+priv struct Kept {
+    assignable: std.BTreeMap<str, Assignable> = std.BTreeMap.new()
+    diffs: Lru<DiffResponse> = Lru.new(DIFF_ENTRIES)
+    files: Lru<str> = Lru.new(FILE_BYTES)
+    owner: Option<Verified> = .None
+    copilot_api: Option<str> = .None
+}
+
+priv fn nothing_kept() -> Shared<Mutex<Kept>> { Shared.new_mutex(Kept {}) }
+
+/// Keeps everything in memory until the `provide` block ends.
+pub layer Cache.Memory: Cache needs { std.sys.Clock } {
+    let kept: Shared<Mutex<Kept>> = nothing_kept()
+
+    fn assignable(key: str) -> Option<Vec<User>> {
+        let now = std.sys.Clock.now()
+        Shared.with_mutex(kept, { mut all =>
+            match all.assignable.get_view(key) {
+                .Some(found) if now - found.kept_at < ASSIGNABLE_TTL_NS => .Some(found.users.clone()),
+                _ => .None,
+            }
+        })
+    }
+
+    fn keep_assignable(key: str, users: Vec<User>) {
+        let kept_at = std.sys.Clock.now()
+        Shared.with_mutex(kept, { mut all => all.assignable.insert(key.clone(), Assignable { kept_at, users: users.clone() }) })
+    }
+
+    fn diff(key: str) -> Option<DiffResponse> { Shared.with_mutex(kept, { mut all => all.diffs.get(key) }) }
+
+    fn keep_diff(key: str, diff: DiffResponse) { Shared.with_mutex(kept, { mut all => all.diffs.set(key, diff.clone(), 1) }) }
+
+    fn file(key: str) -> Option<str> { Shared.with_mutex(kept, { mut all => all.files.get(key) }) }
+
+    fn keep_file(key: str, text: str) { Shared.with_mutex(kept, { mut all => all.files.set(key, text.clone(), text.len()) }) }
+
+    fn owner(fingerprint: [u8; 32]) -> Option<Owner> {
+        Shared.with_mutex(kept, { mut all =>
+            if all.owner is .Some(known) && known.fingerprint == fingerprint { .Some(known.owner.clone()) } else { .None }
+        })
+    }
+
+    fn keep_owner(fingerprint: [u8; 32], owner: Owner) {
+        Shared.with_mutex(kept, { mut all => all.owner = .Some(Verified { fingerprint, owner: owner.clone() }) })
+    }
+
+    fn forget_owner(fingerprint: [u8; 32]) {
+        Shared.with_mutex(kept, { mut all =>
+            if all.owner is .Some(known) && known.fingerprint == fingerprint { all.owner = .None }
+        })
+    }
+
+    fn copilot_api() -> Option<str> { Shared.with_mutex(kept, { mut all => all.copilot_api.clone() }) }
+
+    fn keep_copilot_api(url: str) { Shared.with_mutex(kept, { mut all => all.copilot_api = .Some(url.clone()) }) }
+}

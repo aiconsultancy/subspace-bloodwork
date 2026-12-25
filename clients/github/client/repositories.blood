@@ -1,0 +1,24 @@
+namespace client_github
+
+priv const REPOSITORIES_PER_PAGE: str = "30"
+
+@derive(std.Json)
+priv struct FoundRepositories {
+    items: Vec<Repository>
+}
+
+/// At most 30 repositories that the account can see: those that GitHub's search finds for `text`,
+/// or, without a text, those of the account and its organisations, most recently pushed first.
+pub fn Client.repositories(client: Client, login: str, text: str) -> Vec<Repository> needs { Online } fails { Error } {
+    check_login(login)?
+    let terms = client_github.scope.check_search_text(text)?
+    if terms.is_empty() {
+        let own: Vec<(str, str)> = [
+            ("sort", "pushed"), ("per_page", REPOSITORIES_PER_PAGE), ("affiliation", "owner,collaborator,organization_member"),
+        ]
+        return client_github.internal.rest_json<Vec<Repository>>(login, client_github.internal.rest_url(client.api_url, ["user", "repos"], own)?)?
+    }
+    let search: Vec<(str, str)> = [("q", terms), ("per_page", REPOSITORIES_PER_PAGE)]
+    let url = client_github.internal.rest_url(client.api_url, ["search", "repositories"], search)?
+    client_github.internal.rest_json<FoundRepositories>(login, url)?.items
+}
