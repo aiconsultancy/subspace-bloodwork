@@ -12,9 +12,9 @@ it yet.
 agent.check_engine(config)?                     // refuses an engine that this build does not have
 let (handle, link) = agent.connect(.Acp)        // the panel's end and the engine's end
 scope {
-    let engine = fork { agent.run(link, agent.AcpSetup { config: config.chat.acp, version }, finder) }
+    let engine = fork { agent.run(link, agent.AcpSetup { config, version }, finder) }
     // The engine opens the saved tabs, or tab 1. `Event.Restore` names them.
-    handle.send(.Chat { chat: ChatId { raw: 1 }, command: .Send { text: "Hello", context: [], images: [] } })?
+    let sent = try handle.send(.Chat { chat: ChatId { raw: 1 }, command: .Send { text: "Hello", context: [], images: [] } })
     for event in handle.take_events() { .. }    // call it on each frame or timer tick
     handle.close()                              // the last handle ends the engine
     engine.join_ok()
@@ -63,16 +63,19 @@ services come out. `acp/run.blood` is its one task, and each agent process has a
 
 - Each tab has one agent process, which works in `acp-workspace` beside the state file. At most 8 tabs are open.
 - An agent asks before a write on an approval card. A card waits 5 minutes; no answer is a refusal. At most 16
-  cards wait. A request with credential-like text is refused without a card.
+  requests of agents and 16 tool calls of the app wait. One with credential-like text is refused without a card.
 - Subspace offers an agent no file and no terminal access. Such a request gets an error.
 - Stop waits 3 seconds. An agent that did not stop is replaced, and the chat goes on in the new process.
 - An agent has 2 minutes to start.
+- `run` masks these credentials in every event: the GitHub token of the config file, the service tokens and
+  model provider keys in the environment, and the values in `chat.acp.env` whose name says that they are secret.
 
 ## Differences from Rust
 
 - An agent also does not inherit `SUBSPACE_MCP_TOKEN`. Rust removes only the three GitHub tokens.
 - Each agent runs in a process group of its own, and the group is killed. Rust kills only the process that it
   started, so an adapter behind `npx` can stay.
+- Requests of agents and tool calls of the app have a limit of 16 each. In Rust they share one limit of 16.
 - The host starts the engine in a scope of its own. In Rust `AgentHandle::start` starts a thread.
 - `Handle` is given back with `close`. In Rust the last clone that is dropped stops the runtime.
 - `ChatPreferences.model` replaces the model of each engine.
@@ -88,7 +91,6 @@ These Rust tests lost an assertion or changed:
 - "a command to a stopped runtime repeats the failure that stopped it" names the ACP agent, not Copilot.
 - "flooded deltas cannot displace approvals or final events" also fills the queue with separate events. In
   Rust the 1000 pieces join into a few events.
-
 - The ACP tests use a scripted agent in memory and a test clock. Rust runs a shell script. One test here starts
   a real shell script: "an agent process answers and ends with the last handle".
 

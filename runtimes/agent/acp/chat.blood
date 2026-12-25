@@ -379,8 +379,7 @@ pub fn AcpChat.cancel(mut c: AcpChat) needs { AgentProcesses, std.sys.Clock } fa
     c.cancelled = true
     c.cancel_deadline = .Some(std.sys.Clock.now().saturating_add(CANCEL_GRACE_NS))
     c.write(rpc_notification("session/cancel", object([("sessionId", string(c.session ?? ""))])))?
-    let open = c.permissions.clone()
-    c.permissions = []
+    let open = std.mem.take(mut c.permissions)
     for permission in open { c.write(rpc_reply(permission.request, permission_outcome(.None)))? }
 }
 

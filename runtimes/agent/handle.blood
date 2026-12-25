@@ -29,6 +29,8 @@ impl std.Show for SendError {
 priv struct PanelEnd {
     commands: std.sync.Sink<Command>
     events: std.sync.Shared<EventQueue>
+    /// Held while a file is copied, so that two copies cannot pass the storage limit together.
+    attaching: std.sync.Mutex<bool>
 }
 
 /// The panel's end. When the last handle closes, the engine sees the end of its commands and stops.
@@ -48,7 +50,7 @@ pub struct Link {
 pub fn connect(engine: core.config.ChatEngine) -> (Handle, Link) {
     let commands = std.sync.Channel.new<Command>(COMMAND_LIMIT)
     let events = std.sync.Shared.new(EventQueue.new())
-    let end = std.sync.Shared.new(PanelEnd { commands: commands.sink(), events: events.share() })
+    let end = std.sync.Shared.new(PanelEnd { commands: commands.sink(), events: events.share(), attaching: std.sync.Mutex.new(false) })
     (Handle { end, engine, id: std.sync.next_unique_id() }, Link { commands, events })
 }
 
@@ -59,7 +61,8 @@ pub fn Handle.share(handle: Handle) -> Handle {
 pub fn Handle.close(move handle: Handle) {
     let Handle { end, .. } = move handle
     std.sync.Shared.release_with(move end) { move last =>
-        let PanelEnd { commands, events } = move last
+        let PanelEnd { commands, events, attaching } = move last
+        let _ = std.sync.Mutex.into_inner(move attaching)
         std.sync.Sink.release(move commands)
         events.with { queue => queue.abandon() }
         std.sync.Shared.release_with(move events) { move queue => queue.close() }
@@ -87,7 +90,13 @@ pub fn Handle.is_same_runtime(handle: Handle, other: Handle) -> bool { handle.id
 /// Copies a text file for the chat, and answers with the reference to attach.
 pub fn Handle.attach_file(handle: Handle, path: str) -> agent_model.ContextRef
     needs { std.sys.Fs, std.sys.Process, std.sys.Env, product.Naming } fails { WorkspaceError } {
-    copy_attachment(path, chat_workspace()?, { text => handle.with_events { queue => queue.has_secret(text) } })?
+    let workspace = chat_workspace()?
+    let copied = handle.end.with { end =>
+        end.attaching.with { mut _held =>
+            try copy_attachment(path, workspace, { text => end.events.with { queue => queue.has_secret(text) } })
+        }
+    }
+    copied?
 }
 
 /// Reads an image of at most `limit` bytes that the person attached. The caller checks its format.

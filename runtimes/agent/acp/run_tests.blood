@@ -99,8 +99,8 @@ test "a runtime that ends by itself reports its result" {
         std.sys.Env.Test.set("PATH", "/none")
         let (handle, link) = connect(.Acp)
         defer handle.close()
-        let config = core.config.AcpConfig.new()
-        config.command = .Some("/none/missing-agent")
+        let config = core.config.Config.new()
+        config.chat.acp.command = .Some("/none/missing-agent")
         defer link.close()
         run(link, AcpSetup { config, version: "1.2.3" }, core.path.Finder.new())
         assert handle.is_stopped()
@@ -144,7 +144,7 @@ read -r line
 echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"live-1"}}'
 read -r line
 echo "note for the log" >&2
-text="arg=$1 token=${GH_TOKEN-unset} extra=$EXTRA dir=${PWD##*/}"
+text="arg=$1 token=${GH_TOKEN-unset} extra=$EXTRA key=$FIXTURE_KEY dir=${PWD##*/}"
 echo '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"'"$text"'"}}}}'
 echo '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
 while read -r line; do :; done
@@ -163,11 +163,12 @@ test "an agent process answers and ends with the last handle" {
             std.sys.Env.Test.set("PATH", "/usr/bin:/bin")
             std.sys.Env.Test.set("GH_TOKEN", "test-only-token")
             let (handle, link) = connect(.Acp)
-            let config = core.config.AcpConfig.new()
-            config.agent = .Custom
-            config.command = .Some(program)
-            config.args = .Some(["a b; exit"])
-            config.env.insert("EXTRA", "set")
+            let config = core.config.Config.new()
+            config.chat.acp.agent = .Custom
+            config.chat.acp.command = .Some(program)
+            config.chat.acp.args = .Some(["a b; exit"])
+            config.chat.acp.env.insert("EXTRA", "set")
+            config.chat.acp.env.insert("FIXTURE_KEY", "opaque-fixture-value")
             let setup = AcpSetup { config, version: "1.2.3" }
             let seen: Vec<Event> = []
             scope {
@@ -181,8 +182,19 @@ test "an agent process answers and ends with the last handle" {
             link.close()
             assert chat_errors(seen.view_of()).is_empty()
             let rows = shown_rows(seen.view_of())
-            assert rows[1] == Entry.Assistant { text: "arg=a b; exit token=unset extra=set dir=acp-workspace" }
+            assert rows[1] == Entry.Assistant { text: "arg=a b; exit token=unset extra=set key=[redacted] dir=acp-workspace" }
         }
         assert std.sys.Fs.read_text(dir.join("ended")?)? == "ended\n"
     }
+}
+
+test "credentials of the config and the environment are known before the agent starts" {
+    let config = core.config.Config.new()
+    config.github.token = .Some(core.Secret.new("from-the-file"))
+    config.chat.acp.env.insert("MODEL_KEY", "configured-key")
+    config.chat.acp.env.insert("my_password", "configured-password")
+    config.chat.acp.env.insert("LANG", "C")
+    let inherited: Vec<(str, str)> = [("GH_TOKEN", "inherited-token"), ("OPENAI_API_KEY", "provider-key"), ("HOME", "/home/me")]
+    let found: Vec<str> = [secret.expose().to_owned() for secret in known_secrets(config, inherited.view_of())]
+    assert found == ["from-the-file", "inherited-token", "provider-key", "configured-key", "configured-password"]
 }

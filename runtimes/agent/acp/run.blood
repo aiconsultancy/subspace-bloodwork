@@ -6,7 +6,8 @@ priv const REPORT_LIMIT: u64 = 256
 
 /// What the host gives to [[run]].
 pub struct AcpSetup {
-    pub config: core.config.AcpConfig
+    /// The agent comes from `chat.acp`. The credentials of the file are masked in every event.
+    pub config: core.config.Config
     /// The app's version, which the agent sees.
     pub version: str
     pub preferences: ChatPreferences = ChatPreferences {}
@@ -19,13 +20,15 @@ pub struct AcpSetup {
 /// as [[Event.Error]].
 pub fn run(link: Link, setup: AcpSetup, move finder: core.path.Finder)
     needs { EngineServices, std.tasks.Tasks, std.sys.Poll, std.sys.Env, std.sys.Process, product.Naming } {
+    let secrets = known_secrets(setup.config, inherited_environment().view_of())
+    link.events.with { events => for secret in secrets { events.remember_secret(secret) } }
     let search = finder
     let failure: Option<str> = match try prepare_engine(setup, mut search) {
         .Ok(engine) => {
             let running = engine.clone()
             listen(mut running, link, setup.preferences)
         },
-        .Err(error) => .Some(error.message(setup.config.agent.label())),
+        .Err(error) => .Some(error.message(setup.config.chat.acp.agent.label())),
     }
     if failure is .Some(message) { link.events.with { events => events.fail_with(message) } }
     link.events.with { events => events.mark_stopped() }
@@ -33,14 +36,15 @@ pub fn run(link: Link, setup: AcpSetup, move finder: core.path.Finder)
 
 priv fn prepare_engine(setup: AcpSetup, mut finder: core.path.Finder) -> Engine
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, product.Naming } fails { ChatError } {
-    let agent = setup.config.agent
+    let config = setup.config.chat.acp
+    let agent = config.agent
     let workspace = chat_workspace() catch { error => fail .Workspace { error } }
     private_directory(workspace) catch { error => fail .Workspace { error } }
-    let launch = resolve_launch(setup.config, { name =>
+    let launch = resolve_launch(config, { name =>
         let found: Option<str> = try finder.find_tool(name)
         found
     })?
-    launch.environment = agent_environment(inherited_environment().view_of(), setup.environment.view_of(), setup.config.env, launch.executable)
+    launch.environment = agent_environment(inherited_environment().view_of(), setup.environment.view_of(), config.env, launch.executable)
     let relay: Option<str> = try std.sys.Process.self_path()
     Engine {
         agent: agent.label(),
@@ -66,6 +70,31 @@ priv fn inherited_environment() -> Vec<(str, str)> needs { std.sys.Env } {
         let name: Option<str> = try entry.key.to_str()
         let value: Option<str> = try entry.value.to_str()
         if name is .Some(n) && value is .Some(v) { out.push((n.clone(), v.clone())) }
+    }
+    out
+}
+
+/// Variables of this process whose values are credentials: the service tokens, which no agent inherits, and
+/// the keys of model providers, which an agent may need.
+priv const SECRET_VARIABLES: [str; 21] = [
+    "COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN", core.mcp_token.TOKEN_VARIABLE, "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_API_KEY", "ANTHROPIC_OAUTH_TOKEN", "OPENAI_API_KEY", "AZURE_OPENAI_API_KEY", "DEEPSEEK_API_KEY",
+    "GEMINI_API_KEY", "GROQ_API_KEY", "XAI_API_KEY", "OPENROUTER_API_KEY", "AI_GATEWAY_API_KEY", "ZAI_API_KEY",
+    "MISTRAL_API_KEY", "OPENCODE_API_KEY", "KIMI_API_KEY", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY",
+]
+/// A configured variable with one of these in its name holds a credential.
+priv const SECRET_MARKERS: [str; 4] = ["KEY", "TOKEN", "SECRET", "PASSWORD"]
+
+/// The credentials that no event may show: those of the config file and of the environment.
+priv fn known_secrets(config: core.config.Config, inherited: [(str, str)]) -> Vec<core.Secret> {
+    let out: Vec<core.Secret> = []
+    if config.github.token is .Some(token) { out.push(token.clone()) }
+    for (name, value) in inherited {
+        if SECRET_VARIABLES[..].any({ known => known == name }) { out.push(core.Secret.new(value.clone())) }
+    }
+    for (name, value) in config.chat.acp.env.entries_cloned() {
+        let upper = std.text.ascii_upper_str(name)
+        if SECRET_MARKERS[..].any({ marker => upper.contains(marker) }) { out.push(core.Secret.new(value.clone())) }
     }
     out
 }
