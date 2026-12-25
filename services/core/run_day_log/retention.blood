@@ -1,0 +1,43 @@
+/// Which file names belong to a log, and how many days of them stay.
+namespace core.run_day_log
+
+priv struct Dated {
+    date: str
+    path: str
+}
+
+priv fn dated_path(live: str, date: str) -> str { "$live.$date" }
+
+/// The date of `<prefix>.YYYY-MM-DD`, only in exactly that spelling.
+priv fn date_suffix(name: str, prefix: str) -> Option<str> {
+    let rest = name.strip_prefix(prefix) ?? return .None
+    let suffix = rest.strip_prefix(".") ?? return .None
+    let date = (try std.time.parse_date(suffix)).ok()?
+    if std.time.format_date(date) == suffix { .Some(suffix.clone()) } else { .None }
+}
+
+/// The dated files of `live`, oldest first.
+priv fn dates(live: str) -> Vec<Dated> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let prefix = std.path.file_name(live) ?? ""
+    let parent = directory(live)
+    let found: Vec<Dated> = []
+    for entry in std.sys.Fs.list_lossless(parent)?.entries {
+        if entry.kind is .File && date_suffix(entry.name, prefix) is .Some(date) {
+            let path = dated_path(live, date)
+            found.push(Dated { date, path })
+        }
+    }
+    found.sort_by({ a, b => std.Ord.cmp(a.date, b.date) })
+    found
+}
+
+/// Removes the oldest days so that at most `count` stay, `active` included.
+priv fn prune(live: str, count: u64, active: Option<str>)
+    needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let others: Vec<str> = []
+    for d in dates(live)? {
+        if !(active is .Some(date) && date == d.date) { others.push(d.path.clone()) }
+    }
+    let keep = if active.is_some() { count.saturating_sub(1) } else { count }
+    for i in 0..others.len().saturating_sub(keep) { remove(others[i])? }
+}

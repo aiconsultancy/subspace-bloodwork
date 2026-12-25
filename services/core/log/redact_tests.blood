@@ -1,0 +1,68 @@
+namespace core.log
+
+test "every pattern compiles" {
+    let redactor = Redactor.new()
+    assert !redactor.broken
+    assert redactor.rules.len() == patterns().len()
+    assert patterns().len() == 8
+}
+
+test "credentials are masked wherever they appear" {
+    // Synthetic inputs exercise redaction without real credentials, split so
+    // secret scanners do not flag the source.
+    let basic = "authorization=Basic ${""}dGVzdC11c2VyOm5vdC1hLXJlYWwtcGFzc3dvcmQ="
+    let cases: Vec<(str, str)> = [
+        ("Authorization: Bear${""}er abcdefghijklmnop.qrstuvwxyz", "Authorization: Bearer ***"),
+        (basic, "authorization=Basic ***"),
+        ("header Authorization: secret-value-1", "header Authorization: ***"),
+        ("sent bearer abcdefghijklmnopqrstuvwxyz0123", "sent bearer ***"),
+        ("jwt eyJhbGciOiJSUzI1NiIs${""}.eyJzdWIiOiIxMjM0NTY3ODkwIn0${""}.c2lnbmF0dXJlLXNpZ25hdHVyZQ end", "jwt *** end"),
+        ("https://host/path?sv=1&sig=abc%2Fdef&se=2026", "https://host/path?sv=1&sig=***&se=2026"),
+        ("GET /x?api-version=1&token=abc123", "GET /x?api-version=1&token=***"),
+        ("ghp_${""}abcdefghijklmnopqrstuvwxyz0123456789", "***"),
+        ("github_pat_${""}11ABCDEFG0123456789_abcdefghij", "***"),
+        (r#"{"client_secret": "s3cr3t-value", "name": "x"}"#, r#"{"client_secret": "***", "name": "x"}"#),
+        ("EXAMPLE_PAT=abcdef0123456789", "EXAMPLE_PAT=***"),
+        ("x-api-key: k-123456", "x-api-key: ***"),
+        ("password=hunter2;", "password=***;"),
+        ("token: abc, then more", "token: ***, then more"),
+    ]
+    let redactor = Redactor.new()
+    for (input, expected) in cases {
+        assert redactor.redact(input) == expected
+    }
+}
+
+test "ordinary text paths and ids survive" {
+    let cases: Vec<str> = [
+        "GET management.azure.com /subscriptions/3cd6d1b7-8d08-4a22-bb62-aa171fa9d38b/providers/Microsoft.CostManagement/query 200 843ms",
+        "Cost Management answered 429 after 3 retries",
+        "https://portal.azure.com/#@/resource/subscriptions/x/resourceGroups/rg/overview",
+        "status=200 duration_ms=12 host=api.github.com",
+        "Reading the group's resources; no token reaches the log",
+        "format=json path=/tmp/x.csv",
+    ]
+    let redactor = Redactor.new()
+    for input in cases {
+        assert redactor.redact(input) == input
+    }
+}
+
+/// The expected texts follow the Unicode case folding, spaces and word
+/// boundaries of the Rust `regex` crate.
+test "case spaces and word boundaries are Unicode ones" {
+    let redactor = Redactor.new()
+    // U+212A KELVIN SIGN folds to k, U+017F LONG S to s.
+    assert redactor.redact("to\u{212A}en: abc") == "to\u{212A}en: ***"
+    assert redactor.redact("pa\u{17F}\u{17F}word=hunter2") == "pa\u{17F}\u{17F}word=***"
+    assert redactor.redact("Bearer\u{a0}abcdefghijkl") == "Bearer ***"
+    assert redactor.redact("token:\u{3000}abc") == "token:\u{3000}***"
+    assert redactor.redact("\u{e9}ghp_${""}abcdefghijklmnopqrstuvwxyz") == "\u{e9}ghp_${""}abcdefghijklmnopqrstuvwxyz"
+    assert redactor.redact("x ghp_${""}abcdefghijklmnopqrstuvwxyz.") == "x ***."
+}
+
+test "every match of a rule is masked and values end at their delimiters" {
+    assert redact("password=a password=b") == "password=*** password=***"
+    assert redact("?code=abc&key=def") == "?code=***&key=***"
+    assert redact("key ${""}0123456789012345678901234567890123") == "key ***"
+}

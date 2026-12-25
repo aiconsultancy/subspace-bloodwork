@@ -1,0 +1,151 @@
+/// Regular files only: no operation here follows a link that was there before it.
+namespace core.run_day_log
+
+priv const MAX_REOPEN: u64 = 8
+
+priv fn directory(path: str) -> str {
+    let parent = std.path.parent(path) ?? ""
+    if parent.is_empty() { "." } else { parent }
+}
+
+/// `.None` when nothing is there.
+priv fn regular(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let stat = try {
+        std.sys.Fs.lstat(path)?
+    } catch {
+        std.sys.IoError { kind, path: at } => {
+            if kind is .NotFound { return .None }
+            fail std.sys.io(kind, at)
+        }
+    }
+    if !(stat.kind is .File) { fail Error.NotRegular { path: path.clone() } }
+    .Some(stat)
+}
+
+priv fn size(path: str) -> u64 needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if regular(path)? is .Some(stat) { stat.len } else { 0 }
+}
+
+priv fn prepare(path: str, limit: u64) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if limit == 0 || (std.path.file_name(path) ?? "").is_empty() { fail Error.Setup }
+    let parent = directory(path)
+    let found: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.lstat(parent)?)
+    } catch {
+        std.sys.IoError { kind, path: at } => {
+            if !(kind is .NotFound) { fail std.sys.io(kind, at) }
+            .None
+        }
+    }
+    if found is .Some(stat) && !(stat.kind is .Dir) { fail Error.Directory }
+    std.sys.Fs.make_dir_all(parent)?
+    let fd = open_private(path)?
+    std.sys.Fs.close(move fd)?
+}
+
+/// Creates or opens `path` for reading and writing, limited to its owner.
+priv fn open_private(path: str) -> std.os.Fd needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let _ = regular(path)?
+    core.private_file.create(path)?
+}
+
+priv fn write_from(fd: std.os.Fd, at: u64, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    loop (done: u64 = 0) {
+        if done >= bytes.len() { break }
+        let wrote = std.sys.Fs.write_at(fd, at + done, bytes[done..bytes.len()])?
+        if wrote == 0 { fail std.sys.io(.UnexpectedEof, "") }
+        continue(done + wrote)
+    }
+}
+
+priv fn truncate(path: str) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if regular(path)?.is_none() { return }
+    let fd = std.sys.Fs.open(path, .WriteOnlyNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.truncate(fd, 0)?
+}
+
+/// Rewrites the content in place: readers keep the same file.
+priv fn replace(path: str, chunk: [u8]) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let fd = open_private(path)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.truncate(fd, 0)?
+    write_from(fd, 0, chunk)?
+}
+
+/// Appends a line and takes back a partial one when the write fails.
+priv fn append_line(path: str, line: [u8], limit: u64) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let fd = open_private(path)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let before = std.sys.Fs.size(fd)?
+    if line.len() > limit || before > limit - line.len() { fail Error.Unbounded }
+    try {
+        write_from(fd, before, line)?
+    } catch {
+        std.sys.IoError { kind, path: at } => {
+            let _ = (try std.sys.Fs.truncate(fd, before)).is_ok()
+            fail std.sys.io(kind, at)
+        }
+    }
+}
+
+/// The content of `path`, empty when it is missing.
+priv fn read_chunk(path: str, limit: u64) -> Vec<u8> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if regular(path)?.is_none() { return [] }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let chunk = std.bytes.Bytes.new()
+    loop (at: u64 = 0) {
+        let got = std.sys.Fs.read_at(fd, at, 65_536, mut chunk)?
+        if chunk.len() > limit { fail Error.TooLarge }
+        if got == 0 { break }
+        continue(at + got)
+    }
+    std.bytes.Bytes.into_vec(move chunk)
+}
+
+priv fn remove(path: str) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if regular(path)?.is_some() { std.sys.Fs.remove(path)? }
+}
+
+priv fn bound_existing(live: str, limit: u64)
+    needs { std.sys.Fs, std.sys.Random } fails { Error, std.sys.IoError } {
+    for d in dates(live)? {
+        if size(d.path)? > limit {
+            let chunk = bounded_records(d.path, limit)?
+            replace(d.path, chunk.view_of())?
+        }
+    }
+    if size(live)? > limit {
+        let chunk = bounded_records(live, limit)?
+        let _ = reset(live, { => replace(live, chunk.view_of())? })?
+    }
+}
+
+priv fn lock_path(live: str) -> str { "$live.run-day-v1.lock" }
+
+/// Takes the exclusive lock; closing the descriptor releases it. A lock file that
+/// was replaced or removed while waiting is opened again.
+priv fn lock(live: str) -> std.os.Fd needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let path = lock_path(live)
+    for _ in 0..MAX_REOPEN {
+        let fd = open_private(path)?
+        try {
+            std.sys.Fs.lock(fd, .Exclusive)?
+        } catch {
+            std.sys.IoError { kind, path: at } => {
+                std.sys.Fs.close_quiet(move fd)
+                fail std.sys.io(kind, at)
+            }
+        }
+        if still_at(fd, path) { return fd }
+        std.sys.Fs.close_quiet(move fd)
+    }
+    fail Error.LockChanged
+}
+
+priv fn still_at(fd: std.os.Fd, path: str) -> bool needs { std.sys.Fs } {
+    let .Ok(held) = try core.file_id.of(fd) else { return false }
+    let .Ok(named) = try std.sys.Fs.lstat(path) else { return false }
+    named.file_id() == .Some(held)
+}

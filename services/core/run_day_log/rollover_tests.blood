@@ -1,0 +1,28 @@
+namespace core.run_day_log
+
+test "stale writer checks generation before deciding rollover after clear" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        fixture()?
+        let writer_a = open(24, 5)?
+        let writer_b = open(24, 5)?
+        put(mut writer_a, "{\"writer\":\"a12345\"}\n")?
+        clear(LIVE)?
+        put(mut writer_b, "{\"b\":1}\n")?
+        put(mut writer_a, "{\"a\":2}\n")?
+        // A stale idea of the size must not truncate writer B's fresh chunk.
+        assert text(LIVE)? == "{\"b\":1}\n{\"a\":2}\n"
+        assert text(dated("2026-01-01"))? == "{\"b\":1}\n{\"a\":2}\n"
+    }
+}
+
+test "unlinked dated file reopens visible path instead of writing orphan inode" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        fixture()?
+        let writer = open(100, 5)?
+        put(mut writer, "{\"first\":1}\n")?
+        std.sys.Fs.remove(dated("2026-01-01"))?
+        put(mut writer, "{\"second\":2}\n")?
+        assert text(dated("2026-01-01"))? == "{\"second\":2}\n"
+        assert text(LIVE)? == "{\"second\":2}\n"
+    }
+}

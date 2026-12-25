@@ -1,0 +1,90 @@
+/// Masking credentials before a message reaches the log. The patterns err on the
+/// side of masking: a word that looks like a secret's name followed by a value
+/// loses the value.
+namespace core.log
+
+/// What a masked value becomes.
+pub const MASK: str = "***"
+
+/// A pattern, the groups of it that stay, and what follows them.
+priv struct Rule {
+    pattern: regex.Pike
+    keep: Vec<u64>
+    mask: str
+}
+
+/// The compiled rules. Make one and keep it: compiling is the slow part.
+pub struct Redactor {
+    priv rules: Vec<Rule>
+    priv broken: bool
+}
+
+/// In the order they apply.
+priv fn patterns() -> Vec<(str, Vec<u64>, str)> {
+    let found: Vec<(str, Vec<u64>, str)> = [
+        // A JWT: three base64url segments, the first starting `{"` encoded.
+        (r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+", [], "***"),
+        // GitHub tokens.
+        (r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b", [], "***"),
+        (r"\bgithub_pat_[A-Za-z0-9_]{20,}\b", [], "***"),
+        // An Authorization header value, keeping the scheme.
+        (r#"(?i)\b(authorization\s*[:=]\s*"?)((?:bearer|basic|negotiate|token)\s+)?[^\s"',;]+"#, [1, 2], "***"),
+        // A bare `Bearer x` or `Basic x`.
+        (r"(?i)\b(bearer|basic)\s+[A-Za-z0-9\-._~+/]{8,}=*", [1], " ***"),
+        // Query parameters that carry a credential.
+        (r"(?i)([?&](?:sig|signature|token|access_token|refresh_token|id_token|code|client_secret|key|api_key|apikey|sas|password|pwd|secret)=)[^&\s\x22']+", [1], "***"),
+        // `token: x`, `"client_secret": "x"`, `x-api-key=x`, `EXAMPLE_PAT=x`.
+        (r#"(?i)\b([a-z0-9_-]*(?:token|secret|password|passwd|pwd|pat|api[_-]?key|apikey|private[_-]?key|signature)"?\s*[:=]\s*"?)([^\s"',;}&]+)"#, [1], "***"),
+        // A long secret-looking value after a secret-looking word.
+        (r"(?i)\b((?:secret|key|token)\s+)[A-Za-z0-9+/=_-]{32,}", [1], "***"),
+    ]
+    found
+}
+
+/// A pattern that does not compile makes [[Redactor.redact]] mask everything.
+pub fn Redactor.new() -> Redactor {
+    let rules: Vec<Rule> = []
+    let broken = false
+    for (text, keep, mask) in patterns() {
+        if (try regex.pike_unicode(text)) is .Ok(pattern) {
+            rules.push(Rule { pattern: pattern.clone(), keep: keep.clone(), mask: mask.clone() })
+        } else {
+            broken = true
+        }
+    }
+    Redactor { rules, broken }
+}
+
+/// `text` with every credential it holds masked.
+pub fn Redactor.redact(r: Redactor, text: str) -> str {
+    if r.broken { return MASK.clone() }
+    let out = text.clone()
+    for rule in r.rules {
+        out = apply(rule, out)
+    }
+    out
+}
+
+/// [[Redactor.redact]] for a single text.
+pub fn redact(text: str) -> str { Redactor.new().redact(text) }
+
+priv fn apply(rule: Rule, text: str) -> str {
+    let bytes: [u8] = text
+    let work = rule.pattern.work()
+    let found = regex.captures_all_bytes(rule.pattern, mut work, bytes)
+    if found.len() == 0 { return text.clone() }
+    let out = std.bytes.Bytes.new()
+    let copied: u64 = 0
+    for i in 0..found.len() {
+        let .Some((from, to)) = found.get(i).group(0) else { return MASK.clone() }
+        out.push_bytes(bytes[copied..from])
+        for group in rule.keep {
+            if found.get(i).group(group) is .Some((lo, hi)) { out.push_bytes(bytes[lo..hi]) }
+        }
+        out.push_str(rule.mask)
+        copied = to
+    }
+    out.push_bytes(bytes[copied..bytes.len()])
+    let .Ok(done) = try std.text.from_utf8_slice(out.view_of()) else { return MASK.clone() }
+    done.clone()
+}

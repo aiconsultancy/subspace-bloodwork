@@ -1,0 +1,208 @@
+/// Where records go: the buffer the viewer reads, and the bounded run-day JSON
+/// Lines file when [[Setup.open]] opened one.
+namespace core.log
+
+/// How many records the buffer keeps for the viewer.
+pub const BUFFER_RECORDS: u64 = 5_000
+/// The default size a log file grows to before it rotates (5 MiB).
+pub const DEFAULT_MAX_FILE_BYTES: u64 = 5_242_880
+/// How many local dates with writes are kept, the active one included.
+pub const DEFAULT_MAX_FILES: u64 = 5
+
+/// Where and how much to log.
+pub struct Config {
+    pub directory: str
+    /// `subspace` gives `subspace.log` and `subspace.log.YYYY-MM-DD`.
+    pub file_stem: str
+    pub level: std.log.Level
+    pub max_file_bytes: u64 = DEFAULT_MAX_FILE_BYTES
+    pub max_files: u64 = DEFAULT_MAX_FILES
+}
+
+/// What [[Sink]] starts with. The default keeps records in memory only, so tests
+/// never touch the file system.
+pub struct Setup {
+    priv level: std.log.Level = .Info
+    priv directory: Option<str> = .None
+    priv writer: Option<core.run_day_log.Writer> = .None
+}
+
+/// The log file cannot be used. `level` is the one that was asked for, for a
+/// sink that then keeps records in memory only.
+pub struct OpenError {
+    pub path: str
+    pub reason: str
+    pub level: std.log.Level
+}
+
+impl std.Show for OpenError {
+    fn show(e: Self, mut s: str) {
+        s.push("Cannot open the log file ${e.path}: ${e.reason}")
+    }
+}
+
+pub fn Setup.memory(level: std.log.Level = .Info) -> Setup { Setup { level } }
+
+/// Opens the log file. `SUBSPACE_LOG` in the environment overrides `config.level`.
+pub fn Setup.open(config: Config) -> Setup
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { OpenError } {
+    let level = match std.sys.Env.var(LEVEL_ENV) {
+        .Some(value) => parse_level(value) ?? config.level,
+        .None => config.level,
+    }
+    let path = std.path.join(config.directory, "${config.file_stem}.log")
+    let limits = core.run_day_log.Limits { max_bytes: config.max_file_bytes, max_dates: config.max_files }
+    let writer = try {
+        core.run_day_log.Writer.open(path, limits)?
+    } catch {
+        std.sys.IoError { kind, path: at } => {
+            let error = std.sys.io(kind, at)
+            fail OpenError { path: path.clone(), reason: "$error", level }
+        },
+        e => fail OpenError { path: path.clone(), reason: "$e", level }
+    }
+    Setup { level, directory: .Some(config.directory.clone()), writer: .Some(move writer) }
+}
+
+/// Reads and sets what [[Sink]] keeps.
+pub shareable service Control {
+    /// The level records must reach to be kept.
+    fn level() -> std.log.Level;
+    fn set_level(level: std.log.Level);
+    /// The buffered records, oldest first.
+    fn recent() -> Vec<Record>;
+    /// The buffered records after sequence `seq`, oldest first.
+    fn recent_after(seq: u64) -> Vec<Record>;
+    /// The directory of the log file, when one is open.
+    fn directory() -> Option<str>;
+    /// The live path of the open log file.
+    fn path() -> Option<str>;
+}
+
+priv struct State {
+    setup: Setup
+    redactor: Redactor
+    next_seq: u64 = 0
+    buffer: std.VecDeque<Record>
+}
+
+/// The `std.Log` layer of an app. Targets, messages, field names and field values
+/// pass through [[Redactor.redact]] first. A write that fails is dropped: logging
+/// must never take the app down. Spans are not recorded.
+pub layer Sink(move setup: Setup): std.Log, Control needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let state: Shared<Mutex<State>> = state_of(move setup)
+    fn enabled(level: std.log.Level, _target: str) -> bool {
+        passes(level, current_level(state))
+    }
+    fn emit(level: std.log.Level, target: str, _ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        let pairs = field_pairs(fields)
+        let at = std.sys.Clock.wall()
+        state.with_mutex({ mut s =>
+            keep(mut s, at, level, target, msg, pairs)
+        })
+    }
+    fn begin_span(
+        _level: std.log.Level,
+        _target: str,
+        _parent: Option<std.log.SpanContext>,
+        _name: str,
+        _fields: [std.log.Field],
+    ) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) {
+        let _ = std.log.SpanOpen.into_parts(move open)
+    }
+    fn level() -> std.log.Level { current_level(state) }
+    fn set_level(level: std.log.Level) {
+        state.with_mutex({ mut s => s.setup.level = level })
+    }
+    fn recent() -> Vec<Record> { records_after(state, 0) }
+    fn recent_after(seq: u64) -> Vec<Record> { records_after(state, seq) }
+    fn directory() -> Option<str> {
+        state.with_mutex({ mut s =>
+            s.setup.directory.clone()
+        })
+    }
+    fn path() -> Option<str> {
+        state.with_mutex({ mut s =>
+            match s.setup.writer {
+                .Some(w) => .Some(w.live_path()),
+                .None => .None,
+            }
+        })
+    }
+}
+
+priv fn state_of(move setup: Setup) -> Shared<Mutex<State>> {
+    let empty = State { setup, redactor: Redactor.new(), buffer: std.VecDeque.new<Record>() }
+    Shared.new_mutex(move empty)
+}
+
+priv fn current_level(state: Shared<Mutex<State>>) -> std.log.Level {
+    state.with_mutex({ mut s => s.setup.level })
+}
+
+priv fn records_after(state: Shared<Mutex<State>>, seq: u64) -> Vec<Record> {
+    state.with_mutex({ mut s =>
+        let found: Vec<Record> = []
+        for i in 0..s.buffer.len() {
+            if s.buffer.get(i) is .Some(record) && record.seq > seq { found.push(record.to_owned()) }
+        }
+        found
+    })
+}
+
+priv fn field_pairs(fields: [std.log.Field]) -> Vec<(str, str)> {
+    let pairs: Vec<(str, str)> = []
+    for field in fields {
+        let value = match field {
+            .Str(_, v) => v.to_owned(),
+            .Int(_, v) => "$v",
+            .Uint(_, v) => "$v",
+            .Float(_, v) => "$v",
+            .Bool(_, v) => "$v",
+        }
+        pairs.push((field.key().to_owned(), value))
+    }
+    pairs
+}
+
+priv fn keep(
+    mut s: State,
+    at: std.time.Timestamp,
+    level: std.log.Level,
+    target: str,
+    msg: str,
+    pairs: Vec<(str, str)>,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if !passes(level, s.setup.level) { return }
+    let fields: Vec<(str, str)> = []
+    for (key, value) in pairs {
+        fields.push((s.redactor.redact(key), s.redactor.redact(value)))
+    }
+    s.next_seq += 1
+    let record = Record {
+        seq: s.next_seq,
+        at,
+        level,
+        target: s.redactor.redact(target),
+        message: s.redactor.redact(msg),
+        fields,
+    }
+    if s.setup.writer is .Some(open) {
+        let writer = open.clone()
+        write(mut writer, record)
+        s.setup.writer = .Some(move writer)
+    }
+    s.buffer.push_back(move record)
+    while s.buffer.len() > BUFFER_RECORDS {
+        let _ = s.buffer.pop_front()
+    }
+}
+
+/// One JSON line, rolling over first when the date's chunk is full.
+priv fn write(mut writer: core.run_day_log.Writer, record: Record)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let line = record.to_json()
+    line.push("\n")
+    let _ = writer.try_append(line)
+}
