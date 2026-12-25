@@ -38,14 +38,14 @@ pub fn file_pages(changed_files: u32) -> u32 {
 
 /// The changed files of a pull request. The merge base is the old side of every patch. It is kept
 /// for each pair of base and head commit.
-pub fn Client.diff(client: Client, login: str, key: str) -> DiffResponse needs { Online, Cache } fails { Error } {
+pub fn Client.diff(client: Client, login: str, key: str) -> DiffResponse needs { Online, Cache } fails { core.http.Error } {
     check_login(login)?
     let item = ItemRef.parse(key)?
     let pull = client_github.internal.rest_json<RawPull>(login, pull_url(client, item, [])?)?
     let head = sha_of(pull.head)
     let base = sha_of(pull.base)
     if head.is_empty() || base.is_empty() {
-        fail client_github.internal.failed(502, "GitHub returned no commits for this pull request.")
+        fail client_github.internal.failed(core.http.status.BAD_GATEWAY, "GitHub returned no commits for this pull request.")
     }
     let cache_key = "$login\n${item.repo}#${item.number}@$base..$head"
     if Cache.diff(cache_key) is .Some(known) { return known }
@@ -63,7 +63,7 @@ pub fn Client.diff(client: Client, login: str, key: str) -> DiffResponse needs {
 /// that is not full.
 priv fn diff_files(client: Client, login: str, item: ItemRef, base: str, head: str, pages: u64) -> (str, Vec<DiffFile>)
     needs { Online }
-    fails { Error } {
+    fails { core.http.Error } {
     let files: Vec<DiffFile> = []
     let merge_base = base.clone()
     let first: u64 = 1
@@ -91,13 +91,13 @@ priv fn diff_files(client: Client, login: str, item: ItemRef, base: str, head: s
 }
 
 /// Page 2 with one commit on a page, because GitHub lists the changed files on the first page only.
-priv fn compare_url(client: Client, item: ItemRef, base: str, head: str) -> str fails { Error } {
+priv fn compare_url(client: Client, item: ItemRef, base: str, head: str) -> str fails { core.http.Error } {
     let query: Vec<(str, str)> = [("per_page", "1"), ("page", "2")]
     client_github.internal.rest_url(client.api_url, ["repos", item.repo.owner.clone(), item.repo.name.clone(), "compare", "$base...$head"], query)?
 }
 
 /// The merge base, or `base` when GitHub does not name one.
-priv fn merge_base_from(move answer: Result<client_github.internal.Answer, Error>, base: str) -> str {
+priv fn merge_base_from(move answer: Result<client_github.internal.Answer, core.http.Error>, base: str) -> str {
     let compare = try { client_github.internal.decode<RawCompare>((move answer)?.body.view_of())? }
     let sha = if compare is .Ok(found) { sha_of(found.merge_base_commit) } else { "" }
     if sha.is_empty() { base.clone() } else { sha }
@@ -114,7 +114,7 @@ pub struct FileAt {
 }
 
 /// The bytes of a file, at most `max_bytes`.
-priv fn contents(client: Client, login: str, file: FileAt, max_bytes: u64) -> Vec<u8> needs { Online } fails { Error } {
+priv fn contents(client: Client, login: str, file: FileAt, max_bytes: u64) -> Vec<u8> needs { Online } fails { core.http.Error } {
     let Repo { owner, name } = Repo.parse(file.repo)?
     check_sha(file.sha)?
     check_path(file.path)?
@@ -127,23 +127,23 @@ priv fn contents(client: Client, login: str, file: FileAt, max_bytes: u64) -> Ve
 
 /// The text of a file: a 413 above 1 MB and a 415 for a binary file. It is kept for each account, so
 /// that it cannot reach an account without access to it.
-pub fn Client.file(client: Client, login: str, file: FileAt) -> FileResponse needs { Online, Cache } fails { Error } {
+pub fn Client.file(client: Client, login: str, file: FileAt) -> FileResponse needs { Online, Cache } fails { core.http.Error } {
     check_login(login)?
     let key = "$login\n${file.repo}@${file.sha}:${file.path}"
     if Cache.file(key) is .Some(text) { return FileResponse { text } }
     let bytes = contents(client, login, file, MAX_FILE_BYTES)?
-    if bytes.contains(0) { fail client_github.internal.failed(415, "The file is binary.") }
+    if bytes.contains(0) { fail client_github.internal.failed(core.http.status.UNSUPPORTED_MEDIA_TYPE, "The file is binary.") }
     let text = std.text.from_utf8_lossy(bytes.view_of())
     Cache.keep_file(key, text)
     FileResponse { text }
 }
 
 /// An image of at most 10 MB, of a type that [[image_type]] knows. It is not kept.
-pub fn Client.image(client: Client, login: str, file: FileAt) -> Image needs { Online } fails { Error } {
+pub fn Client.image(client: Client, login: str, file: FileAt) -> Image needs { Online } fails { core.http.Error } {
     check_login(login)?
     check_path(file.path)?
     let .Some(content_type) = image_type(file.path) else {
-        fail client_github.internal.failed(415, "The file is not a supported image.")
+        fail client_github.internal.failed(core.http.status.UNSUPPORTED_MEDIA_TYPE, "The file is not a supported image.")
     }
     Image { content_type, bytes: contents(client, login, file, MAX_IMAGE_BYTES)? }
 }

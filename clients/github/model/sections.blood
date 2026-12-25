@@ -25,10 +25,10 @@ pub const SECTIONS: [SectionDef; 7] = [
 ]
 
 /// The section with this ID.
-pub fn SectionDef.find(id: str) -> SectionDef fails { Error } {
+pub fn SectionDef.find(id: str) -> SectionDef fails { core.http.Error } {
     for section in SECTIONS {
         if section.id == id { return section.clone() }
     }
     let ids: Vec<str> = [section.id.clone() for section in SECTIONS]
-    fail Error.invalid("section must be one of: ${std.text.join(ids, ", ")}.")
+    fail invalid("section must be one of: ${std.text.join(ids, ", ")}.")
 }

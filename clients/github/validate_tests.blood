@@ -47,5 +47,5 @@ test "shas and paths" {
 
 test "a refused input is a 400 that names the field" {
     let refused = try check_logins("remove", ["-"])
-    assert refused is .Err(error) && error == Error.invalid("remove contains an invalid login.")
+    assert refused is .Err(error) && error == invalid("remove contains an invalid login.")
 }

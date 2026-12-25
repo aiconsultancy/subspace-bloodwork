@@ -5,7 +5,7 @@ priv const MAX_ACCOUNT_ID_BYTES: u64 = 256
 
 /// A credential and the account that GitHub says it belongs to. It has no `Show` and no `Json`.
 pub struct BoundRead {
-    priv credential: Credential
+    priv credential: core.credentials.Credential
     priv api_url: str
     priv account: str
     priv account_id: str
@@ -23,7 +23,7 @@ priv struct VerifiedViewerData {
 }
 
 /// Reads the login and the node ID from the answer to a viewer document.
-priv fn owner_from(data: str) -> Owner fails { Error } {
+priv fn owner_from(data: str) -> Owner fails { core.http.Error } {
     let viewer = client_github.internal.decode<VerifiedViewerData>(data)?.viewer ?? VerifiedViewer {}
     let login = viewer.login.as_str() ?? fail client_github.internal.unexpected("viewer")
     check_login(login)?
@@ -35,7 +35,7 @@ priv fn owner_from(data: str) -> Owner fails { Error } {
 }
 
 /// Takes one credential and verifies, with that same credential, that it belongs to `login`.
-pub fn Client.bind_read(client: Client, login: str) -> BoundRead needs { Online } fails { Error } {
+pub fn Client.bind_read(client: Client, login: str) -> BoundRead needs { Online } fails { core.http.Error } {
     check_login(login)?
     let unverified = BoundRead {
         credential: client_github.internal.credential(.Some(login.clone()))?
@@ -46,7 +46,7 @@ pub fn Client.bind_read(client: Client, login: str) -> BoundRead needs { Online 
     let viewer = client_github.internal.Call.graphql(unverified.api_url, "query ViewerBound { viewer { id login } }", NoVars {})
     let owner = owner_from(bound_data(unverified, viewer)?)?
     if !std.text.eq_ignore_ascii_case(owner.login, login) {
-        fail client_github.internal.failed(401, "The GitHub credential belongs to another account.")
+        fail client_github.internal.failed(core.http.status.UNAUTHORIZED, "The GitHub credential belongs to another account.")
     }
     BoundRead { account: owner.login.ascii_lower_str(), account_id: owner.account_id, ..unverified }
 }
@@ -60,21 +60,21 @@ pub fn BoundRead.account_id(bound: BoundRead) -> view str { bound.account_id }
 pub fn BoundRead.api_url(bound: BoundRead) -> view str { bound.api_url }
 
 /// The issue or pull request `key`, with its comments and reviews.
-pub fn BoundRead.item(bound: BoundRead, key: str) -> ItemDetail needs { Online } fails { Error } {
+pub fn BoundRead.item(bound: BoundRead, key: str) -> ItemDetail needs { Online } fails { core.http.Error } {
     let data = bound_data(bound, detail_call(bound.api_url, ItemRef.parse(key)?))?
     detail_from(client_github.internal.decode<DetailData>(data)?, bound.account)?
 }
 
 /// The `data` of one GraphQL call with the bound credential. It is sent once: no retry, and no
 /// redirect, because only a GET follows one. No message of GitHub reaches the error.
-priv fn bound_data(bound: BoundRead, call: client_github.internal.Call) -> str needs { Online } fails { Error } {
+priv fn bound_data(bound: BoundRead, call: client_github.internal.Call) -> str needs { Online } fails { core.http.Error } {
     let results = client_github.internal.exchange(bound.credential, [call.clone()])
     let received = (results.pop() ?? .Err(client_github.internal.unreachable()))?
-    if received.status == 401 { Credentials.invalidate(bound.credential) }
-    if received.status < 200 || received.status >= 300 { fail bound_refusal(received.status) }
+    if received.status == core.http.status.UNAUTHORIZED { Credentials.invalidate(bound.credential) }
+    if !core.http.status.is_success(received.status) { fail bound_refusal(received.status) }
     let answer = received.checked(bound.credential, bound.account, call)?
     let response = client_github.internal.decode<client_github.internal.GraphQlResponse>(answer.body.view_of())?
-    client_github.internal.graphql_data(bound.account, response, false) catch { error => fail bound_refusal(error.status() ?? 502) }
+    client_github.internal.graphql_data(bound.account, response, false) catch { error => fail bound_refusal(error_status(error) ?? 502) }
 }
 
-priv fn bound_refusal(status: u16) -> Error { client_github.internal.failed(status, "GitHub rejected the bound read.") }
+priv fn bound_refusal(status: u16) -> core.http.Error { client_github.internal.failed(status, "GitHub rejected the bound read.") }

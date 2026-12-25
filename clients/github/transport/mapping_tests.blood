@@ -4,7 +4,7 @@ priv fn failure(status: u16, remaining: Option<str>, message: str) -> Failure {
     Failure { status, remaining: remaining.clone(), reset: .Some("1790000000"), message: message.clone() }
 }
 
-priv fn code(error: client_github.Error) -> u16 { error.status() ?? 0 }
+priv fn code(error: core.http.Error) -> u16 { client_github.error_status(error) ?? 0 }
 
 test "rate limits name the reset time" {
     let error = http_failure("ann", .Rest, failure(403, .Some("0"), ""))
@@ -32,14 +32,14 @@ test "sso timeouts and not found" {
     let saml = "Resource protected by organization SAML enforcement."
     let sso = http_failure("ann", .Rest, failure(403, .None, saml))
     assert code(sso) == 403
-    assert !sso.is_access_refusal()
+    assert !client_github.is_access_refusal(sso)
     assert code(http_failure("ann", .GraphQl, failure(502, .None, ""))) == 504
     assert code(http_failure("ann", .Rest, failure(502, .None, ""))) == 502
     assert code(http_failure("ann", .Rest, failure(404, .None, ""))) == 404
     assert code(http_failure("ann", .GraphQl, failure(404, .None, ""))) == 502
     let plain = http_failure("ann", .Rest, failure(403, .None, "nope"))
     assert code(plain) == 403
-    assert plain.is_access_refusal()
+    assert client_github.is_access_refusal(plain)
 }
 
 test "single sign on is a whole word" {
@@ -66,12 +66,12 @@ test "graphql errors map by type" {
 
 test "only a graphql not found 400 is not found" {
     let missing = r#"[{"type":"NOT_FOUND","message":"Could not resolve to a Repository with the name 'octo-org/api'."}]"#
-    assert graphql_failure("ann", std.json.decode<Vec<GraphQlError>>(missing)?).is_not_found()
+    assert client_github.is_not_found(graphql_failure("ann", std.json.decode<Vec<GraphQlError>>(missing)?))
     let query = r#"[{"message":"Field 'x' doesn't exist on type 'PullRequest'","extensions":{"code":"undefinedField"}}]"#
     let invalid = graphql_failure("ann", std.json.decode<Vec<GraphQlError>>(query)?)
     assert code(invalid) == 400
-    assert !invalid.is_not_found()
-    assert not_found().is_not_found()
+    assert !client_github.is_not_found(invalid)
+    assert client_github.is_not_found(not_found())
 }
 
 test "partial data is kept only when asked" {
@@ -86,19 +86,19 @@ test "partial data is kept only when asked" {
 }
 
 test "a rejected token names its source and keeps 401" {
-    let env = rejected(client_github.Credential { value: core.Secret.new("t"), source: .Environment("GH_TOKEN") }, "ann")
+    let env = rejected(core.credentials.Credential { value: core.Secret.new("t"), source: .Environment("GH_TOKEN") }, "ann")
     assert code(env) == 401
     assert "$env" == "GitHub rejected the token in GH_TOKEN."
-    let cli = rejected(client_github.Credential { value: core.Secret.new("t"), source: .GhCli("ann") }, "ann")
+    let cli = rejected(core.credentials.Credential { value: core.Secret.new("t"), source: .GhCli("ann") }, "ann")
     assert "$cli" == "GitHub token rejected for ann; run gh auth login."
 }
 
 test "a message names the login of the credential before the one asked for" {
-    let cli = client_github.Credential { value: core.Secret.new("t"), source: .GhCli("ann") }
-    assert cli.account(.Some("bob")) == "ann"
-    let env = client_github.Credential { value: core.Secret.new("t"), source: .Environment("GH_TOKEN") }
-    assert env.account(.Some("bob")) == "bob"
-    assert env.account(.None) == "the GitHub token"
+    let cli = core.credentials.Credential { value: core.Secret.new("t"), source: .GhCli("ann") }
+    assert account_label(cli, .Some("bob")) == "ann"
+    let env = core.credentials.Credential { value: core.Secret.new("t"), source: .Environment("GH_TOKEN") }
+    assert account_label(env, .Some("bob")) == "bob"
+    assert account_label(env, .None) == "the GitHub token"
     assert "${env.authorization()}" == "***"
     assert env.authorization().expose() == "Bearer t"
 }

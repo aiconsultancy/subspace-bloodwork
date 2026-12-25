@@ -45,14 +45,14 @@ priv struct ViewerData {
 priv struct NoVars {}
 
 /// The login of the token for `login`, or of the default token.
-pub fn Client.viewer_login(client: Client, login: Option<str>) -> str needs { Online } fails { Error } {
+pub fn Client.viewer_login(client: Client, login: Option<str>) -> str needs { Online } fails { core.http.Error } {
     let call = client_github.internal.Call.graphql(client.api_url, client_github.internal.VIEWER_QUERY, NoVars {})
     client_github.internal.graphql<ViewerData>(login, call, false)?.viewer.login
 }
 
 /// The accounts to offer: those of the app and of gh; but when the token comes from the environment
 /// or the config file, the one account that the token belongs to.
-pub fn Client.accounts(client: Client) -> Accounts needs { Online } fails { Error } {
+pub fn Client.accounts(client: Client) -> core.credentials.GitHubAccounts needs { Online } fails { core.http.Error } {
     let known = try Credentials.accounts()
     let login: Option<str> = match known {
         .Ok(accounts) => if accounts.active.is_some() { accounts.active.clone() } else { accounts.logins.get_cloned(0) },
@@ -61,15 +61,15 @@ pub fn Client.accounts(client: Client) -> Accounts needs { Online } fails { Erro
     let credential = client_github.internal.credential(login)?
     if known is .Ok(accounts) && credential.source is .GhCli(_) | .SignedIn(_) { return accounts.clone() }
     let owner = client.viewer_login(.None)?
-    Accounts { logins: [owner.clone()], active: .Some(owner) }
+    core.credentials.GitHubAccounts { logins: [owner.clone()], active: .Some(owner) }
 }
 
 /// The login that owns `credential`, from GitHub. Nothing is retried or cached, and no other
 /// credential is used, so the answer is about exactly this token.
-pub fn Client.credential_login(client: Client, credential: Credential) -> str
+pub fn Client.credential_login(client: Client, credential: core.credentials.Credential) -> str
     needs { http.Client, std.sys.Clock }
-    fails { Error } {
-    let call = client_github.internal.Call { max_bytes: 64 * 1024, ..client_github.internal.Call.get("${client.api_url}/user") }
+    fails { core.http.Error } {
+    let call = client_github.internal.Call { max_bytes: core.http.ERROR_BODY_BYTES, ..client_github.internal.Call.get("${client.api_url}/user") }
     let answer = client_github.internal.send(credential, .None, call)?
     let user = std.json.decode_bytes<Viewer>(answer.body.view_of()) ?? fail client_github.internal.unexpected("user")
     check_login(user.login)?

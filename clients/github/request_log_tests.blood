@@ -1,0 +1,63 @@
+namespace client_github
+
+/// Keeps what is logged.
+priv service Written {
+    fn lines() -> Vec<str>;
+}
+
+priv fn no_lines() -> Shared<Mutex<Vec<str>>> { Shared.new_mutex([]) }
+
+priv layer Written.Memory: std.Log, Written {
+    let held: Shared<Mutex<Vec<str>>> = no_lines()
+
+    fn enabled(_level: std.log.Level, _target: str) -> bool { true }
+
+    fn emit(level: std.log.Level, target: str, _ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        let line = "$level $target $msg"
+        for field in fields {
+            if field is .Str(_, value) { line.push(" [$value]") }
+        }
+        Shared.with_mutex(held, { mut lines => lines.push(line.clone()) })
+    }
+
+    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
+
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) {
+        let _ = std.log.SpanOpen.into_parts(move open)
+    }
+
+    fn lines() -> Vec<str> { Shared.with_mutex(held, { mut lines => lines.clone() }) }
+}
+
+/// Sends a read to a signed address of another host. A write fails.
+priv layer SignedRedirect: client_test_support.Answers {
+    fn reply(request: http.ClientRequest, _earlier: [http.ClientRequest]) -> http.StubReply {
+        if request.method == .Post { return client_test_support.disconnect() }
+        if request.url.starts_with(BASE) {
+            return client_test_support.json_with(302, [("Location", "https://files.example.test/secret-path?sig=secret-query")], "")
+        }
+        client_test_support.json(200, "\"secret-body\"")
+    }
+}
+
+test "each request is logged without its credential, query, body or redirect target" {
+    provide { http.Client.Stub(.empty()), client_test_support.Mock, SignedRedirect, Written.Memory, std.sys.Clock.Fixed, client_github.fixture.Signed(.Environment, "ann", "secret-token") } {
+        provide { RequestLog } {
+            let read = client_github.internal.Call.get("$BASE/repos/o/r?q=secret-query")
+            let _ = client_github.internal.send_one_as(.Some("ann"), read.clone())?
+            let write = client_github.internal.Call.write(.Post, "$BASE/repos/o/r/issues", "\"secret-body\"")
+            assert (try client_github.internal.send_one_as(.Some("ann"), write)) is .Err(_)
+            let _ = client_github.internal.exchange_partial(
+                core.credentials.Credential { value: core.Secret.new("secret-token"), source: .Environment("GH_TOKEN") }, read)?
+        }
+        let lines = Written.lines()
+        assert lines.len() == 5
+        for line in lines { std.test.assert_eq(line, line.contains("secret"), false) }
+        assert lines[0].contains("http GET api.github.test /repos/o/r 302 0ms")
+        assert lines[1].contains("http GET files.example.test (path not logged) 200 0ms")
+        assert lines[2].contains("http POST api.github.test /repos/o/r/issues failed: connection failed 0ms")
+        assert lines[0].starts_with("${std.log.Level.Debug} ")
+        assert lines[2].starts_with("${std.log.Level.Warn} ")
+        assert lines[3].contains("GET api.github.test /repos/o/r 302")
+    }
+}

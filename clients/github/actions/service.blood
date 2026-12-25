@@ -25,12 +25,12 @@ priv struct ReviewBody {
 }
 
 /// The operations of one account on a repository, named as `owner/name`.
-pub shareable service Actions {
-    fn workflows(login: str, repo: str) -> Page<Workflow> fails { client_github.Error };
-    fn runs(login: str, repo: str, filters: RunFilters) -> Page<WorkflowRun> fails { client_github.Error };
-    fn run(login: str, repo: str, run_id: u64) -> WorkflowRun fails { client_github.Error };
+pub service Actions {
+    fn workflows(login: str, repo: str) -> Page<Workflow> fails { core.http.Error };
+    fn runs(login: str, repo: str, filters: RunFilters) -> Page<WorkflowRun> fails { core.http.Error };
+    fn run(login: str, repo: str, run_id: u64) -> WorkflowRun fails { core.http.Error };
     /// The latest jobs of the run.
-    fn jobs(login: str, repo: str, run_id: u64) -> Page<Job> fails { client_github.Error };
+    fn jobs(login: str, repo: str, run_id: u64) -> Page<Job> fails { core.http.Error };
 
     /// The jobs of one attempt of a run. A re-run is a new attempt with jobs of its own, so a caller
     /// that read one attempt's run asks for that attempt's jobs. Attempt 0, which a run without
@@ -38,43 +38,43 @@ pub shareable service Actions {
     ///
     /// The default is for a layer that cannot read one attempt: it fails with HTTP 501 for any
     /// attempt but 0, and does not answer with the jobs of another one.
-    fn attempt_jobs(login: str, repo: str, run_id: u64, attempt: u64) -> Page<Job> fails { client_github.Error } {
+    fn attempt_jobs(login: str, repo: str, run_id: u64, attempt: u64) -> Page<Job> fails { core.http.Error } {
         if attempt != 0 {
             fail client_github.internal.failed(501, "This GitHub client cannot read the jobs of one run attempt.")
         }
         Actions.jobs(login, repo, run_id)?
     }
 
-    fn job_log(login: str, repo: str, job_id: u64) -> JobLog fails { client_github.Error };
+    fn job_log(login: str, repo: str, job_id: u64) -> JobLog fails { core.http.Error };
     fn workflow_definition(login: str, repo: str, sha: str, path: str) -> Definition<WorkflowDefinition>
-        fails { client_github.Error };
-    fn pending_deployments(login: str, repo: str, run_id: u64) -> Vec<PendingDeployment> fails { client_github.Error };
-    fn environments(login: str, repo: str) -> Page<Environment> fails { client_github.Error };
+        fails { core.http.Error };
+    fn pending_deployments(login: str, repo: str, run_id: u64) -> Vec<PendingDeployment> fails { core.http.Error };
+    fn environments(login: str, repo: str) -> Page<Environment> fails { core.http.Error };
     /// The newest 100 deployments, each with its newest status.
-    fn deployments(login: str, repo: str, environment: Option<str>) -> Page<Deployment> fails { client_github.Error };
+    fn deployments(login: str, repo: str, environment: Option<str>) -> Page<Deployment> fails { core.http.Error };
 
-    fn latest_deployment(login: str, repo: str, environment: str) -> Option<Deployment> fails { client_github.Error } {
+    fn latest_deployment(login: str, repo: str, environment: str) -> Option<Deployment> fails { core.http.Error } {
         let page = Actions.deployments(login, repo, .Some(environment.clone()))?
         page.items.get_cloned(0)
     }
 
-    fn releases(login: str, repo: str) -> Page<Release> fails { client_github.Error };
-    fn tags(login: str, repo: str) -> Page<TagRef> fails { client_github.Error };
-    fn dispatch_workflow(login: str, request: DispatchRequest) fails { client_github.Error };
-    fn rerun_workflow(login: str, repo: str, run_id: u64) fails { client_github.Error };
-    fn rerun_failed_jobs(login: str, repo: str, run_id: u64) fails { client_github.Error };
-    fn cancel_workflow(login: str, repo: str, run_id: u64) fails { client_github.Error };
-    fn review_pending_deployments(login: str, request: ReviewPendingRequest) fails { client_github.Error };
+    fn releases(login: str, repo: str) -> Page<Release> fails { core.http.Error };
+    fn tags(login: str, repo: str) -> Page<TagRef> fails { core.http.Error };
+    fn dispatch_workflow(login: str, request: DispatchRequest) fails { core.http.Error };
+    fn rerun_workflow(login: str, repo: str, run_id: u64) fails { core.http.Error };
+    fn rerun_failed_jobs(login: str, repo: str, run_id: u64) fails { core.http.Error };
+    fn cancel_workflow(login: str, repo: str, run_id: u64) fails { core.http.Error };
+    fn review_pending_deployments(login: str, request: ReviewPendingRequest) fails { core.http.Error };
 }
 
 /// [[Actions]] over GitHub.
 pub layer Actions.Live(client: client_github.Client): Actions needs { client_github.Online, client_github.Cache } {
-    fn workflows(login: str, repo: str) -> Page<Workflow> fails { client_github.Error } {
+    fn workflows(login: str, repo: str) -> Page<Workflow> fails { core.http.Error } {
         let request = PageRequest { repo: repo.clone(), endpoint: "actions/workflows", key: "workflows", max_pages: MAX_LIST_PAGES }
         pages<Workflow>(acting(client, login), request)?
     }
 
-    fn runs(login: str, repo: str, filters: RunFilters) -> Page<WorkflowRun> fails { client_github.Error } {
+    fn runs(login: str, repo: str, filters: RunFilters) -> Page<WorkflowRun> fails { core.http.Error } {
         let endpoint = match filters.workflow {
             .Some(workflow) => "actions/workflows/$workflow/runs",
             .None => "actions/runs",
@@ -86,37 +86,37 @@ pub layer Actions.Live(client: client_github.Client): Actions needs { client_git
         pages<WorkflowRun>(acting(client, login), request)?
     }
 
-    fn run(login: str, repo: str, run_id: u64) -> WorkflowRun fails { client_github.Error } {
+    fn run(login: str, repo: str, run_id: u64) -> WorkflowRun fails { core.http.Error } {
         one<WorkflowRun>(acting(client, login), repo, "actions/runs/$run_id")?
     }
 
-    fn jobs(login: str, repo: str, run_id: u64) -> Page<Job> fails { client_github.Error } {
+    fn jobs(login: str, repo: str, run_id: u64) -> Page<Job> fails { core.http.Error } {
         pages<Job>(acting(client, login), jobs_request(repo, run_id, 0))?
     }
 
-    fn attempt_jobs(login: str, repo: str, run_id: u64, attempt: u64) -> Page<Job> fails { client_github.Error } {
+    fn attempt_jobs(login: str, repo: str, run_id: u64, attempt: u64) -> Page<Job> fails { core.http.Error } {
         pages<Job>(acting(client, login), jobs_request(repo, run_id, attempt))?
     }
 
-    fn job_log(login: str, repo: str, job_id: u64) -> JobLog fails { client_github.Error } {
+    fn job_log(login: str, repo: str, job_id: u64) -> JobLog fails { core.http.Error } {
         job_log(acting(client, login), repo, job_id)?
     }
 
     fn workflow_definition(login: str, repo: str, sha: str, path: str) -> Definition<WorkflowDefinition>
-        fails { client_github.Error } {
+        fails { core.http.Error } {
         workflow_definition(acting(client, login), repo, sha, path)?
     }
 
-    fn pending_deployments(login: str, repo: str, run_id: u64) -> Vec<PendingDeployment> fails { client_github.Error } {
+    fn pending_deployments(login: str, repo: str, run_id: u64) -> Vec<PendingDeployment> fails { core.http.Error } {
         one<Vec<PendingDeployment>>(acting(client, login), repo, "actions/runs/$run_id/pending_deployments")?
     }
 
-    fn environments(login: str, repo: str) -> Page<Environment> fails { client_github.Error } {
+    fn environments(login: str, repo: str) -> Page<Environment> fails { core.http.Error } {
         let request = PageRequest { repo: repo.clone(), endpoint: "environments", key: "environments", max_pages: MAX_LIST_PAGES }
         pages<Environment>(acting(client, login), request)?
     }
 
-    fn deployments(login: str, repo: str, environment: Option<str>) -> Page<Deployment> fails { client_github.Error } {
+    fn deployments(login: str, repo: str, environment: Option<str>) -> Page<Deployment> fails { core.http.Error } {
         let by = acting(client, login)
         let request = PageRequest { repo: repo.clone(), endpoint: "deployments" }
         if environment is .Some(name) { request.query.push(("environment", name.clone())) }
@@ -125,7 +125,7 @@ pub layer Actions.Live(client: client_github.Client): Actions needs { client_git
         page
     }
 
-    fn latest_deployment(login: str, repo: str, environment: str) -> Option<Deployment> fails { client_github.Error } {
+    fn latest_deployment(login: str, repo: str, environment: str) -> Option<Deployment> fails { core.http.Error } {
         let by = acting(client, login)
         let request = PageRequest {
             repo: repo.clone(), endpoint: "deployments", query: [("environment", environment.clone()), ("per_page", "1")],
@@ -136,39 +136,39 @@ pub layer Actions.Live(client: client_github.Client): Actions needs { client_git
         .Some(deployment)
     }
 
-    fn releases(login: str, repo: str) -> Page<Release> fails { client_github.Error } {
+    fn releases(login: str, repo: str) -> Page<Release> fails { core.http.Error } {
         pages<Release>(acting(client, login), PageRequest { repo: repo.clone(), endpoint: "releases" })?
     }
 
-    fn tags(login: str, repo: str) -> Page<TagRef> fails { client_github.Error } {
+    fn tags(login: str, repo: str) -> Page<TagRef> fails { core.http.Error } {
         pages<TagRef>(acting(client, login), PageRequest { repo: repo.clone(), endpoint: "tags" })?
     }
 
-    fn dispatch_workflow(login: str, request: DispatchRequest) fails { client_github.Error } {
+    fn dispatch_workflow(login: str, request: DispatchRequest) fails { core.http.Error } {
         if core.text.trim(request.workflow).is_empty() || core.text.trim(request.reference).is_empty() {
-            fail client_github.Error.invalid("Workflow and ref are required.")
+            fail client_github.invalid("Workflow and ref are required.")
         }
         let body = std.json.encode(DispatchBody { reference: request.reference.clone(), inputs: object_of(request.inputs) })
         let endpoint = "actions/workflows/${request.workflow}/dispatches"
         post(acting(client, login), PostRequest { repo: request.repo.clone(), endpoint, body })?
     }
 
-    fn rerun_workflow(login: str, repo: str, run_id: u64) fails { client_github.Error } {
+    fn rerun_workflow(login: str, repo: str, run_id: u64) fails { core.http.Error } {
         post(acting(client, login), PostRequest { repo: repo.clone(), endpoint: "actions/runs/$run_id/rerun" })?
     }
 
-    fn rerun_failed_jobs(login: str, repo: str, run_id: u64) fails { client_github.Error } {
+    fn rerun_failed_jobs(login: str, repo: str, run_id: u64) fails { core.http.Error } {
         post(acting(client, login), PostRequest { repo: repo.clone(), endpoint: "actions/runs/$run_id/rerun-failed-jobs" })?
     }
 
-    fn cancel_workflow(login: str, repo: str, run_id: u64) fails { client_github.Error } {
+    fn cancel_workflow(login: str, repo: str, run_id: u64) fails { core.http.Error } {
         post(acting(client, login), PostRequest { repo: repo.clone(), endpoint: "actions/runs/$run_id/cancel" })?
     }
 
-    fn review_pending_deployments(login: str, request: ReviewPendingRequest) fails { client_github.Error } {
-        if request.environment_ids.is_empty() { fail client_github.Error.invalid("At least one environment is required.") }
+    fn review_pending_deployments(login: str, request: ReviewPendingRequest) fails { core.http.Error } {
+        if request.environment_ids.is_empty() { fail client_github.invalid("At least one environment is required.") }
         if request.state == .Rejected && core.text.trim(request.comment).is_empty() {
-            fail client_github.Error.invalid("A rejection comment is required.")
+            fail client_github.invalid("A rejection comment is required.")
         }
         let body = std.json.encode(ReviewBody {
             environment_ids: request.environment_ids.clone(), state: request.state, comment: request.comment.clone(),
