@@ -10,8 +10,8 @@ blood run demo.main -- --open palette
 ```
 
 Ported so far: the selection rules of `registry`, the section rules of
-`palette`, the window title, the toasts, the app keys and a first Settings
-dialog.
+`palette`, the window title, the toasts, the app keys, `capture` and a first
+Settings dialog. [docs/capture.md](../../docs/capture.md) explains the capture.
 
 ## Differences from Rust
 
@@ -23,4 +23,10 @@ dialog.
   for full screen.
 - After an overlay closes, the focus goes to the tab of the active Space. `ui`
   does not tell a program which control had the focus.
+- `capture` does the work of the capture build in another way. It draws offscreen
+  through `ui` and counts time in frames, where the source draws real windows, on
+  a private X server on Linux. The step names are the same for keys, text,
+  points, the wheel, resizing, waiting and shots. `film` is new. The steps for
+  actions, links, the right button, drags, dropped files and the updater are not
+  ported.
 - The palette has no second list, such as the sprint picker, and no wrap command.
