@@ -1,0 +1,150 @@
+namespace client_github.internal
+
+/// The most comments and reviews of one detail.
+priv const MAX_EVENTS: u64 = 100
+
+priv fn reviewer_state(state: str) -> Option<client_github.ReviewerState> {
+    match state {
+        "APPROVED" => .Some(.Approved),
+        "CHANGES_REQUESTED" => .Some(.ChangesRequested),
+        "COMMENTED" => .Some(.Commented),
+        "DISMISSED" => .Some(.Dismissed),
+        "PENDING" => .Some(.Pending),
+        _ => .None,
+    }
+}
+
+/// Whether `login` has approved. A new request to review does not dismiss an approval.
+pub fn viewer_approved(node: RawDetail, login: str) -> bool {
+    let reviews = present(node.latest_opinionated_reviews)
+    if node.viewer_latest_review is .Some(review) { reviews.push(review.clone()) }
+    for review in reviews {
+        if review.author is .Some(author) && std.text.eq_ignore_ascii_case(author.login, login) {
+            return review.state == "APPROVED"
+        }
+    }
+    false
+}
+
+/// Replaces the reviewer with the same login, in any case, or adds one.
+priv fn put_reviewer(mut reviewers: Vec<client_github.Reviewer>, move reviewer: client_github.Reviewer) {
+    let login = reviewer.user.login.lower()
+    match reviewers.find_index({ known => known.user.login.lower() == login }) {
+        .Some(at) => reviewers.set(at, reviewer) ?? (),
+        .None => reviewers.push(reviewer),
+    }
+}
+
+priv fn requested_user(requested: RawRequested) -> Option<client_github.User> {
+    match requested.typename {
+        "User" | "Bot" | "Mannequin" =>
+            .Some(to_user(RawActor { login: requested.login.clone(), name: requested.name.clone() })),
+        "Team" => .Some(client_github.User { login: requested.combined_slug.clone(), name: requested.name.clone() }),
+        _ => .None,
+    }
+}
+
+/// The latest state of each reviewer. An opinion counts more than a later comment, and a request
+/// to review counts more than both.
+priv fn reviewers_of(node: RawDetail) -> Vec<client_github.Reviewer> {
+    let reviewers: Vec<client_github.Reviewer> = []
+    let reviews = present(node.latest_reviews)
+    reviews.append_move(present(node.latest_opinionated_reviews))
+    for review in reviews {
+        if review.author is .Some(author) && reviewer_state(review.state) is .Some(state) {
+            put_reviewer(mut reviewers, client_github.Reviewer { user: to_user(author), state })
+        }
+    }
+    for request in present(node.review_requests) {
+        if request.requested_reviewer is .Some(requested) && requested_user(requested) is .Some(user) {
+            put_reviewer(mut reviewers, client_github.Reviewer { user: user.clone(), state: .Pending })
+        }
+    }
+    reviewers
+}
+
+pub fn check_state(context: RawContext) -> client_github.CheckRunState {
+    if context.typename != "CheckRun" {
+        return match rollup_state(context.state) {
+            .Some(.Success) => .Success,
+            .Some(.Failure) => .Failure,
+            .Some(.Pending) | .None => .Pending,
+        }
+    }
+    if context.status != "COMPLETED" { return .Pending }
+    match context.conclusion.clone() ?? "" {
+        "SUCCESS" => .Success,
+        "NEUTRAL" | "STALE" => .Neutral,
+        "SKIPPED" => .Skipped,
+        "CANCELLED" => .Cancelled,
+        _ => .Failure,
+    }
+}
+
+priv fn checks_of(node: RawCommon) -> Vec<client_github.Check> {
+    let .Some(rollup) = last_rollup(node) else { return [] }
+    let checks: Vec<client_github.Check> = []
+    for context in present(rollup.contexts) {
+        let (name, url) = match context.typename {
+            "CheckRun" => (context.name.clone(), context.details_url.clone()),
+            "StatusContext" => (context.context.clone(), context.target_url.clone()),
+            _ => continue,
+        }
+        checks.push(client_github.Check { name, state: check_state(context), url })
+    }
+    checks
+}
+
+/// Whether a review says something. A `COMMENTED` review without a body only holds the comments on
+/// lines, and a `PENDING` one is a draft.
+priv fn is_event(review: RawReview) -> bool {
+    match review.state {
+        "PENDING" => false,
+        "COMMENTED" => !core.text.trim(review.body.clone() ?? "").is_empty(),
+        _ => true,
+    }
+}
+
+priv fn events_of(node: RawDetail) -> Vec<client_github.Event> {
+    let events: Vec<client_github.Event> = []
+    for comment in present(node.comment_events) {
+        events.push(client_github.Event {
+            kind: .Comment
+            author: to_author(comment.author)
+            created_at: comment.created_at.clone()
+            body_html: comment.body_html.clone()
+            url: .Some(comment.url.clone())
+        })
+    }
+    for review in present(node.reviews) {
+        if !is_event(review) { continue }
+        events.push(client_github.Event {
+            kind: .Review
+            author: to_author(review.author)
+            created_at: review.submitted_at.clone() ?? review.created_at.clone() ?? ""
+            body_html: review.body_html.clone() ?? ""
+            review_state: reviewer_state(review.state)
+            url: review.url.clone()
+        })
+    }
+    events.sort_by({ a, b => std.text.cmp(b.created_at, a.created_at) })
+    events.truncate(MAX_EVENTS)
+    events
+}
+
+/// The detail without the facts of a live read, which the caller adds.
+pub fn to_detail(node: RawDetail) -> client_github.ItemDetail {
+    let item = to_item(node.common)
+    let is_pr = item.kind == .Pr
+    let is_open = item.state is .Open | .Draft
+    client_github.ItemDetail {
+        item
+        body_html: node.body_html.clone()
+        reviewers: if is_pr { reviewers_of(node) } else { [] }
+        check_runs: if is_pr { checks_of(node.common) } else { [] }
+        events: events_of(node)
+        viewer_can_review: is_pr && is_open && !node.viewer_did_author
+        viewer_can_comment: node.viewer_can_react && !node.locked
+        changed_files: if is_pr { node.changed_files } else { .None }
+    }
+}

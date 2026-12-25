@@ -1,0 +1,117 @@
+namespace client_github.internal
+
+/// The fields of a pull request row, without the braces.
+priv const PR_FIELDS: str = r#"
+    "__typename": "PullRequest", "id": "PR_1", "number": 7, "title": "Add rows",
+    "url": "https://github.com/octo/app/pull/7", "state": "OPEN",
+    "createdAt": "2026-09-01T10:00:00Z", "updatedAt": "2026-09-02T10:00:00Z",
+    "repository": {"nameWithOwner": "octo/app"}, "author": {"login": "ann_emu", "name": ""},
+    "assignees": {"nodes": [null, {"login": "bob"}]},
+    "labels": {"nodes": [{"name": "ui", "color": "a2eeef"}]}, "comments": {"totalCount": 3},
+    "isDraft": true, "headRefName": "rows", "baseRefName": "main""#
+
+priv fn pr_row() -> str { "{$PR_FIELDS, ${r#""commits": {"nodes": [{"commit": {"statusCheckRollup": {"state": "ERROR"}}}]}"#}}" }
+
+priv const DETAIL_FIELDS: str = r#"
+    "bodyHTML": "<p>hi</p>", "viewerDidAuthor": false, "viewerCanReact": true,
+    "locked": false, "changedFiles": 4, "reviewDecision": "APPROVED",
+    "latestReviews": {"nodes": [{"author": {"login": "Carl"}, "state": "COMMENTED"}, {"author": {"login": "dee"}, "state": "APPROVED"}]},
+    "latestOpinionatedReviews": {"nodes": [{"author": {"login": "carl"}, "state": "CHANGES_REQUESTED"}]},
+    "reviewRequests": {"nodes": [{"requestedReviewer": {"__typename": "Team", "combinedSlug": "octo/core", "name": "Core"}}, {"requestedReviewer": {"__typename": "Bot", "login": "robot"}}]},
+    "commits": {"nodes": [{"commit": {"statusCheckRollup": {"state": "PENDING", "contexts": {"nodes": [
+        {"__typename": "CheckRun", "name": "build", "status": "COMPLETED", "conclusion": "TIMED_OUT", "detailsUrl": "https://ci/1"},
+        {"__typename": "CheckRun", "name": "lint", "status": "IN_PROGRESS", "conclusion": null, "detailsUrl": null},
+        {"__typename": "StatusContext", "context": "legacy", "state": "SUCCESS", "targetUrl": null}
+    ]}}}}]},
+    "commentEvents": {"nodes": [{"author": null, "createdAt": "2026-09-03T00:00:00Z", "bodyHTML": "c", "url": "https://c"}]},
+    "reviews": {"nodes": [
+        {"author": {"login": "dee"}, "state": "APPROVED", "createdAt": "2026-09-01T00:00:00Z", "submittedAt": "2026-09-04T00:00:00Z", "bodyHTML": "", "body": "", "url": "https://r"},
+        {"author": {"login": "carl"}, "state": "COMMENTED", "createdAt": "2026-09-05T00:00:00Z", "body": "  "},
+        {"author": {"login": "eve"}, "state": "PENDING", "createdAt": "2026-09-06T00:00:00Z", "body": "draft"}
+    ]}"#
+
+priv fn pr_detail() -> client_github.ItemDetail fails { std.json.Bad } {
+    to_detail(std.json.decode<RawDetail>("{$PR_FIELDS, $DETAIL_FIELDS}")?)
+}
+
+test "section rows merge extras and drop null nodes" {
+    let extra = r#"{"id": "PR_1", "reviewDecision": "CHANGES_REQUESTED", "additions": 5, "deletions": 1}"#
+    let nodes: Vec<RawJson> = [RawJson { text: pr_row() }, RawJson { text: "null" }, RawJson { text: "{}" }]
+    let items = section_items(nodes, extras([RawJson { text: extra }]))
+    assert items.len() == 1
+    assert items[0].state == .Draft
+    assert items[0].checks == .Some(.Failure)
+    assert items[0].review_decision == .Some(.ChangesRequested)
+    assert items[0].additions == .Some(5)
+}
+
+test "mapped item owns fields from borrowed source" {
+    let raw = std.json.decode<RawCommon>(pr_row())?
+    let item = to_item(raw)
+    raw.title = "Changed title"
+    raw.url = "changed-url"
+    raw.labels = .Some(Nodes { nodes: [.Some(client_github.Label { name: "changed-label", color: "" })] })
+    assert item.title == "Add rows"
+    assert item.url == "https://github.com/octo/app/pull/7"
+    assert item.labels[0].name == "ui"
+    assert to_item(raw).labels[0].name == "changed-label"
+}
+
+test "detail maps reviewers" {
+    let got: Vec<(str, client_github.ReviewerState)> = [(reviewer.user.login.clone(), reviewer.state) for reviewer in pr_detail()?.reviewers]
+    assert got == [("carl", .ChangesRequested), ("dee", .Approved), ("octo/core", .Pending), ("robot", .Pending)]
+}
+
+test "detail maps checks and activity" {
+    let detail = pr_detail()?
+    assert detail.viewer_can_review
+    assert detail.viewer_can_comment
+    assert detail.changed_files == .Some(4)
+    let states: Vec<client_github.CheckRunState> = [check.state for check in detail.check_runs]
+    assert states == [.Failure, .Pending, .Success]
+    assert detail.events.len() == 2
+    assert detail.events[0].kind == .Review
+    assert detail.events[0].created_at == "2026-09-04T00:00:00Z"
+    assert detail.events[1].kind == .Comment
+}
+
+test "issues have no review fields" {
+    let node = r#"{"__typename": "Issue", "id": "I", "number": 1, "title": "t", "url": "u", "state": "OPEN", "createdAt": "a", "updatedAt": "b", "repository": {"nameWithOwner": "o/r"}, "author": null, "assignees": {"nodes": []}, "labels": {"nodes": []}, "comments": {"totalCount": 0}, "bodyHTML": "", "viewerCanReact": true, "locked": true, "changedFiles": 3}"#
+    let detail = to_detail(std.json.decode<RawDetail>(node)?)
+    assert !detail.viewer_can_review
+    assert !detail.viewer_can_comment
+    assert detail.reviewers.is_empty()
+    assert detail.changed_files == .None
+}
+
+priv fn run(status: str, conclusion: Option<str>) -> client_github.CheckRunState {
+    check_state(RawContext { typename: "CheckRun", name: "x", status: status.clone(), conclusion: conclusion.clone() })
+}
+
+test "check run conclusions" {
+    assert run("COMPLETED", .Some("STALE")) == .Neutral
+    assert run("COMPLETED", .Some("SKIPPED")) == .Skipped
+    assert run("COMPLETED", .None) == .Failure
+    assert run("QUEUED", .None) == .Pending
+}
+
+test "diff files default unknown status and empty patch" {
+    let raw = r#"{"filename": "b.rs", "previous_filename": "a.rs", "status": "weird", "patch": ""}"#
+    let file = to_diff_file(std.json.decode<RawPrFile>(raw)?)
+    assert file.status == .Modified
+    assert file.previous_path == .Some("a.rs")
+    assert file.patch == .None
+    assert file.additions == 0
+    assert file.deletions == 0
+    let removed = to_diff_file(std.json.decode<RawPrFile>(r#"{"filename": "c.rs", "status": "removed", "patch": "@@"}"#)?)
+    assert removed.status == .Removed
+    assert removed.patch == .Some("@@")
+}
+
+test "an approval of the viewer is found in any case" {
+    let detail = std.json.decode<RawDetail>("{$PR_FIELDS, $DETAIL_FIELDS}")?
+    assert !viewer_approved(detail, "CARL")
+    assert !viewer_approved(detail, "dee")
+    detail.viewer_latest_review = .Some(RawReview { author: .Some(RawActor { login: "Dee" }), state: "APPROVED" })
+    assert viewer_approved(detail, "dee")
+}

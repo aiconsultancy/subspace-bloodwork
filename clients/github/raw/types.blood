@@ -1,0 +1,196 @@
+/// GitHub's GraphQL and REST shapes. The other files of this folder turn them into the types of
+/// `client_github`.
+namespace client_github.internal
+
+/// The `nodes` of a GraphQL connection. A node that the account cannot see is `null`.
+@derive(std.Json)
+pub struct Nodes<T> {
+    pub nodes: Vec<Option<T>> = []
+}
+
+/// The nodes that are not `null`.
+pub fn Nodes.present<T: Clone>(nodes: Nodes<T>) -> Vec<T> {
+    let found: Vec<T> = []
+    for node in nodes.nodes {
+        if node is .Some(value) { found.push(value.clone()) }
+    }
+    found
+}
+
+/// As [[Nodes.present]], for a connection that can be missing.
+priv fn present<T: Clone>(nodes: Option<Nodes<T>>) -> Vec<T> {
+    match nodes {
+        .Some(connection) => connection.present(),
+        .None => [],
+    }
+}
+
+/// JSON that is read later, one value at a time.
+@derive(std.Json)
+@std.Json(transparent)
+pub struct RawJson {
+    @std.Json(raw: true)
+    pub text: str
+}
+
+@derive(std.Json)
+pub struct RawActor {
+    pub login: str
+    pub name: Option<str> = .None
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct RawRepository {
+    pub name_with_owner: str
+}
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct RawCount {
+    pub total_count: u32 = 0
+}
+
+@derive(std.Json)
+pub struct RawRollup {
+    pub state: Option<str> = .None
+    pub contexts: Option<Nodes<RawContext>> = .None
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct RawCommit {
+    pub status_check_rollup: Option<RawRollup> = .None
+}
+
+@derive(std.Json)
+pub struct RawCommitNode {
+    pub commit: RawCommit
+}
+
+/// A `CheckRun` has a name, a status, a conclusion and a details URL. A `StatusContext` has a
+/// context, a state and a target URL.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct RawContext {
+    @std.Json(rename: "__typename")
+    pub typename: str = ""
+    pub name: str = ""
+    pub status: str = ""
+    pub conclusion: Option<str> = .None
+    pub details_url: Option<str> = .None
+    pub context: str = ""
+    pub state: str = ""
+    pub target_url: Option<str> = .None
+}
+
+/// The fields of each row, and those of a pull request row.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct RawCommon {
+    @std.Json(rename: "__typename")
+    pub typename: str
+    pub id: str
+    pub number: u32
+    pub title: str
+    pub url: str
+    pub state: str
+    pub created_at: str
+    pub updated_at: str
+    pub repository: RawRepository
+    pub author: Option<RawActor> = .None
+    pub assignees: Nodes<RawActor> = Nodes {}
+    pub labels: Option<Nodes<client_github.Label>> = .None
+    pub comments: RawCount = RawCount {}
+    pub is_draft: Option<bool> = .None
+    pub additions: Option<u32> = .None
+    pub deletions: Option<u32> = .None
+    pub head_ref_name: Option<str> = .None
+    pub base_ref_name: Option<str> = .None
+    pub review_decision: Option<str> = .None
+    pub commits: Option<Nodes<RawCommitNode>> = .None
+}
+
+/// What the extra pull request searches add to a row, by node ID.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct RawExtra {
+    pub id: str
+    pub review_decision: Option<str> = .None
+    pub additions: Option<u32> = .None
+    pub deletions: Option<u32> = .None
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct RawReview {
+    pub author: Option<RawActor> = .None
+    pub state: str
+    pub created_at: Option<str> = .None
+    pub submitted_at: Option<str> = .None
+    @std.Json(rename: "bodyHTML")
+    pub body_html: Option<str> = .None
+    pub body: Option<str> = .None
+    pub url: Option<str> = .None
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct RawComment {
+    pub author: Option<RawActor> = .None
+    pub created_at: str
+    @std.Json(rename: "bodyHTML")
+    pub body_html: str
+    pub url: str
+}
+
+/// A `User`, `Bot` or `Mannequin` has a login. A `Team` has a slug and a name.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct RawRequested {
+    @std.Json(rename: "__typename")
+    pub typename: str = ""
+    pub login: str = ""
+    pub name: Option<str> = .None
+    pub combined_slug: str = ""
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct RawRequest {
+    pub requested_reviewer: Option<RawRequested> = .None
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct RawDetail {
+    @std.Json(flatten: true)
+    pub common: RawCommon
+    @std.Json(rename: "bodyHTML")
+    pub body_html: str
+    pub viewer_did_author: bool = false
+    pub viewer_can_react: bool = false
+    pub locked: bool = false
+    pub changed_files: Option<u32> = .None
+    pub head_ref_oid: Option<str> = .None
+    pub mergeable: Option<str> = .None
+    pub merge_state_status: Option<str> = .None
+    pub is_merge_queue_enabled: bool = false
+    pub comment_events: Option<Nodes<RawComment>> = .None
+    pub latest_reviews: Option<Nodes<RawReview>> = .None
+    pub latest_opinionated_reviews: Option<Nodes<RawReview>> = .None
+    pub viewer_latest_review: Option<RawReview> = .None
+    pub review_requests: Option<Nodes<RawRequest>> = .None
+    pub reviews: Option<Nodes<RawReview>> = .None
+}
+
+/// A file of the pulls files API.
+@derive(std.Json)
+pub struct RawPrFile {
+    pub filename: str
+    pub previous_filename: Option<str> = .None
+    pub status: str
+    pub additions: Option<u32> = .None
+    pub deletions: Option<u32> = .None
+    pub patch: Option<str> = .None
+}

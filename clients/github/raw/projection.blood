@@ -1,0 +1,113 @@
+namespace client_github.internal
+
+pub fn to_user(actor: RawActor) -> client_github.User {
+    client_github.User { login: actor.login.clone(), name: actor.name.clone().filter({ name => !name.is_empty() }) }
+}
+
+priv fn to_author(actor: Option<RawActor>) -> Option<client_github.User> {
+    match actor {
+        .Some(author) => .Some(to_user(author)),
+        .None => .None,
+    }
+}
+
+priv fn pr_state(state: str, draft: bool) -> client_github.PrState {
+    match state {
+        "MERGED" => .Merged,
+        "CLOSED" => .Closed,
+        _ => if draft { .Draft } else { .Open },
+    }
+}
+
+/// The checks of the latest commit.
+priv fn last_rollup(node: RawCommon) -> Option<RawRollup> {
+    let .Some(commits) = node.commits else { return .None }
+    if commits.nodes.is_empty() { return .None }
+    let .Some(last) = commits.nodes[commits.nodes.len() - 1] else { return .None }
+    last.commit.status_check_rollup.clone()
+}
+
+priv fn review_decision(value: Option<str>) -> Option<client_github.ReviewDecision> {
+    match value.clone() ?? "" {
+        "APPROVED" => .Some(.Approved),
+        "CHANGES_REQUESTED" => .Some(.ChangesRequested),
+        "REVIEW_REQUIRED" => .Some(.ReviewRequired),
+        _ => .None,
+    }
+}
+
+priv fn rollup_state(state: str) -> Option<client_github.CheckState> {
+    match state {
+        "SUCCESS" => .Some(.Success),
+        "FAILURE" | "ERROR" => .Some(.Failure),
+        "PENDING" | "EXPECTED" => .Some(.Pending),
+        _ => .None,
+    }
+}
+
+/// The row of an issue or pull request. An issue has none of the pull request fields.
+pub fn to_item(node: RawCommon) -> client_github.Item {
+    let is_pr = node.typename == "PullRequest"
+    let repo = node.repository.name_with_owner.clone()
+    let item = client_github.Item {
+        id: node.id.clone()
+        key: "$repo#${node.number}"
+        kind: if is_pr { .Pr } else { .Issue }
+        repo
+        number: node.number
+        title: node.title.clone()
+        url: node.url.clone()
+        state: if is_pr { pr_state(node.state, node.is_draft ?? false) } else if node.state == "OPEN" { .Open } else { .Closed }
+        author: to_author(node.author)
+        assignees: [to_user(actor) for actor in node.assignees.present()]
+        labels: present(node.labels)
+        comments: node.comments.total_count
+        created_at: node.created_at.clone()
+        updated_at: node.updated_at.clone()
+    }
+    if !is_pr { return item }
+    client_github.Item {
+        review_decision: review_decision(node.review_decision)
+        checks: last_rollup(node).and_then({ move rollup => rollup_state(rollup.state ?? "") })
+        additions: node.additions
+        deletions: node.deletions
+        head_ref: node.head_ref_name.clone()
+        base_ref: node.base_ref_name.clone()
+        ..item
+    }
+}
+
+/// The rows of a section. A node that is `null` or lacks a field of a row is left out.
+pub fn section_items(nodes: [RawJson], extras: [RawExtra]) -> Vec<client_github.Item> {
+    let items: Vec<client_github.Item> = []
+    for text in nodes {
+        let node = std.json.decode<RawCommon>(text.text) ?? continue
+        for extra in extras {
+            if extra.id != node.id { continue }
+            if extra.review_decision.is_some() { node.review_decision = extra.review_decision.clone() }
+            if extra.additions.is_some() { node.additions = extra.additions }
+            if extra.deletions.is_some() { node.deletions = extra.deletions }
+        }
+        items.push(to_item(node))
+    }
+    items
+}
+
+pub fn extras(nodes: [RawJson]) -> Vec<RawExtra> {
+    let extras: Vec<RawExtra> = []
+    for text in nodes { extras.push(std.json.decode<RawExtra>(text.text) ?? continue) }
+    extras
+}
+
+pub fn to_diff_file(move raw: RawPrFile) -> client_github.DiffFile {
+    let RawPrFile { filename, previous_filename, status, additions, deletions, patch } = move raw
+    client_github.DiffFile {
+        path: filename
+        previous_path: previous_filename
+        // A status that GitHub adds later.
+        status: std.json.decode<client_github.FileStatus>(std.json.encode(status)) ?? .Modified
+        additions: additions ?? 0
+        deletions: deletions ?? 0
+        patch: patch.filter({ text => !text.is_empty() })
+    }
+}

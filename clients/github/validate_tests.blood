@@ -1,0 +1,45 @@
+namespace client_github
+
+priv fn refuses_key(key: str) -> bool { (try ItemRef.parse(key)) is .Err(_) }
+
+test "keys and repos" {
+    let item = ItemRef.parse("octo-org/app.rs#12")?
+    assert "${item.repo}" == "octo-org/app.rs"
+    assert item.number == 12
+    let refused: Vec<str> = [
+        "octo/app", "octo/app#0", "octo/app#-1", "octo/app#1000000000", "octo/a/b#1", "/app#1", "octo/app#12345678901",
+    ]
+    for bad in refused { std.test.assert_eq(bad, refuses_key(bad), true) }
+    assert (try Repo.parse("o/r x")) is .Err(_)
+}
+
+test "logins and sections" {
+    check_login("Alex-J-Example_emu")?
+    assert (try check_login("-ann")) is .Err(_)
+    assert (try check_login("a".repeat(40))) is .Err(_)
+    assert SectionDef.find("review")?.title == "Review requested"
+    assert (try SectionDef.find("nope")) is .Err(_)
+    assert check_logins("add", ["a", "b", "a"])? == ["a", "b"]
+    let many: Vec<str> = Vec.filled(11, "a")
+    assert (try check_logins("add", many)) is .Err(_)
+    assert (try check_logins("add", ["bad login"])) is .Err(_)
+}
+
+test "bodies" {
+    check_review_body(.Approve, "")?
+    assert (try check_review_body(.RequestChanges, "  ")) is .Err(_)
+    assert (try check_body("x".repeat(64 * 1024 + 1), false)) is .Err(_)
+}
+
+test "shas and paths" {
+    check_sha("a".repeat(40))?
+    assert (try check_sha("A".repeat(40))) is .Err(_)
+    check_path("src/main.rs")?
+    let refused: Vec<str> = ["", "/etc", "a//b", "a/../b", "./a", "a\\b", "a\nb"]
+    for bad in refused { std.test.assert_eq(bad, (try check_path(bad)) is .Err(_), true) }
+}
+
+test "a refused input is a 400 that names the field" {
+    let refused = try check_logins("remove", ["-"])
+    assert refused is .Err(error) && error == Error.invalid("remove contains an invalid login.")
+}

@@ -1,0 +1,372 @@
+namespace client_github
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum ItemKind {
+    Pr
+    Issue
+}
+
+@derive(Eq, std.Json)
+pub struct User {
+    pub login: str
+    pub name: Option<str> = .None
+}
+
+@derive(Eq, std.Json)
+pub struct Label {
+    pub name: str
+    /// Hex without `#`.
+    pub color: str
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum PrState {
+    Open
+    Draft
+    Merged
+    Closed
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum ReviewDecision {
+    Approved
+    ChangesRequested
+    ReviewRequired
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum CheckState {
+    Success
+    Failure
+    Pending
+}
+
+/// One row of a section.
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Item {
+    /// The GraphQL node ID, which writes use.
+    pub id: str
+    /// `owner/name#number`.
+    pub key: str
+    pub kind: ItemKind
+    /// `owner/name`.
+    pub repo: str
+    pub number: u32
+    pub title: str
+    pub url: str
+    /// An issue is only `Open` or `Closed`.
+    pub state: PrState
+    pub author: Option<User> = .None
+    pub assignees: Vec<User>
+    pub labels: Vec<Label>
+    pub comments: u32
+    pub created_at: str
+    pub updated_at: str
+    /// This and the fields below are `.None` for an issue.
+    pub review_decision: Option<ReviewDecision> = .None
+    /// `.None` when there are no checks.
+    pub checks: Option<CheckState> = .None
+    pub additions: Option<u32> = .None
+    pub deletions: Option<u32> = .None
+    pub head_ref: Option<str> = .None
+    pub base_ref: Option<str> = .None
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum CheckRunState {
+    Success
+    Failure
+    Pending
+    Neutral
+    Skipped
+    Cancelled
+}
+
+@derive(Eq, std.Json)
+pub struct Check {
+    pub name: str
+    pub state: CheckRunState
+    pub url: Option<str> = .None
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum ReviewerState {
+    Approved
+    ChangesRequested
+    Commented
+    Pending
+    Dismissed
+}
+
+@derive(Eq, std.Json)
+pub struct Reviewer {
+    pub user: User
+    pub state: ReviewerState
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum EventKind {
+    Comment
+    Review
+}
+
+/// One comment or review.
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Event {
+    pub kind: EventKind
+    pub author: Option<User> = .None
+    pub created_at: str
+    /// GitHub's `bodyHTML`. Sanitize it before display.
+    pub body_html: str
+    pub review_state: Option<ReviewerState> = .None
+    pub url: Option<str> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum MergeMethod {
+    Merge
+    Squash
+    Rebase
+}
+
+/// The head commit and merge method that the viewer saw.
+@derive(Eq)
+pub struct MergeTarget {
+    pub head_sha: str
+    pub base_ref: str
+    pub method: MergeMethod
+}
+
+/// An issue or pull request with its reviews, checks and comments.
+@derive(Eq)
+pub struct ItemDetail {
+    pub item: Item
+    pub body_html: str
+    /// The latest state of each reviewer, and requested reviewers as `Pending`. Empty for an issue.
+    pub reviewers: Vec<Reviewer>
+    /// Of the latest commit. Empty for an issue.
+    pub check_runs: Vec<Check>
+    /// Comments and reviews, newest first, at most 100.
+    pub events: Vec<Event>
+    pub viewer_can_review: bool
+    pub viewer_can_comment: bool
+    pub changed_files: Option<u32> = .None
+    /// Set only by a live read of GitHub with the account of the viewer. JSON never carries it.
+    pub merge_target: Option<MergeTarget> = .None
+    /// As `merge_target`: JSON never carries it.
+    pub viewer_approved: bool = false
+}
+
+/// [[ItemDetail]] without the facts that only a live read may set.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct SavedDetail {
+    @std.Json(flatten: true)
+    item: Item
+    body_html: str
+    reviewers: Vec<Reviewer>
+    check_runs: Vec<Check>
+    events: Vec<Event>
+    viewer_can_review: bool
+    viewer_can_comment: bool
+    changed_files: Option<u32> = .None
+}
+
+priv fn to_saved(detail: ItemDetail) -> SavedDetail {
+    SavedDetail {
+        item: detail.item.clone()
+        body_html: detail.body_html.clone()
+        reviewers: detail.reviewers.clone()
+        check_runs: detail.check_runs.clone()
+        events: detail.events.clone()
+        viewer_can_review: detail.viewer_can_review
+        viewer_can_comment: detail.viewer_can_comment
+        changed_files: detail.changed_files
+    }
+}
+
+priv fn from_saved(move saved: SavedDetail) -> ItemDetail {
+    let SavedDetail { item, body_html, reviewers, check_runs, events, viewer_can_review, viewer_can_comment, changed_files } = move saved
+    ItemDetail { item, body_html, reviewers, check_runs, events, viewer_can_review, viewer_can_comment, changed_files }
+}
+
+impl std.Json for ItemDetail {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { std.Json.to_json(to_saved(x), mut out, mut at) }
+
+    fn from_json(bytes: [u8], mut at: u64) -> ItemDetail fails { std.json.Bad } {
+        from_saved(std.Json.from_json<SavedDetail>(bytes, mut at)?)
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> ItemDetail fails { std.json.Bad } {
+        from_saved(std.Json.from_json_at<SavedDetail>(bytes, mut at, depth)?)
+    }
+
+    fn absent() -> ItemDetail fails { std.json.Bad } { from_saved(std.Json.absent<SavedDetail>()?) }
+}
+
+/// Up to 50 items, most recently updated first.
+@derive(Eq, std.Json)
+pub struct SectionResponse {
+    pub account: str
+    pub section: str
+    /// GitHub's count, which can be more than the number of items.
+    pub total: u32
+    pub items: Vec<Item>
+}
+
+/// A repository, with the names of GitHub's REST JSON.
+@derive(Eq, std.Json)
+pub struct Repository {
+    /// `owner/name`.
+    pub full_name: str
+    pub description: Option<str> = .None
+    pub private: bool = false
+    pub archived: bool = false
+}
+
+/// The people who can be assigned, at most 100.
+@derive(Eq, std.Json)
+pub struct AssignableResponse {
+    pub users: Vec<User>
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "SCREAMING_SNAKE_CASE")
+pub enum ReviewEvent {
+    Approve
+    RequestChanges
+    Comment
+}
+
+/// GitHub's GraphQL `PullRequestReviewEvent`.
+pub fn ReviewEvent.name(event: ReviewEvent) -> str {
+    match event {
+        .Approve => "APPROVE",
+        .RequestChanges => "REQUEST_CHANGES",
+        .Comment => "COMMENT",
+    }
+}
+
+/// The status of a file as the pulls files API reports it.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum FileStatus {
+    Added
+    Removed
+    Modified
+    Renamed
+    Copied
+    Changed
+    Unchanged
+}
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct DiffFile {
+    /// The path in the head commit. For a removed file, the path that was removed.
+    pub path: str
+    /// Of a renamed or copied file.
+    pub previous_path: Option<str> = .None
+    pub status: FileStatus
+    pub additions: u32
+    pub deletions: u32
+    /// Unified hunks without file headers. `.None` when GitHub leaves them out, for a binary or a
+    /// large file.
+    pub patch: Option<str> = .None
+}
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct DiffResponse {
+    pub repo: str
+    pub number: u32
+    /// The merge base: the old side of every patch.
+    pub base_sha: str
+    pub head_sha: str
+    /// The number of changed files on GitHub.
+    pub total: u32
+    /// At most 3,000, GitHub's limit.
+    pub files: Vec<DiffFile>
+}
+
+/// The text of one file, at most 1 MB.
+@derive(Eq, std.Json)
+pub struct FileResponse {
+    pub text: str
+}
+
+/// The bytes of one image, at most 10 MB.
+@derive(Eq)
+pub struct Image {
+    pub content_type: str
+    pub bytes: Vec<u8>
+}
+
+/// The image `Content-Type` of a repository path, by its extension.
+pub fn image_type(path: str) -> Option<str> {
+    let extension = path.rsplit_once(".") ?? return .None
+    match extension.after.ascii_lower_str() {
+        "png" => .Some("image/png"),
+        "jpg" | "jpeg" => .Some("image/jpeg"),
+        "gif" => .Some("image/gif"),
+        "webp" => .Some("image/webp"),
+        "avif" => .Some("image/avif"),
+        "bmp" => .Some("image/bmp"),
+        "ico" => .Some("image/x-icon"),
+        "svg" => .Some("image/svg+xml"),
+        _ => .None,
+    }
+}
+
+/// A login without the enterprise shortcode that ends an EMU login.
+pub fn short_login(login: str) -> str {
+    let parts = login.rsplit_once("_") ?? return login.clone()
+    if is_shortcode(parts.after) { parts.before.clone() } else { login.clone() }
+}
+
+/// Whether `code` can be the part after the last `_` of an EMU login.
+priv fn is_shortcode(code: str) -> bool { !code.is_empty() && all_bytes(code, { b => std.text.is_ascii_alnum(b) }) }
+
+/// The name, else the short login.
+pub fn User.display_name(user: User) -> str {
+    let name = core.text.trim(user.name.clone() ?? "")
+    if name.is_empty() { short_login(user.login) } else { name }
+}
+
+/// One open pull request, with the repository as GitHub spells it.
+@derive(Eq, std.Json)
+pub struct OpenPr {
+    pub repo: str
+    pub number: u32
+    pub url: str
+    pub draft: bool
+}
+
+/// Open pull requests by the lower-case name of their repository.
+@derive(Eq)
+pub struct OpenPullRequests {
+    pub by_repo: std.BTreeMap<str, Vec<OpenPr>> = std.BTreeMap.new()
+    /// GitHub has more than these.
+    pub truncated: bool = false
+}
+
+pub fn OpenPullRequests.insert(mut open: OpenPullRequests, move pr: OpenPr) {
+    let repo = pr.repo.lower()
+    let known = open.by_repo.remove(repo) ?? []
+    if !known.any({ other => other.number == pr.number }) { known.push(pr) }
+    open.by_repo.insert(repo, known)
+}
+
+/// The open pull requests of `repo`, in any case.
+pub fn OpenPullRequests.repo(open: OpenPullRequests, repo: str) -> Vec<OpenPr> {
+    open.by_repo.get_cloned(repo.lower()) ?? []
+}
