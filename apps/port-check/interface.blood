@@ -1,0 +1,206 @@
+/// The interface rules: who builds switches and icon buttons, what the host may know about a Space,
+/// and which artwork and views stay with their owner.
+///
+/// Port of the interface rules in `scripts/architecture_source.py` and
+/// `scripts/icon_button_source.py` of the Rust workspace, for Blood's `ui`. They read names and
+/// brackets, not types: a control that a file assembles across functions is not seen.
+namespace port_check
+
+/// The package whose shared controls every other package uses.
+const CONTROLS: str = "board-kit/dashboard"
+
+/// Each break of the interface rules in `packages`, which are all packages of the repository.
+pub fn interface_problems(packages: [Package]) -> Vec<str> {
+    let problems: Vec<str> = []
+    let ids = space_ids(packages)
+    let owned = space_artwork(packages)
+    for package in packages {
+        let .Some(place) = Place.of(package.folder) else { continue }
+        for file in package.files {
+            let code = Code.read(file.text)
+            if place.layer == .BoardKit { add_search_view_problems(file.path, code, mut problems) }
+            if file.is_test() { continue }
+            if package.folder != CONTROLS {
+                add_switch_problems(file.path, code, mut problems)
+                add_icon_button_problems(file.path, code, mut problems)
+            }
+            if place.layer == .Host { add_space_id_problems(file.path, code, ids, mut problems) }
+        }
+        if place.layer == .Host { add_artwork_problems(package, owned, mut problems) }
+    }
+    problems
+}
+
+/// The view calls that make a node a switch. `dashboard.toggle_row` uses them for every package.
+const SWITCH_CALLS: [str; 4] = ["toggle", "toggle_on", "toggle_styled", "toggle_on_styled"]
+
+priv fn add_switch_problems(path: str, code: Code, mut out: Vec<str>) {
+    for i in 0..code.len() {
+        if !code.is_after_dot(i) { continue }
+        let name = code.name(i)
+        let from_kit = (name == "switch" || name == "switch_compact") && code.name(i - 1) == "kit"
+        let from_view = is_one_of(name, SWITCH_CALLS) && code.name(i - 1) == "v"
+        if from_kit || from_view || name == "describe_switch" {
+            out.push("$path:${code.line(i)}: builds a switch; use dashboard.toggle_row")
+        }
+    }
+}
+
+/// Calls that draw only an icon.
+const ICON_CALLS: [str; 5] = ["draw_icon", "icon", "icon_styled", "system_symbol", "system_symbol_styled"]
+
+/// Calls that make a button from a label.
+const BUTTON_CALLS: [str; 4] = ["button", "button_styled", "button_box", "press"]
+
+/// Characters that stand for an icon in a label.
+const GLYPHS: str = "×✕✖✓✔☑☐⋯›»←→↑↓⌄⌃＋−⟳⚙"
+
+/// Finds an icon button made without `dashboard.icon_button`: the one in `ui.kit`, a label that draws
+/// an icon with a character, a `press` that holds only an icon, and an icon that takes clicks.
+priv fn add_icon_button_problems(path: str, code: Code, mut out: Vec<str>) {
+    for i in 0..code.len() {
+        let name = code.name(i)
+        let found = if name == "icon_button" {
+            code.is_after_dot(i) && code.name(i - 1) == "kit"
+        } else if name == "on_click" {
+            code.is_after_dot(i) && i >= 2 && code.ends_with_icon(i - 2)
+        } else if is_one_of(name, BUTTON_CALLS) && code.is_mark(i + 1, '(') {
+            let close = code.partner(i + 1)
+            code.has_glyph(i + 1, close) || (name == "press" && code.is_mark(close + 1, '{') && code.is_lone_icon(close + 1))
+        } else {
+            false
+        }
+        if found { out.push("$path:${code.line(i)}: builds an icon button; use dashboard.icon_button") }
+    }
+}
+
+/// Whether a text between `from` and `to` has a character that stands for an icon. A `…` at the end
+/// of words names a command that opens a dialog, so only a lone one counts.
+priv fn Code.has_glyph(code: Code, from: u64, to: u64) -> bool {
+    for i in from..to {
+        let .Some(text) = code.text(i) else { continue }
+        if text.trim() == "…" { return true }
+        for c in code_points(text) {
+            for glyph in code_points(GLYPHS) { if c == glyph { return true } }
+        }
+    }
+    false
+}
+
+/// Whether the statement that ends at `end` draws one icon: a call, or a block that holds only one.
+priv fn Code.ends_with_icon(code: Code, end: u64) -> bool {
+    let open = code.partner(end)
+    if code.is_mark(end, ')') { return open > 0 && is_one_of(code.name(open - 1), ICON_CALLS) }
+    code.is_mark(end, '}') && code.is_lone_icon(open)
+}
+
+/// Whether the block that opens at `open` holds one call, which draws an icon.
+priv fn Code.is_lone_icon(code: Code, open: u64) -> bool {
+    let close = code.partner(open)
+    let at = open + 1
+    // The parameters of a closure: `mut v =>`.
+    let start = at
+    while code.name(start) != "" { start += 1 }
+    if code.is_mark(start, '=') && code.is_mark(start + 1, '>') { at = start + 2 }
+    while code.name(at) != "" { at += 1 }
+    is_one_of(code.name(at - 1), ICON_CALLS) && code.is_mark(at, '(') && code.partner(at) + 1 == close
+}
+
+/// Spaces of the Subspace App, which the framework must not name.
+const APP_SPACES: [str; 3] = ["actions", "github", "github-copilot-agents"]
+
+priv fn space_ids(packages: [Package]) -> Vec<str> {
+    let ids: Vec<str> = [id.clone() for id in APP_SPACES]
+    for package in packages {
+        let .Some(place) = Place.of(package.folder) else { continue }
+        if place.space is .Some(id) && !ids.contains(id) { ids.push(id.clone()) }
+    }
+    ids
+}
+
+/// Finds host code that treats one Space differently by its id: a comparison, or a match arm.
+priv fn add_space_id_problems(path: str, code: Code, ids: [str], mut out: Vec<str>) {
+    for i in 0..code.len() {
+        let .Some(text) = code.text(i) else { continue }
+        if !is_one_of(text, ids) { continue }
+        let before = i >= 2 && code.is_mark(i - 1, '=') && (code.is_mark(i - 2, '=') || code.is_mark(i - 2, '!'))
+        let after = (code.is_mark(i + 1, '=') && (code.is_mark(i + 2, '=') || code.is_mark(i + 2, '>'))) || (code.is_mark(i + 1, '!') && code.is_mark(i + 2, '='))
+        let pattern = i >= 1 && (code.name(i - 1) == "is" || code.is_mark(i - 1, '|')) || code.is_mark(i + 1, '|')
+        if before || after || pattern {
+            out.push("$path:${code.line(i)}: tests for the Space $text by id; let the Space declare what differs")
+        }
+    }
+}
+
+/// Names of the search view, which `host/search-ui` owns.
+const SEARCH_VIEW_NAMES: [str; 3] = ["SearchView", "SearchViewEvent", "search_view"]
+
+priv fn add_search_view_problems(path: str, code: Code, mut out: Vec<str>) {
+    if path.contains("/search_view/") || path.contains("/search_view.") || path.contains("/search_view_tests.") {
+        out.push("$path: the search view belongs in host/search-ui")
+    }
+    for i in 0..code.len() {
+        if is_one_of(code.name(i), SEARCH_VIEW_NAMES) {
+            out.push("$path:${code.line(i)}: ${code.name(i)} belongs in host/search-ui")
+        }
+    }
+}
+
+/// One drawing: an image file, or SVG text in source. Blood cannot include a file, so a package can
+/// hold its artwork as text.
+priv struct Artwork {
+    /// Where it is: a path, with the line for text in source.
+    place: str
+    /// The file name; empty for text in source.
+    name: str
+    content: Vec<u8>
+}
+
+/// What two copies of a drawing have in common. White space and escapes of SVG text do not count, so
+/// a file and a constant with the same drawing are equal.
+priv fn artwork_content(bytes: [u8]) -> Vec<u8> {
+    if std.bytes.find(bytes, 0, bytes.len, b"<svg") == bytes.len { return bytes.to_vec() }
+    let content: Vec<u8> = []
+    for b in bytes { if !std.text.is_ascii_space(b) && b != '\\' { content.push(b) } }
+    content
+}
+
+priv fn artwork_of(package: Package) -> Vec<Artwork> {
+    let found: Vec<Artwork> = []
+    for image in package.images {
+        let name = std.path.file_name(image.path) ?? ""
+        found.push(Artwork { place: image.path.clone(), name, content: artwork_content(image.bytes) })
+    }
+    for file in package.files {
+        if file.is_test() { continue }
+        let code = Code.read(file.text)
+        for i in 0..code.len() {
+            let .Some(text) = code.text(i) else { continue }
+            if !text.contains("<svg") { continue }
+            found.push(Artwork { place: "${file.path}:${code.line(i)}", name: "", content: artwork_content(std.bytes.of_str(text)) })
+        }
+    }
+    found
+}
+
+priv fn space_artwork(packages: [Package]) -> Vec<Artwork> {
+    let owned: Vec<Artwork> = []
+    for package in packages {
+        let .Some(place) = Place.of(package.folder) else { continue }
+        if place.layer == .Spaces { for art in artwork_of(package) { owned.push(art.clone()) } }
+    }
+    owned
+}
+
+/// Finds artwork in a host package that a Space owns, by file name or by content.
+priv fn add_artwork_problems(package: Package, owned: [Artwork], mut out: Vec<str>) {
+    if owned.len == 0 { return }
+    for art in artwork_of(package) {
+        for original in owned {
+            if (art.name != "" && art.name == original.name) || art.content == original.content {
+                out.push("${art.place}: copies artwork of a Space, ${original.place}")
+                break
+            }
+        }
+    }
+}

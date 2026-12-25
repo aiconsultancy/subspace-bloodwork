@@ -32,3 +32,18 @@ test "a use of a package is told from a local variable" {
     assert first_use(words("fn f() { page.web.fetch() } // web.Client"), "web") == .None
     assert first_use(words("let web = web.fetch()"), "web") == .None
 }
+
+test "code keeps names, strings and brackets in order" {
+    let code = Code.read("v.row(\"a$${b}c\") { x == r\"d\" } // e")
+    assert code.name(1) == "row" && code.is_after_dot(1) && !code.is_after_dot(0)
+    assert code.is_mark(2, '(') && code.is_mark(code.partner(2), ')')
+    assert code.name(3) == "b" && code.text(4) == .Some("ac")
+    let open = code.partner(2) + 1
+    assert code.is_mark(open, '{') && code.is_mark(code.partner(open), '}')
+    assert code.is_mark(open + 2, '=') && code.is_mark(open + 3, '=') && code.text(open + 4) == .Some("d")
+    assert code.len() == code.partner(open) + 1 && code.name(code.len()) == ""
+}
+
+test "an escape in a string is one character" {
+    assert code_points("a\\u{d7}\\u{2026}b") == [97, 215, 8230, 98]
+}
