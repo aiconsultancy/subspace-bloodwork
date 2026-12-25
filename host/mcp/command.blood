@@ -25,7 +25,7 @@ pub fn run_command(command: McpCommand, args: [str]) -> u8
     }
     let options = match parsed {
         .Help { page } => {
-            let _ = try std.sys.Stdio.write_out(page)
+            std.sys.Stdio.write_out(page) catch { error => return failed("Cannot print the help: ${error.kind.message()}", 1) }
             return 0
         },
         .Serve { options } => options.clone(),
@@ -60,7 +60,7 @@ priv fn serve_until_interrupt(server: ToolServer, options: HttpOptions) -> u8
         },
         .Err(error) => failed("$error", 1),
     }
-    let _ = try std.sys.Signals.close(move signals)
+    std.sys.Signals.close(move signals) catch { error => return failed("Cannot stop watching for Ctrl+C: ${error.kind.message()}", 1) }
     code
 }
 

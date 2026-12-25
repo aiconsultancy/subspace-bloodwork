@@ -5,14 +5,14 @@ namespace mcp_server
 @derive(Eq)
 pub enum BindError {
     AddressInUse { address: std.sys.SocketAddr }
-    Other { address: std.sys.SocketAddr, reason: str }
+    Io { address: std.sys.SocketAddr, error: std.sys.IoError }
 }
 
 impl std.Show for BindError {
     fn show(e: Self, mut out: str) {
         match e {
             .AddressInUse { address } => out.push("Cannot listen on ${address.text()}: the address is in use"),
-            .Other { address, reason } => out.push("Cannot listen on ${address.text()}: $reason"),
+            .Io { address, error } => out.push("Cannot listen on ${address.text()}: ${error.kind.message()}"),
         }
     }
 }
@@ -53,7 +53,7 @@ priv fn bind_error(address: std.sys.SocketAddr, error: std.sys.IoError) -> BindE
     if error.kind == (std.sys.IoKind.Other { code: std.os.EADDRINUSE }) {
         .AddressInUse { address }
     } else {
-        .Other { address, reason: error.kind.message() }
+        .Io { address, error: error.clone() }
     }
 }
 

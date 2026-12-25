@@ -152,7 +152,7 @@ priv fn exchange(
         for header in relay_headers(message, revision) { request = request.with_header(header.0, header.1)? }
         request.with_bearer(attach.token.expose())?
     } catch {
-        _ => return .Lost { reason: "the request cannot be sent" },
+        error => return .Lost { reason: "the request cannot be sent: $error" },
     }
     let dialed: Option<std.os.Fd> = try std.sys.Net.connect(address, .Some(std.os.Timespec { sec: 5, nsec: 0 }))
     let .Some(socket) = move dialed else { return .Lost { reason: "nothing answers there" } }
