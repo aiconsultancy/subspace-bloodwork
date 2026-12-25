@@ -40,20 +40,36 @@ test "Rust test names come from each test attribute" {
     assert names == ["plain", "with_runtime", "drawn", "kit"]
 }
 
-test "packages are read one level below each layer" {
+test "every package is read with its own files" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("repo/services/web/inner")?
         std.sys.Fs.make_dir_all("repo/services/web/nested")?
         std.sys.Fs.make_dir_all("repo/services/notes")?
-        std.sys.Fs.make_dir_all("repo/apps/tool")?
+        std.sys.Fs.make_dir_all("repo/site/node_modules/x")?
         std.sys.write_text("repo/services/web/package.blood", "Package { name: \"web\" }")?
         std.sys.write_text("repo/services/web/a_tests.blood", "test \"one\" {}\n")?
         std.sys.write_text("repo/services/web/inner/b_tests.blood", "test \"two\" {}\n")?
-        std.sys.write_text("repo/services/web/nested/package.blood", "Package { name: \"web.nested\" }")?
-        std.sys.write_text("repo/services/web/nested/c_tests.blood", "test \"three\" {}\n")?
-        std.sys.write_text("repo/apps/tool/package.blood", "Package { name: \"tool\" }")?
+        std.sys.write_text("repo/services/web/nested/package.blood", "Package { name: \"inner-web\" }")?
+        std.sys.write_text("repo/services/web/nested/c.blood", "namespace inner_web\n")?
+        std.sys.write_text("repo/site/node_modules/x/package.blood", "Package { name: \"x\" }")?
         let packages = read_packages("repo")?
-        assert packages == [Package { folder: "services/web", manifest: Manifest { name: "web", deps: [] }, tests: ["one", "two"] }]
+        assert packages.len() == 2
+        assert packages[0].folder == "services/web" && packages[0].tests() == ["one", "two"]
+        assert packages[0].files[1].path == "services/web/inner/b_tests.blood"
+        assert packages[1].folder == "services/web/nested" && packages[1].namespace() == "inner_web"
+        assert packages[1].files == [File { path: "services/web/nested/c.blood", text: "namespace inner_web\n" }]
+    }
+}
+
+test "a manifest that cannot be read names its file" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("repo/services/web")?
+        std.sys.write_text("repo/services/web/package.blood", "Package {\n name = 1\n}")?
+        let message = try { let _ = read_packages("repo")?; "" } catch {
+            PackageError { path, error } => "$path: $error",
+            _ => ?,
+        }
+        assert message == "services/web/package.blood: line 2: unexpected byte 61"
     }
 }
 

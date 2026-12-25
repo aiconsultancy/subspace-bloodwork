@@ -1,0 +1,132 @@
+/// Finds the names Blood source uses, without a full parser.
+namespace port_check
+
+/// One name in code. Names in comments and in the text of strings are not listed; names in a
+/// string's `${..}` are.
+@derive(Eq, Show)
+pub struct Word {
+    pub text: str
+    pub line: u64
+    /// Whether a `.` comes directly before it.
+    pub after_dot: bool
+    /// Whether one `.` comes directly after it.
+    pub before_dot: bool
+}
+
+priv struct Scanner {
+    source: str
+    at: u64 = 0
+    line: u64 = 1
+    words: Vec<Word> = []
+}
+
+/// The names in `source`, in order.
+pub fn words(source: str) -> Vec<Word> {
+    let scanner = Scanner { source: source.clone() }
+    scanner.skip_code(false)
+    scanner.words
+}
+
+/// The byte `ahead` of the current one, or 0 past the end.
+priv fn Scanner.peek(s: Scanner, ahead: u64) -> u8 {
+    if s.at + ahead < s.source.len() { s.source.byte(s.at + ahead) } else { 0 }
+}
+
+priv fn Scanner.advance(mut s: Scanner) {
+    if s.peek(0) == '\n' { s.line += 1 }
+    s.at += 1
+}
+
+/// Reads code to the end, or to the `}` that closes an interpolation when `inside_text`.
+priv fn Scanner.skip_code(mut s: Scanner, inside_text: bool) {
+    let depth: u64 = 0
+    while s.at < s.source.len() {
+        let b = s.peek(0)
+        if b == '/' && s.peek(1) == '/' {
+            while s.at < s.source.len() && s.peek(0) != '\n' { s.advance() }
+        } else if b == '"' {
+            s.skip_text(true)
+        } else if b == '\'' {
+            s.skip_char()
+        } else if is_word_byte(b) {
+            s.take_word()
+        } else {
+            if b == '{' { depth += 1 }
+            if b == '}' {
+                if depth == 0 && inside_text { return }
+                depth = std.num.max(depth, 1) - 1
+            }
+            s.advance()
+        }
+    }
+}
+
+priv fn Scanner.take_word(mut s: Scanner) {
+    let start = s.at
+    while is_word_byte(s.peek(0)) { s.at += 1 }
+    let text = s.source[start..s.at].clone()
+    if text == "b" && s.peek(0) == '"' { return s.skip_text(false) }
+    if text == "r" {
+        let hashes: u64 = 0
+        while s.peek(hashes) == '#' { hashes += 1 }
+        if s.peek(hashes) == '"' { return s.skip_raw(hashes) }
+    }
+    let after_dot = start > 0 && s.source.byte(start - 1) == '.'
+    let before_dot = s.peek(0) == '.' && s.peek(1) != '.'
+    s.words.push(Word { text, line: s.line, after_dot, before_dot })
+}
+
+/// Skips `'x'` or `'\n'`.
+priv fn Scanner.skip_char(mut s: Scanner) {
+    s.advance()
+    if s.peek(0) == '\\' { s.advance() }
+    s.advance()
+    if s.peek(0) == '\'' { s.advance() }
+}
+
+/// Skips a raw string whose opening has `hashes` of `#`.
+priv fn Scanner.skip_raw(mut s: Scanner, hashes: u64) {
+    let close = "\""
+    for _ in 0..hashes { close.push("#") }
+    s.at += hashes + 1
+    while s.at < s.source.len() && !std.bytes.starts_with(std.bytes.of_str(s.source)[s.at..], close) { s.advance() }
+    s.at += close.len()
+}
+
+/// Skips a `"` or `"""` string. The code in `${..}` is read when the string `interpolates`.
+priv fn Scanner.skip_text(mut s: Scanner, interpolates: bool) {
+    let quotes: u64 = if s.peek(1) == '"' && s.peek(2) == '"' { 3 } else { 1 }
+    s.at += quotes
+    while s.at < s.source.len() {
+        let b = s.peek(0)
+        if b == '"' && (quotes == 1 || (s.peek(1) == '"' && s.peek(2) == '"')) {
+            s.at += quotes
+            return
+        }
+        if b == '\\' || (b == '$' && s.peek(1) == '$') {
+            s.advance()
+        } else if interpolates && b == '$' && s.peek(1) == '{' {
+            s.at += 2
+            s.skip_code(true)
+        }
+        s.advance()
+    }
+}
+
+/// The line of the first use of the package whose namespace is `root`, if there is one.
+///
+/// A local variable can have the same name. A binding has no `.` after it, so where `root` is also
+/// bound, only `root.UpperCase` counts: a field or method is never upper case.
+pub fn first_use(words: [Word], root: str) -> Option<u64> {
+    let is_bound = false
+    for word in words { if word.text == root && !word.after_dot && !word.before_dot { is_bound = true } }
+    for i in 0..words.len() {
+        if words[i].text != root || words[i].after_dot || !words[i].before_dot { continue }
+        if !is_bound || (i + 1 < words.len() && is_ascii_upper(words[i + 1].text.byte(0))) {
+            return .Some(words[i].line)
+        }
+    }
+    .None
+}
+
+priv fn is_ascii_upper(b: u8) -> bool { b >= 'A' && b <= 'Z' }

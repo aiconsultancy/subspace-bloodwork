@@ -20,6 +20,7 @@ blood check
 blood lint
 blood test
 blood run port_check.main -- parity
+blood run port_check.main -- architecture
 ```
 
 On Linux, set up the graphics library first: [docs/ui-setup.md](docs/ui-setup.md).

@@ -29,7 +29,13 @@ Vendored `gpui-base` and `markdown` are not ported. Use Blood's `ui` and `md`.
 
 ## Layer rules
 
-These come from the Rust `AGENTS.md`. They cover `deps` and `test_deps`.
+These come from the Rust `AGENTS.md`. They cover `deps` and `test_deps`, and
+`port-check architecture` enforces them.
+
+- List each package that your source uses in `deps`, or in `test_deps` when only
+  tests use it. Blood 0.0.23 does not refuse an undeclared package of the same
+  workspace, so `blood check` passes without the entry; `port-check` fails.
+- Each file starts with the namespace of its package.
 
 - `services` may depend only on `services`.
 - `clients` may depend on `clients` and `services`.
@@ -39,7 +45,10 @@ These come from the Rust `AGENTS.md`. They cover `deps` and `test_deps`.
 - `spaces` may depend on `board-kit`, `services`, `runtimes`, `clients` and
   their own packages, not on `host` or another Space.
 - `clients/test-support` is a test dependency only.
-- `services/agent-tools` and `services/agent-model` do not depend on `ui`.
+- `apps` may depend on any package except another app. Nothing depends on an app.
+- `account`, `agent-model`, `agent-tools`, `contracts`, `core`, `search` and `web` do
+  not depend on `ui`.
+- `agent` stays in `runtimes/agent`, and `search-ui` in `host/search-ui`.
 - No path dependency leaves this repository.
 
 ## Commands
@@ -47,10 +56,11 @@ These come from the Rust `AGENTS.md`. They cover `deps` and `test_deps`.
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
 blood test services/product   # inner loop
-blood check                   # this and the next three are what CI runs
+blood check                   # this and the next four are what CI runs
 blood lint
 blood test
 blood run port_check.main -- parity
+blood run port_check.main -- architecture
 ```
 
 `blood lint` exits 1 on a warning. Fix the code; do not add an `allow` entry.

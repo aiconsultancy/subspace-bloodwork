@@ -1,0 +1,162 @@
+/// The layer rules of the framework, for the dependencies each package declares and the packages
+/// its source uses.
+///
+/// Port of the dependency rules in `scripts/check-architecture.py` of the Rust workspace. Blood
+/// 0.0.23 lets a workspace member use another member that it does not declare, so this check also
+/// reads the source: without that, a package could cross a layer unseen.
+namespace port_check
+
+@derive(Copy, Eq, Show)
+pub enum Layer {
+    Services
+    Clients
+    BoardKit
+    Runtimes
+    Host
+    Spaces
+    /// Programs of this repository. They compose packages of every layer.
+    Apps
+}
+
+priv fn Layer.parse(folder: str) -> Option<Layer> {
+    match folder {
+        "services" => .Some(.Services),
+        "clients" => .Some(.Clients),
+        "board-kit" => .Some(.BoardKit),
+        "runtimes" => .Some(.Runtimes),
+        "host" => .Some(.Host),
+        "spaces" => .Some(.Spaces),
+        "apps" => .Some(.Apps),
+        _ => .None,
+    }
+}
+
+pub fn Layer.as_str(layer: Layer) -> str {
+    match layer {
+        .Services => "services",
+        .Clients => "clients",
+        .BoardKit => "board-kit",
+        .Runtimes => "runtimes",
+        .Host => "host",
+        .Spaces => "spaces",
+        .Apps => "apps",
+    }
+}
+
+/// Whether a package in `layer` may depend on one in `target`. A Space's own packages are the
+/// exception that [[Place.allows]] adds.
+pub fn Layer.allows(layer: Layer, target: Layer) -> bool {
+    match layer {
+        .Services => target is .Services,
+        .Clients => target is .Clients | .Services,
+        .BoardKit => target is .BoardKit | .Services,
+        .Runtimes => target is .Runtimes | .BoardKit | .Services | .Clients,
+        .Host => target is .Host | .BoardKit | .Services | .Runtimes | .Clients,
+        .Spaces => target is .BoardKit | .Services | .Runtimes | .Clients,
+        .Apps => target != .Apps,
+    }
+}
+
+/// Where a package is: its layer, and the Space that owns it.
+@derive(Eq, Show)
+pub struct Place {
+    pub layer: Layer
+    pub space: Option<str> = .None
+}
+
+/// The place of `folder`: `<layer>/<name>`, or `spaces/<space>/crates/<name>` for a package a
+/// Space owns. Any other folder has none.
+pub fn Place.of(folder: str) -> Option<Place> {
+    let parts = folder.split("/")
+    let .Some(layer) = Layer.parse(parts[0]) else { return .None }
+    let owned = layer == .Spaces && parts.len() == 4 && parts[2] == "crates"
+    if parts.len() != 2 && !owned { return .None }
+    .Some(Place { layer, space: if layer == .Spaces { .Some(parts[1].clone()) } else { .None } })
+}
+
+pub fn Place.allows(place: Place, target: Place) -> bool {
+    place.layer.allows(target.layer) || (place.space is .Some && place.space == target.space)
+}
+
+/// Packages a client without a user interface can use, and those that stay neutral of one.
+const HEADLESS: [str; 7] = ["account", "agent-model", "agent-tools", "contracts", "core", "search", "web"]
+
+/// Packages whose folder is fixed, so that a lower layer cannot take them over.
+const FIXED_FOLDERS: [(str, str); 2] = [("agent", "runtimes/agent"), ("search-ui", "host/search-ui")]
+
+/// The package of offline HTTP fixtures, for tests only.
+const TEST_SUPPORT: str = "client-test-support"
+
+/// Each break of the rules in `packages`, which are all packages of the repository.
+pub fn architecture_problems(packages: [Package]) -> Vec<str> {
+    let problems: Vec<str> = []
+    for package in packages {
+        let folder = package.folder
+        let name = package.manifest.name
+        let .Some(place) = Place.of(folder) else {
+            problems.push("$folder: a package must be in <layer>/<name> or spaces/<space>/crates/<name>")
+            continue
+        }
+        for fixed in FIXED_FOLDERS {
+            if fixed.0 == name && fixed.1 != folder { problems.push("$folder: the package $name must be in ${fixed.1}") }
+        }
+        for dep in package.manifest.deps { add_dependency_problems(package, place, dep, packages, mut problems) }
+        add_source_problems(package, packages, mut problems)
+    }
+    problems
+}
+
+priv fn add_dependency_problems(package: Package, place: Place, dep: Dependency, packages: [Package], mut out: Vec<str>) {
+    let edge = "${package.folder} -> ${dep.name}${if dep.is_test { " (test)" } else { "" }}"
+    if dep.name == TEST_SUPPORT && !dep.is_test { out.push("$edge: offline client fixtures are for test_deps only") }
+    if (dep.name == "ui" || dep.name.starts_with("ui.")) && package.folder.starts_with("services/") {
+        for headless in HEADLESS {
+            if headless == package.manifest.name { out.push("$edge: this package must have no user interface") }
+        }
+    }
+    let target = match dep.source {
+        .External => return,
+        .Member => {
+            let index = packages.find_index { p => p.manifest.name == dep.name }
+            let .Some(i) = index else { return out.push("$edge: no package here has that name") }
+            packages[i].folder.clone()
+        },
+        .Path(path) => std.path.normalize("${package.folder}/$path"),
+    }
+    if target.starts_with("..") || target.starts_with("/") {
+        return out.push("$edge: a path dependency outside this repository is forbidden")
+    }
+    let .Some(target_place) = Place.of(target) else { return out.push("$edge: $target is not a package folder") }
+    if !place.allows(target_place) {
+        out.push("$edge: ${place.layer.as_str()} -> ${target_place.layer.as_str()} is forbidden")
+    }
+}
+
+/// Checks that each file is in its package's namespace and uses only declared packages.
+priv fn add_source_problems(package: Package, packages: [Package], mut out: Vec<str>) {
+    let own = package.namespace()
+    for file in package.files {
+        let found = words(file.text)
+        let has_namespace = false
+        for i in 0..found.len() {
+            if found[i].text != "namespace" || found[i].after_dot || i + 1 == found.len() { continue }
+            has_namespace = true
+            if found[i + 1].text != own { out.push("${file.path}:${found[i].line}: the namespace must be $own") }
+        }
+        if !has_namespace { out.push("${file.path}: the file has no namespace") }
+        for other in packages {
+            if other.folder == package.folder { continue }
+            let .Some(line) = first_use(found, other.namespace()) else { continue }
+            let name = other.manifest.name
+            if !package.declares(name, file.is_test()) {
+                let list = if file.is_test() { "deps or test_deps" } else { "deps" }
+                out.push("${file.path}:$line: uses $name, which is not in its $list")
+            }
+        }
+    }
+}
+
+priv fn Package.declares(package: Package, name: str, in_test: bool) -> bool {
+    for dep in package.manifest.deps { if dep.name == name && (in_test || !dep.is_test) { return true } }
+    false
+}

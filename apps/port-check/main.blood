@@ -1,6 +1,7 @@
 /// `port-check`: checks what this repository says about the port.
 ///
 /// `port-check parity` exits 1 when `parity.json` makes a claim the packages do not support.
+/// `port-check architecture` exits 1 when a package breaks a layer rule.
 namespace port_check
 
 const VERSION: str = "0.1.0"
@@ -12,6 +13,8 @@ priv enum Command {
         @cli.Command(value_name: "DIR", help: "Also check the numbers against a subspace-framework checkout, and list the tests to port")
         source: Option<str>
     }
+    @cli.Command(help: "Check the layer rules, for declared dependencies and for the packages the source uses")
+    Architecture
 }
 
 @derive(cli.Command)
@@ -45,7 +48,7 @@ priv fn check_parity(root: str, source: Option<str>) -> (str, bool)
         for found in crates {
             for package in packages {
                 if package.folder != found.folder { continue }
-                for name in unmatched_tests(found.tests, package.tests) { report.push("to port: ${found.folder}: $name\n") }
+                for name in unmatched_tests(found.tests, package.tests()) { report.push("to port: ${found.folder}: $name\n") }
             }
         }
     }
@@ -54,10 +57,26 @@ priv fn check_parity(root: str, source: Option<str>) -> (str, bool)
     (report, problems.is_empty())
 }
 
+/// Checks the layer rules and returns the report and whether it passed.
+priv fn check_architecture(root: str) -> (str, bool)
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed, PackageError }
+{
+    let packages = read_packages(root)?
+    let problems = architecture_problems(packages)
+    if problems.is_empty() { return ("architecture: ${packages.len()} packages follow the layer rules\n", true) }
+    let report = ""
+    for problem in problems { report.push("architecture: $problem\n") }
+    (report, false)
+}
+
 priv fn run(options: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let root = options.root ?? "."
     let message = try {
-        let (report, passed) = match options.command { .Parity(source) => check_parity(root, source)? }
+        let (report, passed) = match options.command {
+            .Parity(source) => check_parity(root, source)?,
+            .Architecture => check_architecture(root)?,
+        }
         std.sys.Stdio.write_out(report)?
         return if passed { 0 } else { 1 }
     } catch {

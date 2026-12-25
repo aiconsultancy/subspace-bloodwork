@@ -13,9 +13,13 @@ priv fn row() -> Row {
     }
 }
 
-priv fn web_package() -> Package {
-    Package { folder: "services/web", manifest: Manifest { name: "web", deps: [] }, tests: ["one", "two words"] }
+/// The package `web` with one test file that holds `text`.
+priv fn web_with(text: str) -> Package {
+    let files: Vec<File> = [File { path: "services/web/web_tests.blood", text: text.clone() }]
+    Package { folder: "services/web", manifest: Manifest { name: "web", deps: [] }, files }
 }
+
+priv fn web_package() -> Package { web_with("test \"one\" {}\ntest \"two words\" {}\n") }
 
 priv fn claims(row: Row) -> Parity {
     let origin = Origin { repository: "example-org/example", path: "rust", commit: "abc" }
@@ -78,7 +82,7 @@ test "numbers are checked against the Rust crates" {
         "subspace-web: has 3 Rust tests, not 2",
         "services/new: Rust source that parity.json does not list",
     ]
-    let renamed = [Package { tests: ["one", "another"], ..web_package() }]
+    let renamed = [web_with("test \"one\" {}\ntest \"another\" {}\n")]
     assert claims(row()).source_problems(right, renamed) == [
         "subspace-web: claims 2 ported tests; 1 have a Blood test with the same name",
     ]
