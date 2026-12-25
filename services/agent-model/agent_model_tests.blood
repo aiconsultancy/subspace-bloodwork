@@ -1,0 +1,11 @@
+namespace agent_model
+
+test "a shown attachment has its byte count and not its bytes" {
+    let image = ImageAttachment { id: 7, data: b"\x89PNG", mime_type: "image/png", display_name: "chart.png" }
+    assert "$image" == "ImageAttachment { id: 7, bytes: 4, mime_type: image/png, display_name: chart.png }"
+}
+
+test "a default session summary is empty" {
+    let summary: SessionSummary = SessionSummary.default()
+    assert summary == SessionSummary { id: "", title: "", modified: "", modified_at: "", created_at: "" }
+}

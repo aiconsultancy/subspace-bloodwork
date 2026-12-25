@@ -1,0 +1,93 @@
+namespace contracts.issues
+
+/// The workflow category of an issue's state, which picks its glyph.
+@derive(Copy, Eq, Show)
+pub enum StateType {
+    Triage
+    Backlog
+    Unstarted
+    Started
+    Completed
+    Canceled
+    Duplicate
+}
+
+/// An issue's workflow state: its name and category.
+@derive(Eq)
+pub struct IssueState {
+    pub name: str
+    pub kind: StateType
+}
+
+/// A short issue summary, held only within the current viewer session. The
+/// facts with a default are optional: an older responder leaves them out.
+@derive(Eq)
+pub struct IssueSummary {
+    pub identifier: str
+    pub title: str
+    /// The issue's navigation URL, handled by the responding board.
+    pub url: str
+    pub state: IssueState
+    /// Plain text explaining the problem this issue solves; absent on older
+    /// issues.
+    pub summary: Option<str> = .None
+    pub tracker: bool = false
+    pub archived: bool = false
+    /// The assignee's display name.
+    pub assignee: Option<str> = .None
+    /// The assignee's stable identity, so that a comparison with the owner is
+    /// right even when two people share a name.
+    pub assignee_id: Option<str> = .None
+    pub assignee_kind: Option<str> = .None
+    pub assignee_rank: Option<str> = .None
+    pub owner: Option<IssuePerson> = .None
+    pub priority: Option<u8> = .None
+    pub progress: Option<IssueProgress> = .None
+    pub pull_requests: Option<PullRequestSummary> = .None
+    pub due_date: Option<str> = .None
+    pub latest_activity: Option<LatestActivity> = .None
+    /// Whether the issue is flagged Ready for agents, to be picked up by a
+    /// fleet's agents. `.None` when the responder has not read it.
+    pub ready_for_agents: Option<bool> = .None
+}
+
+@derive(Eq)
+pub struct IssuePerson {
+    pub id: str
+    pub name: str
+    pub kind: str
+}
+
+/// How many sub-issues are done. `done` is never more than `total`.
+@derive(Copy, Eq)
+pub struct IssueProgress {
+    priv done: u32
+    priv total: u32
+}
+
+pub fn IssueProgress.new(done: u32, total: u32) -> IssueProgress {
+    IssueProgress { done: std.num.min(done, total), total }
+}
+
+pub fn IssueProgress.done(progress: IssueProgress) -> u32 { progress.done }
+
+pub fn IssueProgress.total(progress: IssueProgress) -> u32 { progress.total }
+
+@derive(Eq)
+pub struct PullRequestSummary {
+    pub total: u32
+    pub open: u32
+    pub closed: u32
+    pub merged: u32
+    /// The service's checks state; unknown values remain forward compatible.
+    pub checks: Option<str> = .None
+}
+
+@derive(Eq)
+pub struct LatestActivity {
+    pub kind: str
+    /// RFC 3339 service time. Parsing and relative formatting belong to the
+    /// viewer.
+    pub occurred_at: str
+    pub actor: Option<str> = .None
+}

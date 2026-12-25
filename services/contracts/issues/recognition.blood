@@ -1,0 +1,150 @@
+/// Recognising bare issue identifiers, such as `SUB-827`, in plain text against
+/// the project keys of an `issues.IssueScope`. This is pure text matching: no
+/// reads and no issue content. URLs are ordinary links, never issue references.
+namespace contracts.issues.recognition
+
+priv const MIN_PROJECT_KEY_LENGTH: u64 = 2
+priv const MAX_PROJECT_KEY_LENGTH: u64 = 10
+
+/// An identifier and the byte range `from..to` where the text has it.
+@derive(Eq, Show)
+pub struct IssueReference {
+    pub identifier: str
+    pub from: u64
+    pub to: u64
+}
+
+/// The project keys to recognise. Holds keys only, never issue content.
+pub struct ReferenceRecognizer {
+    priv keys: Set<str>
+}
+
+/// Loaded keys take precedence over the fallback. Products pass no fallback.
+pub fn ReferenceRecognizer.new(loaded: [str], fallback: [str]) -> ReferenceRecognizer {
+    let keys = valid_keys(loaded)
+    ReferenceRecognizer { keys: if keys.is_empty() { valid_keys(fallback) } else { keys } }
+}
+
+/// Recognises the example project key `TST`.
+impl Default for ReferenceRecognizer {
+    fn default() -> Self { ReferenceRecognizer.new([], ["TST"]) }
+}
+
+pub fn ReferenceRecognizer.find(recognizer: ReferenceRecognizer, text: str) -> Vec<IssueReference> {
+    let protected = protected_ranges(text)
+    let found: Vec<IssueReference> = []
+    let next: u64 = 0
+    while text.find_byte_from(next, { b => b == '-' }) is .Some(dash) {
+        next = dash + 1
+        let .Some(range) = candidate(text, dash) else { continue }
+        if protected.any({ p => range.from < p.to && p.from < range.to }) { continue }
+        let identifier = text[range.from..range.to].clone()
+        if recognizer.recognises(identifier) {
+            found.push(IssueReference { identifier, from: range.from, to: range.to })
+        }
+    }
+    found
+}
+
+/// Checks a complete identifier against this recogniser's selected keys.
+pub fn ReferenceRecognizer.recognises(recognizer: ReferenceRecognizer, identifier: str) -> bool {
+    let .Ok(parts) = try identifier.split_once("-") else { return false }
+    let number: [u8] = parts.after
+    is_project_key(parts.before) && recognizer.keys.contains(parts.before)
+        && !number.is_empty() && number[0] != '0' && number.all { b => std.text.is_ascii_digit(b) }
+        // Common technical names stay plain even if a project shares their prefix.
+        && identifier != "UTF-8" && identifier != "ISO-8601"
+}
+
+priv fn valid_keys(keys: [str]) -> Set<str> {
+    let valid: Set<str> = Set.new()
+    for key in keys {
+        if is_project_key(key) { let _ = valid.insert(key.clone()) }
+    }
+    valid
+}
+
+/// The Subspace project key rule: `^[A-Z][A-Z0-9]{1,9}$`.
+priv fn is_project_key(key: str) -> bool {
+    let bytes: [u8] = key
+    bytes.len() >= MIN_PROJECT_KEY_LENGTH && bytes.len() <= MAX_PROJECT_KEY_LENGTH
+        && std.text.is_ascii_upper(bytes[0])
+        && bytes.all { b => std.text.is_ascii_upper(b) || std.text.is_ascii_digit(b) }
+}
+
+/// A half-open byte range of the searched text.
+@derive(Copy)
+priv struct ByteRange {
+    from: u64
+    to: u64
+}
+
+/// The word and digits around the hyphen at `dash`, unless they are part of a
+/// longer hyphenated word or a date.
+priv fn candidate(text: str, dash: u64) -> Option<ByteRange> {
+    let from = dash
+    while from > 0 {
+        let before = text.char_start_before(from)
+        if !is_word_char(text.decode_char(before).c) { break }
+        from = before
+    }
+    let to = text.skip_bytes(dash + 1) { b => std.text.is_ascii_digit(b) }
+    let bytes: [u8] = text
+    let continues_word = from > 0 && bytes[from - 1] == '-'
+    let runs_on = to < bytes.len() && is_word_char(text.decode_char(to).c)
+    let is_date = to + 1 < bytes.len() && bytes[to] == '-' && std.text.is_ascii_digit(bytes[to + 1])
+    if continues_word || runs_on || is_date { .None } else { .Some(ByteRange { from, to }) }
+}
+
+priv fn is_word_char(c: std.text.Char) -> bool {
+    c == '_' || std.text.is_alphanumeric(c)
+}
+
+/// Links and code spans, where an identifier is not a reference.
+priv fn protected_ranges(text: str) -> Vec<ByteRange> {
+    let ranges = code_spans(text)
+    let from: u64 = 0
+    for (at, c) in text.char_indices() {
+        if std.text.is_whitespace(c) {
+            if is_link(text[from..at]) { ranges.push(ByteRange { from, to: at }) }
+            from = at
+        }
+    }
+    if is_link(text[from..]) { ranges.push(ByteRange { from, to: text.len() }) }
+    ranges
+}
+
+priv fn is_link(word: str) -> bool {
+    word.contains("://") || word.contains("www.") || word.contains("mailto:") || word.contains("/issues/")
+}
+
+/// Each backtick run up to the next run of the same length. An unmatched run is
+/// literal text.
+priv fn code_spans(text: str) -> Vec<ByteRange> {
+    let runs = backtick_runs(text)
+    let spans: Vec<ByteRange> = []
+    let i: u64 = 0
+    while i < runs.len() {
+        let open = runs[i]
+        let length = open.to - open.from
+        i += 1
+        for j in i..runs.len() {
+            if runs[j].to - runs[j].from == length {
+                spans.push(ByteRange { from: open.from, to: runs[j].to })
+                i = j + 1
+                break
+            }
+        }
+    }
+    spans
+}
+
+priv fn backtick_runs(text: str) -> Vec<ByteRange> {
+    let runs: Vec<ByteRange> = []
+    let next: u64 = 0
+    while text.find_byte_from(next, { b => b == '`' }) is .Some(from) {
+        next = text.skip_bytes(from) { b => b == '`' }
+        runs.push(ByteRange { from, to: next })
+    }
+    runs
+}

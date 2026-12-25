@@ -1,0 +1,100 @@
+/// The `github` contract: pull request navigation and summaries, independent of
+/// any board or account.
+///
+/// A board declares that it responds to [[OpenPullRequest]]; requesters declare
+/// that they request it. That key is a navigation capability, routed through
+/// board navigation and the broker, not a synchronous data request. The
+/// responder validates the URL again, opens its normal detail panel and loads
+/// missing data with its own current account. No credential, account choice or
+/// board ID crosses the contract.
+///
+/// The same responder also resolves pull request references in text to short
+/// summaries ([[ResolvePullRequests]]), with its own current account, from
+/// memory: a reference it has not read yet is `ResolutionState.Pending` and it
+/// publishes [[Changed]] when the read lands. When the viewing account or its
+/// access changes, the responder also publishes [[AccessChanged]] so that
+/// subscribers can discard held summaries. Summaries are pull request content,
+/// so these types do not derive `Show`.
+namespace contracts.github
+
+pub const CONTRACT: contracts.Contract = contracts.Contract { name: "github", version: 1 }
+
+/// At most this many pull requests in one [[ResolvePullRequests]].
+pub const MAX_RESOLVE: u64 = 50
+
+/// Navigation responder role for a URL that [[PullRequestLink]] recognises.
+/// Used as a routing key: no synchronous responder is attached.
+@derive(Copy, Eq)
+pub struct OpenPullRequest {}
+
+impl contracts.Request<()> for OpenPullRequest {
+    fn key() -> contracts.MessageKey { CONTRACT.request("open-pull-request") }
+}
+
+/// Pull request summaries changed. Subscribers may ask for the latest answers.
+@derive(Copy, Eq)
+pub struct Changed {}
+
+impl contracts.Event for Changed {
+    fn key() -> contracts.MessageKey { CONTRACT.event("changed") }
+}
+
+/// The viewing account changed or its access was reset.
+@derive(Copy, Eq)
+pub struct AccessChanged {}
+
+impl contracts.Event for AccessChanged {
+    fn key() -> contracts.MessageKey { CONTRACT.event("access-changed") }
+}
+
+/// Asks for short summaries of pull requests by canonical
+/// `owner/repository#number` key, read with the responder's current account.
+@derive(Eq)
+pub struct ResolvePullRequests {
+    priv keys: Vec<str>
+    priv refresh: bool
+}
+
+impl contracts.Request<Vec<Resolution>> for ResolvePullRequests {
+    fn key() -> contracts.MessageKey { CONTRACT.request("resolve-pull-requests") }
+}
+
+/// Keeps the first [[MAX_RESOLVE]] distinct qualified keys, in order, written
+/// as [[PullRequestLink.key]] writes them, and drops the others.
+pub fn ResolvePullRequests.new(keys: [str]) -> ResolvePullRequests {
+    let canonical: Vec<str> = []
+    for key in keys {
+        if PullRequestLink.from_key(key) is .Some(link) { canonical.push(link.key()) }
+    }
+    ResolvePullRequests { keys: contracts.internal.first_distinct(canonical, MAX_RESOLVE), refresh: false }
+}
+
+/// Also revalidates these keys in the background while the responder returns
+/// any current answers. The responder keeps its normal read deduplication.
+pub fn ResolvePullRequests.with_refresh(move request: ResolvePullRequests) -> ResolvePullRequests {
+    ResolvePullRequests { refresh: true, ..request }
+}
+
+pub fn ResolvePullRequests.is_refresh(request: ResolvePullRequests) -> bool { request.refresh }
+
+pub fn ResolvePullRequests.keys(request: ResolvePullRequests) -> [str] { request.keys }
+
+/// What the responder knows about one pull request.
+@derive(Eq)
+pub struct Resolution {
+    pub key: str
+    pub state: ResolutionState
+}
+
+@derive(Eq)
+pub enum ResolutionState {
+    Available(PullRequestDetails)
+    /// The current account cannot read it. This never says whether it exists.
+    Unavailable
+    /// A read has started; [[Changed]] follows when it lands.
+    Pending
+    /// No GitHub account is signed in.
+    SignedOut
+    /// The read failed for another reason, such as the network.
+    Failed
+}

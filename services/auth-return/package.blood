@@ -1,0 +1,5 @@
+/// The browser page that a loopback sign-in returns to.
+Package {
+    name: "auth-return"
+    caps: []
+}

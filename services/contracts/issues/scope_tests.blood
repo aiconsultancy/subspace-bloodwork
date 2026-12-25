@@ -1,0 +1,73 @@
+namespace contracts.issues
+
+priv fn subspace_api() -> IssueScope {
+    IssueScope {
+        profile_id: "subspace-api",
+        profile_name: "Subspace API",
+        api_origin: "https://api.example.test/api",
+        project_keys: ["SUB", "OPS"],
+    }
+}
+
+test "navigation binds the current profile without an organisation" {
+    let url = subspace_api().navigation_url("https://api.example.test/api/v1/issues/SUB-1?profile=old&orgId=old&extra=value")
+    assert url == .Some("https://api.example.test/api/v1/issues/SUB-1?profile=subspace-api")
+}
+
+test "a profile that needs escaping survives the round trip" {
+    let scope = IssueScope { profile_id: "a b&c=d", ..subspace_api() }
+    let url = scope.navigation_url("https://api.example.test/api/v1/issues/SUB-1").get()?
+    assert url == "https://api.example.test/api/v1/issues/SUB-1?profile=a+b%26c%3Dd"
+    assert scope.navigation_identifier(url) == .Some("SUB-1")
+}
+
+test "navigation rejects other origins and embedded credentials" {
+    for url in [
+        "https://elsewhere.example.test/api/v1/issues/SUB-1",
+        "http://api.example.test/api/v1/issues/SUB-1",
+        "https://api.example.test:8443/api/v1/issues/SUB-1",
+        "https://user@api.example.test/api/v1/issues/SUB-1",
+        "https://user:password@api.example.test/api/v1/issues/SUB-1",
+        "/issues/SUB-1",
+    ] {
+        assert subspace_api().navigation_url(url) == .None
+    }
+}
+
+test "opaque origins never match each other" {
+    let scope = IssueScope { api_origin: "app://api/api", ..subspace_api() }
+    assert scope.navigation_url("app://api/api/v1/issues/SUB-1") == .None
+}
+
+test "navigation round trips the exact api route identifier and profile" {
+    let scope = subspace_api()
+    let url = scope.navigation_url("https://api.example.test/api/v1/issues/OPS-42").get()?
+    assert url == "https://api.example.test/api/v1/issues/OPS-42?profile=subspace-api"
+    assert scope.navigation_identifier(url) == .Some("OPS-42")
+    for query in [
+        "",
+        "?profile=other",
+        "?profile=subspace-api&profile=subspace-api",
+        "?profile=subspace-api&extra=1",
+        "?profile=subspace-api&%zz",
+    ] {
+        assert scope.navigation_identifier("https://api.example.test/api/v1/issues/SUB-1$query") == .None
+    }
+}
+
+test "navigation rejects urls the responding board cannot open" {
+    let scope = subspace_api()
+    for path in [
+        "/issues/SUB-1",
+        "/other/v1/issues/SUB-1",
+        "/api/v1/issues/OTHER-1",
+        "/api/v1/issues/SUB-0",
+        "/api/v1/issues/SUB-1/activity",
+        "/api/v1/issues/SUB-1/",
+        "/api/v1/issues/SUB-1#fragment",
+        "/api/v1/issues/%53UB-1",
+    ] {
+        assert scope.navigation_url("https://api.example.test$path") == .None
+        assert scope.navigation_identifier("https://api.example.test$path?profile=subspace-api") == .None
+    }
+}

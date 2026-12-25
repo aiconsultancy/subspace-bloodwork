@@ -1,0 +1,5 @@
+/// Neutral chat context, session summaries and image drafts.
+Package {
+    name: "agent-model"
+    caps: []
+}

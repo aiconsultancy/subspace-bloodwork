@@ -1,0 +1,88 @@
+namespace contracts.github
+
+priv const PREFIX: str = "https://github.com/"
+priv const MAX_OWNER: u64 = 39
+priv const MAX_REPOSITORY: u64 = 100
+/// Matches the GitHub client's supported item-number range.
+priv const NUMBER_LIMIT: u64 = 1_000_000_000
+
+/// A validated pull request identity. It contains no account or credentials.
+///
+/// The parsers read the original bytes, not a parsed URL, so that they do not
+/// accept a URL parser's rewrites of dot segments, escapes or backslashes.
+@derive(Eq, Show)
+pub struct PullRequestLink {
+    priv repo: str
+    priv number: u32
+}
+
+/// Accepts only `https://github.com/<owner>/<repo>/pull/<number>`. Owner logins
+/// use ASCII letters and digits and single internal hyphens; repository names
+/// use ASCII letters and digits, `.`, `_` and `-`. Userinfo, ports, suffix
+/// paths, queries, fragments and escapes are refused.
+pub fn PullRequestLink.parse(url: str) -> Option<PullRequestLink> {
+    let path = (try url.strip_prefix(PREFIX)).ok()?
+    let parts = path.split("/")
+    if parts.len() != 4 || parts[2] != "pull" { return .None }
+    identity(parts[0], parts[1], parts[3])
+}
+
+/// Accepts what [[PullRequestLink.parse]] accepts, also with one of the suffixes
+/// that GitHub's own pages add: a query, a fragment (such as `#discussion_r1`),
+/// `/files`, `/commits` or a trailing `/`. The identity is the same pull
+/// request; callers keep the original URL to open it as written.
+pub fn PullRequestLink.parse_lenient(url: str) -> Option<PullRequestLink> {
+    let end = url.find_byte_from(0, { b => b == '?' || b == '#' }) ?? url.len()
+    let path = url[..end].strip_suffix("/") ?? url[..end].clone()
+    // Pull request tabs whose URL still names the pull request itself.
+    for tab in ["/files", "/commits"] {
+        if (try path.strip_suffix(tab)) is .Ok(base) { return PullRequestLink.parse(base) }
+    }
+    PullRequestLink.parse(path)
+}
+
+/// The pull request that a qualified `owner/repository#number` key names, as
+/// [[PullRequestLink.key]] writes it. A key without an owner is refused.
+pub fn PullRequestLink.from_key(key: str) -> Option<PullRequestLink> {
+    let item = (try key.split_once("#")).ok()?
+    let repo = (try item.before.split_once("/")).ok()?
+    identity(repo.before, repo.after, item.after)
+}
+
+pub fn PullRequestLink.repo(link: PullRequestLink) -> view str { link.repo }
+
+pub fn PullRequestLink.number(link: PullRequestLink) -> u32 { link.number }
+
+/// The board's `owner/repository#number` item identity.
+pub fn PullRequestLink.key(link: PullRequestLink) -> str {
+    "${link.repo}#${link.number}"
+}
+
+pub fn PullRequestLink.url(link: PullRequestLink) -> str {
+    "$PREFIX${link.repo}/pull/${link.number}"
+}
+
+priv fn identity(owner: str, repo: str, number: str) -> Option<PullRequestLink> {
+    if !is_owner(owner) || !is_repository(repo) { return .None }
+    .Some(PullRequestLink { repo: "$owner/$repo", number: parse_number(number)? })
+}
+
+priv fn is_owner(owner: str) -> bool {
+    let bytes: [u8] = owner
+    !bytes.is_empty() && bytes.len() <= MAX_OWNER
+        && bytes[0] != '-' && bytes[bytes.len() - 1] != '-' && !owner.contains("--")
+        && bytes.all { b => std.text.is_ascii_alnum(b) || b == '-' }
+}
+
+priv fn is_repository(repo: str) -> bool {
+    let bytes: [u8] = repo
+    !bytes.is_empty() && bytes.len() <= MAX_REPOSITORY && repo != "." && repo != ".."
+        && bytes.all { b => std.text.is_ascii_alnum(b) || b == '.' || b == '_' || b == '-' }
+}
+
+priv fn parse_number(number: str) -> Option<u32> {
+    let bytes: [u8] = number
+    if !bytes.all({ b => std.text.is_ascii_digit(b) }) { return .None }
+    let value = std.text.parse_u64(number) ?? return .None
+    if value >= 1 && value < NUMBER_LIMIT { .Some(value.to_u32()) } else { .None }
+}

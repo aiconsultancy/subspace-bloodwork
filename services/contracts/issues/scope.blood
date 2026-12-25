@@ -1,0 +1,72 @@
+namespace contracts.issues
+
+/// The profile, API origin and project keys used to resolve references.
+@derive(Eq)
+pub struct IssueScope {
+    pub profile_id: str
+    pub profile_name: str
+    pub api_origin: str
+    /// Loaded project keys, including archived projects.
+    pub project_keys: Vec<str> = []
+}
+
+/// An issue URL inside one scope.
+priv struct Target {
+    /// The canonical URL without its query.
+    base: str
+    query: Option<str>
+    identifier: str
+}
+
+/// Binds a navigation URL to the profile and API that resolved it.
+pub fn IssueScope.navigation_url(scope: IssueScope, url: str) -> Option<str> {
+    let target = parse_target(scope, url)?
+    let bound = ""
+    std.url.push_with_query(mut bound, target.base, "profile", scope.profile_id)
+    .Some(bound)
+}
+
+/// Reads a navigation target only within this exact API and profile scope.
+pub fn IssueScope.navigation_identifier(scope: IssueScope, url: str) -> Option<str> {
+    let target = parse_target(scope, url)?
+    let query = target.query?
+    let at: u64 = 0
+    let profile = (try next_param(query, mut at)).ok()?
+    if profile.key != "profile" || profile.value != scope.profile_id { return .None }
+    // Exactly one parameter: a repeated or extra one is ambiguous.
+    match try next_param(query, mut at) {
+        .Err(.Missing) => .Some(target.identifier.clone()),
+        .Ok(_) | .Err(.Malformed) => .None,
+    }
+}
+
+@derive(Copy)
+priv enum ParamError {
+    Missing
+    Malformed
+}
+
+priv fn next_param(query: str, mut at: u64) -> std.url.Param fails { ParamError } {
+    try { std.url.next_param(query, mut at)? } catch {
+        NotFound {} => fail .Missing,
+        std.Malformed { .. } => fail .Malformed,
+    }
+}
+
+priv fn parse_target(scope: IssueScope, url: str) -> Option<Target> {
+    let parsed = (try std.url.parse(url)).ok()?
+    let api = (try std.url.parse(scope.api_origin)).ok()?
+    let origin = parsed.origin()
+    // An opaque origin serialises as "null" and equals no other origin.
+    if origin == "null" || origin != api.origin() { return .None }
+    if !parsed.userinfo.is_empty() || parsed.fragment.is_some() { return .None }
+    let root = api.path[..api.path.rskip_bytes(api.path.len(), { b => b == '/' })]
+    let identifier = (try parsed.path.strip_prefix("$root/v1/issues/")).ok()?
+    let keys = contracts.issues.recognition.ReferenceRecognizer.new(scope.project_keys, [])
+    if !keys.recognises(identifier) { return .None }
+    .Some(Target {
+        base: "$origin${parsed.path}",
+        query: parsed.query.clone(),
+        identifier,
+    })
+}

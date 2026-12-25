@@ -1,0 +1,5 @@
+/// Typed, versioned board-to-board contracts.
+Package {
+    name: "contracts"
+    caps: []
+}
