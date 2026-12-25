@@ -9,7 +9,8 @@ Ported so far: `Secret`, `text`, `features`, `keyed_request`, `task_state`,
 `search`, `palette`, `file_id`, `private_file`,
 `path`, `keychain`, `vault`,
 `former_ids`, `state`, `config`, `log`, `run_day_log`,
-`settings`, `copilot_agent_tasks`, `copilot_task_queue`.
+`settings`, `copilot_agent_tasks`, `copilot_task_queue`,
+`diagnostics`, `mcp_token`.
 
 ## Differences from Rust
 
@@ -68,6 +69,10 @@ Ported so far: `Secret`, `text`, `features`, `keyed_request`, `task_state`,
 - `private_file.read` is an addition. It checks and reads through one descriptor.
 - `private_file.create` is an addition. It restricts a new file before the caller
   writes to it.
+- Dropped: `only_unsupported_file_id_info_uses_the_legacy_index` and
+  `formats_never_compare_equal`. On Windows the standard library of Blood reads
+  `FileIdInfo` only and has no legacy file index, so there is no second format. If
+  `FileIdInfo` is not available, `file_id.of` fails.
 
 ### path
 
@@ -219,3 +224,23 @@ test the conversion of `keyring` errors.
 - `queuedAt` ends in `+00:00`, as in Rust. The number of fraction digits can differ.
 - The test of the lock between processes uses a second thread with its own file
   descriptor in place of a child process. An `flock` conflicts in the same way.
+
+### diagnostics
+
+- Builders are records: `ErrorDetails`, `RuntimeDetails`, `BuildIdentity`,
+  `IssueDiagnostics` and `LocalDiagnostics` have public fields. The caller adds to
+  `private_values`, and they are sorted when used. The fields of `IssuePaths` and
+  `RedactionContext` stay private.
+- `LocalDiagnostics.unavailable` replaces `Default`, and `log_error` takes the log
+  target in place of a `Logger`.
+- If a redaction pattern or the pattern for the home folder does not compile, all text
+  is masked. Rust panics for the first, and leaves the home folder in the text for the
+  second.
+- The rules for letters, white space and case come from the Unicode tables of Blood,
+  which can have a different version from those of the Rust crates.
+
+### mcp_token
+
+- `read` returns `mcp_token.Error`. It refuses a file larger than 64 KiB, and checks and
+  reads the file through one descriptor.
+- On Windows a token cannot be written, because Blood cannot limit a file to its owner.

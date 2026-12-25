@@ -65,7 +65,7 @@
       "rust_tests": 724,
       "ported_tests": 12,
       "status": "partial",
-      "note": "Ported: board selection, palette sections, window title, toasts, app keys, the switcher and a first Settings dialog. The other modules are not."
+      "note": "Ported: board selection, palette sections, window title, toasts, app keys, the switcher and a first Settings dialog. The other modules are not. Deferred, and still counted here: the report-issue hooks, and the Copilot and Pi settings. They are in shared files, so they have no exact count of lines; 5 tests have Pi in their name."
     },
     {
       "name": "subspace-board-command",
@@ -85,7 +85,8 @@
       "rust_lines": 12903,
       "rust_tests": 187,
       "ported_tests": 0,
-      "status": "todo"
+      "status": "todo",
+      "note": "Active for the ACP engine. Deferred, and still counted here: the Copilot engine and the Pi engine. sign_in.rs (305 lines, 3 tests) serves only Copilot. No whole file serves only Pi; 4 tests have Pi in their name. The rest is in files that ACP shares, so it has no exact count."
     },
     {
       "name": "subspace-mcp",
@@ -105,7 +106,8 @@
       "rust_lines": 4429,
       "rust_tests": 48,
       "ported_tests": 0,
-      "status": "todo"
+      "status": "deferred",
+      "note": "Off-by-default build feature: report-issue."
     },
     {
       "name": "subspace-search-ui",
@@ -135,7 +137,8 @@
       "rust_lines": 20399,
       "rust_tests": 245,
       "ported_tests": 0,
-      "status": "todo"
+      "status": "todo",
+      "note": "Active for the ACP engine. Deferred, and still counted here: the Copilot engine and its SDK, an off-by-default build feature: 39 whole files (7435 lines, 103 tests), and 11 tests in shared files. Also deferred: the Pi engine, which can come later through an ACP shim: 10 whole files (2602 lines, 28 tests), and 2 tests in runtime.rs. ACP needs library.rs, protocol.rs and fixture_tests.rs from the pi folder."
     },
     {
       "name": "subspace-account",
@@ -205,7 +208,7 @@
       "package": "core",
       "rust_lines": 21779,
       "rust_tests": 392,
-      "ported_tests": 324,
+      "ported_tests": 350,
       "status": "partial",
       "note": "Module by module. services/core/README.md lists the ported modules."
     },
@@ -259,7 +262,8 @@
       "rust_lines": 780,
       "rust_tests": 14,
       "ported_tests": 0,
-      "status": "todo"
+      "status": "deferred",
+      "note": "Off-by-default build feature: search-onnx."
     },
     {
       "name": "subspace-web",
@@ -290,7 +294,7 @@
       "rust_tests": 54,
       "ported_tests": 13,
       "status": "partial",
-      "note": "Ported: the catalogue, the filter, the cards and 42 live samples. The other samples and the check of the used flags are not."
+      "note": "Ported: the catalogue, the filter, the cards and 42 live samples. The other samples and the check of the used flags are not. Deferred, and still counted here: more samples, because the gallery is an off-by-default build feature."
     }
   ],
   "vendored": [

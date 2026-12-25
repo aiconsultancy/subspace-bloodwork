@@ -1,0 +1,50 @@
+namespace core.mcp_token
+
+// Permission bits exist only on a real file system, so these tests use one.
+
+test "token is private random hex and replaced atomically" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let file = path(dir.path())
+        assert status(file)? == .Missing
+        assert (try read(file)) is .Err(.NotPrivate)
+        create_or_replace(file)?
+        assert status(file)? == .Private
+        let first = read(file)?
+        let digits: [u8] = first.expose()
+        assert digits.len() == 64
+        assert digits.all({ b => std.text.is_ascii_digit(b) || (b >= 'a' && b <= 'f') })
+        create_or_replace(file)?
+        assert read(file)? != first
+        assert std.sys.Fs.list(dir.path())?.len() == 1
+    }
+}
+
+test "readable by others and symlinks are not private" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let file = path(dir.path())
+        create_or_replace(file)?
+        assert (std.sys.Fs.stat(file)?.mode.to_u32() & 0o777) == 0o600
+        let link = dir.join("link")?
+        std.sys.Fs.symlink(file, link)?
+        assert status(link)? == .NotPrivate
+        assert (try read(link)) is .Err(.NotPrivate)
+        let fd = std.sys.Fs.open(file, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.set_file_mode(fd, 0o644)?
+        assert status(file)? == .NotPrivate
+        assert (try read(file)) is .Err(.NotPrivate)
+    }
+}
+
+test "a file without a token is refused" {
+    provide { std.sys.MemFs } {
+        core.state.write_atomic("/c/mcp-token", " \n")?
+        assert (try read("/c/mcp-token")) is .Err(.Empty)
+        core.state.write_atomic("/c/mcp-token", " token\n")?
+        assert read("/c/mcp-token")? == core.Secret.new("token")
+    }
+}

@@ -2,8 +2,8 @@
 import { join } from "node:path";
 import { favicon, mark, ring, tube, wordmark } from "./art.ts";
 import {
-  areas, layers, portingOrder, repositoryUrl, rustCommit, rustUrl, shortName, statuses, types,
-  type Ability, type Crate, type Entry, type Example, type Layer, type Status,
+  areas, layers, portingOrder, repositoryUrl, rustCommit, rustUrl, shortName, statusClass, statusLabel, types,
+  type Ability, type Crate, type Entry, type Example, type Layer,
 } from "./data.ts";
 import { html, number, raw, slug, type Raw, type Value } from "./html.ts";
 import { markdown } from "./markdown.ts";
@@ -36,16 +36,28 @@ const byLayer = (crates: Crate[]) =>
 
 // ---- Status
 
-function summary({ crates }: Site) {
-  const count = (status: Status) => crates.filter((c) => c.status === status).length;
+const isDeferred = (crate: Crate) => crate.status === "deferred";
+const size = (crates: Crate[]) =>
+  `${plural(crates.length, "crate")}, ${plural(sum(crates, "lines"), "line")} and ${plural(sum(crates, "tests"), "test")}`;
+
+/** Progress counts only the crates in scope. The full source stands beside it, so that a cut in scope cannot pass for progress. */
+function summary({ crates: all }: Site) {
+  const deferred = all.filter(isDeferred);
+  const crates = all.filter((c) => !isDeferred(c));
+  const inScope = deferred.length > 0 && "In scope: ";
+  // The names and the reasons come from parity.json, so a new scope needs no change here.
+  const reasons = [...Map.groupBy(deferred, (c) => c.note || "No reason is recorded.")];
+  const scope = deferred.length > 0 && html`<p>Full source: ${size(all)}. Deferred: ${size(deferred)}. The scope was cut for the reasons below, so the smaller total does not mean that more code was ported.</p>
+<ul class="reasons">${reasons.map(([note, group]) => html`<li>${group.map((c, i) => html`${i > 0 && ", "}<a href="#${shortName(c.name)}">${shortName(c.name)}</a>`)}: ${note}</li>`)}</ul>`;
+  const count = (status: string) => crates.filter((c) => c.status === status).length;
   const ported = count("ported");
   const partial = count("partial");
-  if (!ported && !partial) return html`<p class="summary">0 of ${plural(crates.length, "crate")} ported. No framework code is merged yet.</p>`;
-  return html`<p class="summary">${number(ported)} of ${plural(crates.length, "crate")} ported${partial > 0 && `, ${number(partial)} in part`}. ${crates.some((c) => c.ported === undefined) && "At least "}${number(sum(crates, "ported"))} of ${number(sum(crates, "tests"))} Rust tests are ported.</p>`;
+  if (!ported && !partial) return html`<p class="summary">${inScope}0 of ${plural(crates.length, "crate")} ported. No framework code is merged yet.</p>${scope}`;
+  return html`<p class="summary">${inScope}${number(ported)} of ${plural(crates.length, "crate")} ported${partial > 0 && `, ${number(partial)} in part`}. ${crates.some((c) => c.ported === undefined) && "At least "}${number(sum(crates, "ported"))} of ${number(sum(crates, "tests"))} Rust tests are ported.</p>${scope}`;
 }
 
 const sentence = (c: Crate) =>
-  `${shortName(c.name)}: ${statuses[c.status].toLowerCase()}, ${portedTests(c)} of ${plural(c.tests, "test")}, ${plural(c.lines, "Rust line")}`;
+  `${shortName(c.name)}: ${statusLabel(c.status).toLowerCase()}, ${portedTests(c)} of ${plural(c.tests, "test")}, ${plural(c.lines, "Rust line")}`;
 
 function rack({ crates }: Site) {
   const longest = Math.max(...crates.map((c) => c.lines));
@@ -55,21 +67,28 @@ function rack({ crates }: Site) {
       (c) => html`<li><a href="#${shortName(c.name)}" title="${sentence(c)}" aria-label="${sentence(c)}">${tube(c, longest)}</a></li>`,
     )}</ul></li>`,
   )}</ul>
-<figcaption>Each tube is one Rust crate. Its length shows the lines of Rust, on a square-root scale. A tube fills as its tests are ported. A tick marks a ported crate. An empty tube means no merged work.</figcaption>
+<figcaption>Each tube is one Rust crate. Its length shows the lines of Rust, on a square-root scale. A tube fills as its tests are ported. A tick marks a ported crate.${crates.some(isDeferred) && " Two bars mark a deferred crate."} An empty tube means no merged work.</figcaption>
 </figure>`;
 }
 
 function parity({ crates, parityFound }: Site) {
+  const deferred = crates.filter(isDeferred);
+  const active = crates.filter((c) => !isDeferred(c));
+  const totals: [string, Crate[]][] = deferred.length
+    ? [["In scope", active], ["Deferred", deferred], ["Full source", crates]]
+    : [["All crates", crates]];
   return html`${!parityFound && html`<p class="notice"><code>parity.json</code> is not merged yet. Until then, a crate with a Blood package counts as partial.</p>`}${crates.some((c) => c.ported === undefined) && html`<p class="notice">A question mark means the crate has merged code, but <code>parity.json</code> does not count its tests yet.</p>`}
 <table class="parity"><thead><tr><th scope="col">Crate</th><th scope="col" class="n">Rust lines</th><th scope="col" class="n">Tests ported</th><th scope="col">Status</th></tr></thead>
 ${byLayer(crates).map(
     ({ layer, crates: group }) => html`<tbody><tr class="layer"><th scope="rowgroup" colspan="4">${layers[layer]} <span>${number(
       group.filter((c) => c.status === "ported").length,
-    )} of ${number(group.length)} ported</span></th></tr>${group.map(
-      (c) => html`<tr id="${shortName(c.name)}"${c.note && raw(' class="noted"')}><th scope="row">${shortName(c.name)}</th><td class="n">${number(c.lines)}</td><td class="n">${portedTests(c)}/${number(c.tests)}</td><td class="status ${c.status}">${ring(c)}${statuses[c.status]}</td></tr>${c.note && html`<tr class="note"><td colspan="4">${c.note}</td></tr>`}`,
+    )} of ${number(group.filter((c) => !isDeferred(c)).length)} ported${group.some(isDeferred) && `, ${number(group.filter(isDeferred).length)} deferred`}</span></th></tr>${group.map(
+      (c) => html`<tr id="${shortName(c.name)}"${c.note && raw(' class="noted"')}><th scope="row">${shortName(c.name)}</th><td class="n">${number(c.lines)}</td><td class="n">${portedTests(c)}/${number(c.tests)}</td><td class="status ${statusClass(c.status)}">${ring(c)}${statusLabel(c.status)}</td></tr>${c.note && html`<tr class="note"><td colspan="4">${c.note}</td></tr>`}`,
     )}</tbody>`,
   )}
-<tfoot><tr><th scope="row">All crates</th><td class="n">${number(sum(crates, "lines"))}</td><td class="n">${number(sum(crates, "ported"))}/${number(sum(crates, "tests"))}</td><td></td></tr></tfoot></table>`;
+<tfoot>${totals.map(
+    ([name, group]) => html`<tr><th scope="row">${name}</th><td class="n">${number(sum(group, "lines"))}</td><td class="n">${number(sum(group, "ported"))}/${number(sum(group, "tests"))}</td><td></td></tr>`,
+  )}</tfoot></table>`;
 }
 
 // ---- Changelog
@@ -146,7 +165,7 @@ function matrix() {
 const order = ({ crates }: Site) => html`<ol class="steps">${portingOrder(crates).map(
   (step) => html`<li><ul>${step.map((name) => {
     const c = crates.find((o) => o.name === name)!;
-    return html`<li><strong>${shortName(name)}</strong> <span class="status ${c.status}">${ring(c)}${statuses[c.status]}</span><p>${c.about}</p></li>`;
+    return html`<li><strong>${shortName(name)}</strong> <span class="status ${statusClass(c.status)}">${ring(c)}${statusLabel(c.status)}</span><p>${c.about}</p></li>`;
   })}</ul></li>`,
 )}</ol>`;
 
