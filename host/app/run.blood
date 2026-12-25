@@ -23,6 +23,23 @@ pub fn run<S: dashboard.SpaceSet<M> + std.Storable, M: std.Clone + std.Storable>
         )
         if r.has_open_error(.Main) { return 2 }
         if !more { return 0 }
+        // `Runner` has no public way to the scene of a window except to take its slot for a moment.
+        let revealed: Option<ui.Id> = .None
+        if (a.to_reveal is .Some(_) || a.to_scroll is .Some(_)) && r.find_slot(.Main) is .Some(ix) {
+            if r.take_slot(ix) is .Some(slot) {
+                if std.mem.replace(mut a.to_scroll, .None) is .Some(down) { dashboard.scroll_page(mut slot.session.scene, down) }
+                if a.to_reveal is .Some(id) && dashboard.reveal(mut slot.session.scene, id) { revealed = .Some(id) }
+                r.restore_slot(ix, move slot)
+            }
+            r.wake_now()
+        }
+        if revealed is .Some(id) {
+            a.to_reveal = .None
+            let _ = r.send(mut a, .Main, .FocusSoon { id }, { mut a, move m, mut cmds => update(mut a, move m, mut cmds) })
+        }
+        if std.mem.replace(mut a.to_copy, .None) is .Some(text) {
+            let _ = r.with_window(.Main, { mut sh => { let _ = sh.clipboard_write(text) } })
+        }
         if std.mem.replace(mut start, .None) is .Some(m) {
             let _ = r.send(mut a, .Main, move m, { mut a, move m, mut cmds => update(mut a, move m, mut cmds) })
         }

@@ -31,6 +31,8 @@ priv fn bind_keys<M>(mut v: ui.View<Msg<M>>) {
     // Some layouts type the slash with Shift.
     v.key(.Char { ch: '/' }, ui.Mods {}, .OpenPalette { mode: .Items })
     v.key(.Char { ch: '/' }, ui.Mods { shift: true }, .OpenPalette { mode: .Items })
+    v.key(.PageDown, ui.Mods {}, .ScrollPage { down: true })
+    v.key(.PageUp, ui.Mods {}, .ScrollPage { down: false })
     let digit: u32 = '1'
     for i in 0..9u64 { v.key(.Char { ch: digit + i.to_u32() }, ui.Mods { cmd: true }, .ShowNth { n: i }) }
     for i in 0..12u64 { v.key(.F { n: i.to_u8() + 1 }, ui.Mods {}, .ShowNth { n: i }) }
@@ -44,6 +46,7 @@ pub fn key_help() -> Vec<(str, str)> {
         (reload_key(), "Reload this Space")
         (settings_key(), "Open settings")
         ("${number_key(1)} to 9, F1 to F12", "Show a Space")
+        ("Page Down, Page Up", "Scroll by one page")
         ("Tab, Shift+Tab", "Move the focus")
         ("Enter, Space", "Use the focused control")
         ("Esc", "Close the palette or settings")

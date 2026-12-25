@@ -34,6 +34,10 @@ pub enum Event<Msg> {
     Opened { id: str }
     /// Show another Space, and an item in it when `item` is not empty.
     Navigate { space: str, item: str }
+    /// Put `text` on the clipboard.
+    Copy { text: str }
+    /// Scroll until the control is in view, then give it the focus.
+    Reveal { id: ui.Id }
 }
 
 /// Collects the effects and events of one update.
@@ -78,6 +82,8 @@ pub fn Outbox.absorb<Msg, Child>(mut o: Outbox<Msg>, move child: Outbox<Child>, 
             .OpenPalette { mode } => .OpenPalette { mode }
             .Opened { id } => .Opened { id: move id }
             .Navigate { space, item } => .Navigate { space: move space, item: move item }
+            .Copy { text } => .Copy { text: move text }
+            .Reveal { id } => .Reveal { id }
         })
     }
 }

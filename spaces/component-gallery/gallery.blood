@@ -1,0 +1,124 @@
+/// Component gallery: a developer Space that shows every component of the source, and what this port
+/// has for it. It uses fixture data only. It reads no configuration or credentials and starts no
+/// network, background or service work.
+namespace component_gallery_board
+
+pub enum Msg {
+    Choose { section: u64 }
+    Filter { text: str }
+    HideUnused { on: bool }
+    /// Show only one mapping, or all of them.
+    Only { mapping: Option<Mapping> }
+    /// Show the card called `name`: its section, unfiltered, with the focus on its copy button.
+    Reveal { name: str }
+    Copy { name: str }
+    /// A sample control asks for a value.
+    Flag { key: str }
+    Number { key: str, value: f32 }
+    Text { key: str, value: str }
+    /// A sample asks for a toast.
+    ShowInfo
+    ShowError
+    ShowAction
+    ActionRan
+    /// A sample button that has no effect.
+    Nothing
+}
+
+/// The values of the sample controls, such as a checkbox or a slider, by a name unique to the
+/// sample. A control has no state of its own in `ui`.
+pub struct Values {
+    pub flags: Map<str, bool> = Map.new<str, bool>()
+    pub numbers: Map<str, f32> = Map.new<str, f32>()
+    pub texts: Map<str, str> = Map.new<str, str>()
+}
+
+pub fn Values.flag(v: Values, key: str, or: bool) -> bool { v.flags.lookup(key) ?? or }
+pub fn Values.number(v: Values, key: str, or: f32) -> f32 { v.numbers.lookup(key) ?? or }
+
+pub struct Gallery {
+    /// The section shown while the filter is empty.
+    pub section: u64 = 0
+    pub browse: Browse = Browse {}
+    pub values: Values = Values {}
+}
+
+/// The view id of the copy button of a card. The focus goes there when the shell opens a card.
+pub fn copy_id(name: str) -> ui.Id {
+    let ix = find(name) ?? 0
+    dashboard.space_root("component-gallery").child("page").child("main").child("cards-${SECTIONS[section_of(ix)].id}")
+        .child("item-$name").child("title").child("copy").child("action")
+}
+
+impl dashboard.Space<Msg> for Gallery {
+    fn info() -> dashboard.Info {
+        dashboard.Info {
+            id: "component-gallery"
+            title: "Component gallery"
+            description: "Shared components, shell surfaces and GPUI Kit components, and their state in this port (developer)"
+            icon: .Swatch
+        }
+    }
+
+    fn on(mut s: Self, move msg: Msg, mut out: dashboard.Outbox<Msg>) {
+        match move msg {
+            .Choose { section } => { s.section = section; s.browse.query = "" }
+            .Filter { text } => s.browse.query = move text
+            .HideUnused { on } => s.browse.hide_unused = on
+            .Only { mapping } => s.browse.mapping = mapping
+            .Reveal { name } => {
+                let .Some(ix) = find(name) else { return }
+                if s.browse.hide_unused && ITEMS[ix].is_unused_kit() { s.browse.hide_unused = false }
+                if s.browse.mapping is .Some(m) && m != ITEMS[ix].mapping { s.browse.mapping = .None }
+                s.section = section_of(ix)
+                s.browse.query = ""
+                out.events.push(.Reveal { id: copy_id(name) })
+            }
+            .Copy { name } => {
+                out.info("Copied $name")
+                out.events.push(.Copy { text: move name })
+            }
+            .Flag { key } => { let now = s.values.flag(key, false); s.values.flags.insert(move key, !now) }
+            .Number { key, value } => s.values.numbers.insert(move key, value)
+            .Text { key, value } => s.values.texts.insert(move key, move value)
+            .ShowInfo => out.info("Marked 3 read.")
+            .ShowError => out.error("Could not load the fixture.")
+            .ShowAction => out.offer("Marked 3 read.", "Undo", .ActionRan)
+            .ActionRan => out.info("The action ran once.")
+            .Nothing => {}
+        }
+    }
+
+    /// The gallery has no data to load. Reload gives each sample its first value.
+    fn reload(mut s: Self, mut out: dashboard.Outbox<Msg>) { s.values = Values {} }
+
+    fn signal(mut s: Self, sig: dashboard.Signal, mut out: dashboard.Outbox<Msg>) {
+        if sig is .Open { id } { out.cmds.send(.Reveal { name: id.clone() }) }
+    }
+
+    fn facts(s: Self) -> dashboard.Facts {
+        let (total, used) = kit_counts()
+        dashboard.Facts { status: "${ITEMS.len} components · $used of $total GPUI Kit components used" }
+    }
+
+    fn offers(s: Self) -> dashboard.Offers<Msg> {
+        let hide = !s.browse.hide_unused
+        let o: dashboard.Offers<Msg> = dashboard.Offers {
+            commands: [dashboard.Command {
+                label: if hide { "Hide unused GPUI Kit components" } else { "Show unused GPUI Kit components" }
+                recent_key: "toggle-unused-components"
+                msg: .HideUnused { on: hide }
+            }]
+        }
+        for i in 0..ITEMS.len {
+            let it = ITEMS[i]
+            o.items.push(core.search.Document {
+                id: it.name.clone(), title: it.name.clone(), parent: SECTIONS[section_of(i)].title.clone()
+                meta: it.mapping.title()
+            })
+        }
+        o
+    }
+
+    fn view(s: Self, t: dashboard.Tokens, mut v: ui.View<Msg>) { page(s, t, mut v) }
+}

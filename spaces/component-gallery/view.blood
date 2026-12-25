@@ -1,0 +1,119 @@
+/// The page: the filter and the sections at the side, then the cards of the chosen section, or of
+/// every section that matches the filter. Only the visible cards are built.
+namespace component_gallery_board
+
+priv fn page(s: Gallery, t: dashboard.Tokens, mut v: ui.View<Msg>) {
+    let wide = v.width() >= 720.0
+    v.row("page", ui.Box { h: .Fill }) { mut v =>
+        if wide {
+            side(s, t, mut v)
+            dashboard.divider(mut v, "side-line", t)
+        }
+        v.col("main", ui.Box { h: .Fill }) { mut v =>
+            toolbar(s, t, mut v)
+            dashboard.hairline(mut v, "line", t)
+            if s.browse.query.trim() == "" { section_page(s, t, mut v) } else { matches_page(s, t, mut v) }
+        }
+    }
+}
+
+priv fn side(s: Gallery, t: dashboard.Tokens, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { bg: .Some(t.chrome) })
+    v.col("side", ui.Box { w: .Fixed { pt: 248.0 }, h: .Fill, style: st }) { mut v =>
+        v.col("filter", ui.Box { pad: ui.Insets.all(10.0) }) { mut v =>
+            dashboard.field(mut v, "name", "Filter by name", s.browse.query, t) { move text => .Filter { text: move text } }
+        }
+        v.scroll("sections", ui.Box { h: .Fill, gap: 1.0, pad: ui.Insets { left: 8.0, top: 0.0, right: 8.0, bottom: 10.0 } }) { mut v =>
+            for library in LIBRARIES {
+                let (total, used) = kit_counts()
+                let title = if library is .Kit { "${library.title()} · $used of $total used" } else { library.title() }
+                v.col("title-$title", ui.Box { pad: ui.Insets { left: 8.0, top: 10.0, right: 8.0, bottom: 4.0 } }) { mut v =>
+                    dashboard.caption(mut v, "text", title, t.muted, t)
+                }
+                for i in 0..SECTIONS.len {
+                    let sec = SECTIONS[i]
+                    if sec.library != library { continue }
+                    let active = i == s.section && s.browse.query.trim() == ""
+                    dashboard.nav_row(mut v, sec.id, sec.title, "${s.browse.items(i).len()}", active, t, .Choose { section: i })
+                }
+            }
+        }
+    }
+}
+
+/// The filter by mapping, with the number of components in each, and the "Hide unused" toggle.
+priv fn toolbar(s: Gallery, t: dashboard.Tokens, mut v: ui.View<Msg>) {
+    v.row("toolbar", ui.Box { h: .Fixed { pt: 40.0 }, align: .Center, gap: 10.0, pad: ui.Insets.xy(t.pad_x, 0.0) }) { mut v =>
+        let labels: Vec<str> = ["All ${ITEMS.len}"]
+        let chosen: u64 = 0
+        for i in 0..MAPPINGS.len {
+            labels.push("${MAPPINGS[i].title()} ${mapping_count(MAPPINGS[i])}")
+            if s.browse.mapping == .Some(MAPPINGS[i]) { chosen = i + 1 }
+        }
+        dashboard.choice(mut v, "mapping", labels, .Some(chosen), t) { i =>
+            .Only { mapping: if i == 0 { .None } else { .Some(MAPPINGS[i - 1]) } }
+        }
+        v.space()
+        let hide = s.browse.hide_unused
+        dashboard.button(mut v, "unused", if hide { "Show unused" } else { "Hide unused" }, .Quiet, t, .HideUnused { on: !hide })
+    }
+}
+
+priv fn section_page(s: Gallery, t: dashboard.Tokens, mut v: ui.View<Msg>) {
+    let sec = SECTIONS[s.section]
+    let items = s.browse.items(s.section)
+    v.scroll("cards-${sec.id}", ui.Box { h: .Fill, gap: 12.0, pad: ui.Insets.all(t.pad_x) }) { mut v =>
+        dashboard.heading(mut v, "section-${sec.id}", sec.title, t)
+        for i in items { card(s, i, t, mut v) }
+        if items.is_empty() { dashboard.body_text(mut v, "none", "No component in this section has these choices.", t.muted, t) }
+    }
+}
+
+priv fn matches_page(s: Gallery, t: dashboard.Tokens, mut v: ui.View<Msg>) {
+    let found = s.browse.matches()
+    v.scroll("matches", ui.Box { h: .Fill, gap: 12.0, pad: ui.Insets.all(t.pad_x) }) { mut v =>
+        for group in found.groups {
+            dashboard.heading(mut v, "section-${SECTIONS[group.0].id}", SECTIONS[group.0].title, t)
+            for i in group.1 { card(s, i, t, mut v) }
+        }
+        dashboard.body_text(mut v, "note", match_note(found.total), t.muted, t)
+    }
+}
+
+priv fn mapping_ink(m: Mapping, t: dashboard.Tokens) -> ui.Color {
+    match m { .Kit | .Ui | .Ported => t.green, .ToPort => t.yellow, .Blocked => t.red }
+}
+
+/// One item: its name with a copy button, its mapping, its source, its note and its live samples.
+priv fn card(s: Gallery, ix: u64, t: dashboard.Tokens, mut v: ui.View<Msg>) {
+    let it = ITEMS[ix]
+    let st = v.style(ui.Style { radius: t.surface_radius, bg: .Some(t.surface), border_w: 1.0, border: .Some(t.line), pad: ui.Insets.all(12.0) })
+    v.col("item-${it.name}", ui.Box { gap: 5.0, style: st }) { mut v =>
+        v.row("title", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            let name = v.style(ui.Style { color: .Some(t.fg_strong), font: ui.Font.sized(t.body_pt, ui.FACE_MONO) })
+            v.text("name", it.name, name)
+            dashboard.icon_button(mut v, "copy", "Copy ${it.name}", .Copy, t.muted, t, .Copy { name: it.name.clone() })
+            v.space()
+            if it.is_unused_kit() { dashboard.count(mut v, "unused", "Not used in Subspace", t.muted, t) }
+            dashboard.count(mut v, "mapping", it.mapping.title(), mapping_ink(it.mapping, t), t)
+        }
+        line(mut v, "source", it.source, t.muted, t)
+        line(mut v, "used-in", it.used_in, t.fg, t)
+        if it.blood != "" { line(mut v, "blood", "In Blood: ${it.blood}", t.fg_strong, t) }
+        if it.note != "" { line(mut v, "note", it.note, if it.mapping is .Blocked { t.red } else { t.muted }, t) }
+        if it.prefer != "" {
+            v.row("prefer", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                dashboard.caption(mut v, "text", "In Subspace, use", t.muted, t)
+                dashboard.button(mut v, "show", it.prefer, .Quiet, t, .Reveal { name: it.prefer.clone() })
+            }
+        }
+        if has_sample(it.name) {
+            v.col("samples", ui.Box { gap: 8.0, pad: ui.Insets { left: 0.0, top: 6.0, right: 0.0, bottom: 0.0 } }) { mut v => sample(it.name, s.values, t, mut v) }
+        }
+    }
+}
+
+/// Supporting text that wraps.
+priv fn line(mut v: ui.View<Msg>, key: str, text: str, ink: ui.Color, t: dashboard.Tokens) {
+    v.text_box(key, text, .Fill, .Hug, v.style(ui.Style { color: .Some(ink), font: ui.Font.sized(12.0, ui.FACE_REGULAR) }))
+}

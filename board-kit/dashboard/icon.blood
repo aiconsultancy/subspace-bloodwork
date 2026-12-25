@@ -5,7 +5,7 @@
 namespace dashboard
 
 @derive(Eq, Show, Copy)
-pub enum Icon { Grid, List, Flask, Swatch, Search, Reload, Sliders, Check, Cross, Dot }
+pub enum Icon { Grid, List, Flask, Swatch, Search, Reload, Sliders, Check, Cross, Dot, Copy }
 
 /// Draws `icon` in a square of `size` points. It is decorative: label the control that holds it.
 pub fn draw_icon<Msg>(mut v: ui.View<Msg>, key: str, icon: Icon, size: f32, ink: ui.Color) {
@@ -69,6 +69,13 @@ priv fn paint_icon(icon: Icon, k: f32, ink: ui.Color, mut c: ui.canvas.Ctx) {
         .Cross => {
             seg(4.0, 4.0, 12.0, 12.0, k, st, mut c)
             seg(12.0, 4.0, 4.0, 12.0, k, st, mut c)
+        }
+        .Copy => {
+            frame(6.0, 6.0, 13.5, 13.5, k, st, mut c)
+            seg(3.0, 10.0, 2.5, 10.0, k, st, mut c)
+            seg(2.5, 10.0, 2.5, 2.5, k, st, mut c)
+            seg(2.5, 2.5, 10.0, 2.5, k, st, mut c)
+            seg(10.0, 2.5, 10.0, 3.0, k, st, mut c)
         }
         .Dot => seg(8.0, 8.0, 8.01, 8.0, k, ui.canvas.StrokeStyle { width: 6.0 * k, ..st }, mut c)
     }

@@ -1,0 +1,1161 @@
+/// The gallery data: each source component, and what the port has for it.
+///
+/// `name`, `source`, `used_in`, `paths`, `used` and `prefer` come from the Rust catalogue in
+/// `spaces/component-gallery/src/samples`. Change `mapping`, `blood` and `note` when a port changes.
+namespace component_gallery_board
+
+pub const SECTIONS: [Section; 16] = [
+    Section { id: "buttons", title: "Buttons", library: .Subspace, start: 0, count: 12 }
+    Section { id: "choices", title: "Choices", library: .Subspace, start: 12, count: 8 }
+    Section { id: "inputs", title: "Inputs", library: .Subspace, start: 20, count: 12 }
+    Section { id: "menus", title: "Menus", library: .Subspace, start: 32, count: 8 }
+    Section { id: "dialogs", title: "Dialogs", library: .Subspace, start: 40, count: 3 }
+    Section { id: "feedback", title: "Feedback", library: .Subspace, start: 43, count: 14 }
+    Section { id: "content", title: "Content", library: .Subspace, start: 57, count: 22 }
+    Section { id: "messaging", title: "Messaging", library: .Subspace, start: 79, count: 13 }
+    Section { id: "navigation", title: "Navigation and chrome", library: .Subspace, start: 92, count: 9 }
+    Section { id: "lists-and-tables", title: "Lists and tables", library: .Subspace, start: 101, count: 5 }
+    Section { id: "inconsistencies", title: "Inconsistencies (one-offs)", library: .Subspace, start: 106, count: 5 }
+    Section { id: "shell", title: "Shell surfaces", library: .Shell, start: 111, count: 15 }
+    Section { id: "kit-basic", title: "Basic components", library: .Kit, start: 126, count: 37 }
+    Section { id: "kit-form", title: "Form components", library: .Kit, start: 163, count: 13 }
+    Section { id: "kit-layout", title: "Layout components", library: .Kit, start: 176, count: 17 }
+    Section { id: "kit-advanced", title: "Advanced components", library: .Kit, start: 193, count: 17 }
+]
+
+pub const ITEMS: [Item; 210] = [
+    Item {
+        name: "icon_button::IconButton", source: "board-kit/dashboard/src/icon_button.rs"
+        used_in: "Shared icon-bearing actions across boards and the host. This live sample follows the global size. In Settings > Appearance, choose Small, Medium, Large or Extra large to view each size in turn."
+        mapping: .Ported, blood: "dashboard.icon_button", note: ""
+    }
+    Item {
+        name: "icon_button::latched", source: "board-kit/dashboard/src/icon_button.rs"
+        used_in: "Independent toolbar on/off controls, including log Follow and Wrap. The paired states use the toolbar background and current global icon size. Choose each size in Settings > Appearance to compare them."
+        mapping: .ToPort, blood: "dashboard.press", note: "Needs an on state for a toolbar button."
+    }
+    Item {
+        name: "action::action_button", source: "board-kit/dashboard/src/action.rs"
+        used_in: "Labelled actions in every board and the host."
+        mapping: .Ported, blood: "dashboard.button", note: ""
+    }
+    Item {
+        name: "action::ActionState", source: "board-kit/dashboard/src/action.rs"
+        used_in: "Busy and result feedback on action buttons in IRC."
+        mapping: .ToPort, blood: "dashboard.button", note: "Needs busy and result states."
+    }
+    Item {
+        name: "action::menu_button", source: "board-kit/dashboard/src/action.rs"
+        used_in: "Menu-picker triggers in toolbars: Actions, Copilot Agents and GitHub."
+        mapping: .ToPort, blood: "ui.kit.menu_with", note: "Needs a button that shows the current choice and opens a menu."
+    }
+    Item {
+        name: "action::header_button", source: "board-kit/dashboard/src/action.rs"
+        used_in: "Compact header-row actions with busy and disabled states; no board uses it at present."
+        mapping: .ToPort, blood: "dashboard.button", note: "Needs a compact size."
+    }
+    Item {
+        name: "action::icon_button", source: "board-kit/dashboard/src/action.rs"
+        used_in: "Icon-only actions in Space Lab, Web, the detail panel, the composer, chat, shortcuts and toasts."
+        mapping: .Ported, blood: "dashboard.icon_button", note: ""
+    }
+    Item {
+        name: "action::toolbar_button", source: "board-kit/dashboard/src/action.rs"
+        used_in: "Borderless toolbar actions; no board uses it at present."
+        mapping: .Ported, blood: "dashboard.button with .Quiet", note: ""
+    }
+    Item {
+        name: "feedback::retry_action", source: "board-kit/dashboard/src/feedback.rs"
+        used_in: "Retry inside feedback::error_box, feedback::error_box_with_settings and feedback::error_banner."
+        mapping: .ToPort, blood: "dashboard.button", note: "Comes with feedback::error_box."
+    }
+    Item {
+        name: "feedback::recovery_action", source: "board-kit/dashboard/src/feedback.rs"
+        used_in: "Recovery actions in the Terminal board and the host."
+        mapping: .ToPort, blood: "dashboard.button", note: "Comes with feedback::error_box."
+    }
+    Item {
+        name: "feedback::configure_action", source: "board-kit/dashboard/src/feedback.rs"
+        used_in: "The Configure action inside feedback::configuration and feedback::error_box_with_settings."
+        mapping: .ToPort, blood: "dashboard.button", note: "Needs a Configure event in the Space contract."
+    }
+    Item {
+        name: "panel::service_link", source: "board-kit/dashboard/src/panel.rs"
+        used_in: "Open-in-service links in the shared detail panel: Actions, Copilot Agents and GitHub."
+        mapping: .ToPort, blood: "dashboard.button", note: "Needs an event that opens a link in the browser."
+    }
+    Item {
+        name: "segmented::control", source: "board-kit/dashboard/src/segmented.rs"
+        used_in: "Exclusive choices in Actions dialogs, Space Lab and GitHub diff."
+        mapping: .Ported, blood: "dashboard.choice", note: "Labels only; the source also has glyphs."
+    }
+    Item {
+        name: "lozenge::LozengeGroup", source: "board-kit/dashboard/src/lozenge.rs"
+        used_in: "Settings › Layout's navigator position; a navigator at the top draws its rows the same way."
+        mapping: .ToPort, blood: "dashboard.press", note: "Needs arrow keys that choose."
+    }
+    Item {
+        name: "tabs::tab_bar", source: "board-kit/dashboard/src/tabs.rs"
+        used_in: "Section and resource tabs with tabs::tab in Actions, Space Lab, Channels, GitHub, Issues, Terminal, chat, logs and search."
+        mapping: .Kit, blood: "ui.kit.tabs", note: "Text labels only: no glyph, count or busy mark."
+    }
+    Item {
+        name: "tabs::unread_dot", source: "board-kit/dashboard/src/tabs/paint.rs"
+        used_in: "A passive unread mark in shared tabs and Channels conversation titles."
+        mapping: .ToPort, blood: "dashboard.draw_icon", note: "A dot with an accessible name."
+    }
+    Item {
+        name: "tabs::dock::area", source: "board-kit/dashboard/src/tabs/dock.rs"
+        used_in: "Channels conversation docks: the shared tab appearance with native splits, dragging and close callbacks."
+        mapping: .ToPort, blood: "ui.View.on_drag", note: "Needs split panes and tab dragging."
+    }
+    Item {
+        name: "toggle::switch", source: "board-kit/dashboard/src/toggle.rs"
+        used_in: "Every switch: Settings, the theme designer, search sources, Report issue, the native grid and board forms in Web. Its off track, on track and knob keep 3:1 on each surface shown."
+        mapping: .Ported, blood: "dashboard.toggle_row", note: "The switch exists only as part of its row."
+    }
+    Item {
+        name: "toggle::toggle_row", source: "board-kit/dashboard/src/toggle.rs"
+        used_in: "Independent boolean options in forms: Web, Settings, search sources and Report issue."
+        mapping: .Ported, blood: "dashboard.toggle_row", note: ""
+    }
+    Item {
+        name: "slider::control", source: "board-kit/dashboard/src/slider.rs"
+        used_in: "Numeric project values in the Space Lab project view."
+        mapping: .Kit, blood: "ui.kit.slider", note: ""
+    }
+    Item {
+        name: "fields::input", source: "board-kit/dashboard/src/fields.rs"
+        used_in: "Native inputs sized by role in Space Lab, Web and the host."
+        mapping: .Ported, blood: "dashboard.field", note: "One size."
+    }
+    Item {
+        name: "fields::labelled_input", source: "board-kit/dashboard/src/fields.rs"
+        used_in: "Labelled form fields in Actions and IRC dialogs, Space Lab and the host."
+        mapping: .ToPort, blood: "dashboard.field", note: "Needs a visible label beside or above the field."
+    }
+    Item {
+        name: "fields::code_editor", source: "board-kit/dashboard/src/fields.rs"
+        used_in: "Structured text such as JSON and the Markdown editor’s Source mode."
+        mapping: .ToPort, blood: "ui.doc.Document", note: "Needs the multi-line editor and syntax colours."
+    }
+    Item {
+        name: "markdown_editor::MarkdownField", source: "board-kit/dashboard/src/markdown_editor/view.rs"
+        used_in: "Issue descriptions. Edit formatted Markdown or switch to highlighted Source."
+        mapping: .Blocked, blood: "", note: "ui has one style for each text node, so it cannot edit formatted text."
+    }
+    Item {
+        name: "fields::form_field", source: "board-kit/dashboard/src/fields.rs"
+        used_in: "Settings rows and board settings editors such as IRC: the label above its control."
+        mapping: .ToPort, blood: "dashboard.field", note: "A label above any control."
+    }
+    Item {
+        name: "fields::heading", source: "board-kit/dashboard/src/fields.rs"
+        used_in: "Group headings inside Settings pages and the IRC network editor."
+        mapping: .Kit, blood: "ui.kit.section_heading", note: ""
+    }
+    Item {
+        name: "fields::note", source: "board-kit/dashboard/src/fields.rs"
+        used_in: "Muted, selectable help under Settings controls."
+        mapping: .ToPort, blood: "dashboard.caption", note: "The text is not selectable: see rich::plain_text."
+    }
+    Item {
+        name: "fields::field_error", source: "board-kit/dashboard/src/fields.rs"
+        used_in: "Validation messages under Settings and IRC editor fields."
+        mapping: .ToPort, blood: "dashboard.caption", note: "Error text below a field."
+    }
+    Item {
+        name: "fields::path_input", source: "board-kit/dashboard/src/fields.rs"
+        used_in: "File paths with a Choose… button in the IRC network editor."
+        mapping: .Blocked, blood: "", note: "ui.desktop has no file dialog on Linux."
+    }
+    Item {
+        name: "fields::textarea", source: "board-kit/dashboard/src/fields.rs"
+        used_in: "The Issues editor's multiline description."
+        mapping: .ToPort, blood: "ui.doc.Document", note: "Needs the multi-line editor. ui.app does not send keys to View.editor."
+    }
+    Item {
+        name: "secret::secret_field", source: "board-kit/dashboard/src/secret.rs"
+        used_in: "Saved tokens in Settings and passwords in the IRC network editor; the saved value is never shown."
+        mapping: .Blocked, blood: "", note: "ui has no masked text field."
+    }
+    Item {
+        name: "reveal::button", source: "board-kit/dashboard/src/reveal.rs"
+        used_in: "Show in Finder for config.json in Settings > General and the Channels Space."
+        mapping: .ToPort, blood: "std.sys.Process", note: "ui.desktop cannot do it on Linux; a D-Bus call can."
+    }
+    Item {
+        name: "anchored::dropdown_menu", source: "board-kit/dashboard/src/anchored.rs"
+        used_in: "Native popup menus on a button in Space Lab, the help dock and the chat toolbar."
+        mapping: .Kit, blood: "ui.kit.menu_with", note: ""
+    }
+    Item {
+        name: "anchored::select", source: "board-kit/dashboard/src/anchored.rs"
+        used_in: "Native selects in the Web manager, Space Lab and the host Settings."
+        mapping: .Kit, blood: "ui.kit.select", note: ""
+    }
+    Item {
+        name: "anchored::color_select", source: "board-kit/dashboard/src/anchored.rs"
+        used_in: "Every colour in the theme designer."
+        mapping: .ToPort, blood: "ui.kit.popover", note: "Needs the colour picker."
+    }
+    Item {
+        name: "menu::MenuAnchors", source: "board-kit/dashboard/src/menu/anchors.rs"
+        used_in: "Filterable pickers in Actions, Copilot Agents, GitHub and chat, and the paginated Parent tracker search in Issues."
+        mapping: .ToPort, blood: "ui.kit.popover", note: "A menu with a search field."
+    }
+    Item {
+        name: "anchored::Anchor", source: "board-kit/dashboard/src/anchored.rs"
+        used_in: "The retained host of Subspace's searchable menus. Escape and an outside press close it, and focus returns to the trigger."
+        mapping: .Kit, blood: "ui.kit.popover", note: "Escape and an outside press close it."
+    }
+    Item {
+        name: "anchored::form_popover", source: "board-kit/dashboard/src/anchored.rs"
+        used_in: "The Actions Filters panel stays open while you change values."
+        mapping: .Kit, blood: "ui.kit.popover", note: ""
+    }
+    Item {
+        name: "row_menu::RowMenu", source: "board-kit/dashboard/src/row_menu.rs"
+        used_in: "The standard right-click menu, in seven groups: shared list rows, group headers, the detail panel, navigator rows and the Space tab."
+        mapping: .Blocked, blood: "", note: "The Linux host of ui 0.0.23 does not report the right mouse button."
+    }
+    Item {
+        name: "repositories::RepositoryPicker", source: "board-kit/dashboard/src/repositories.rs"
+        used_in: "The PRs board's Repositories control and Settings' Add repository…"
+        mapping: .ToPort, blood: "ui.kit.popover", note: "Needs menu::MenuAnchors and the GitHub client."
+    }
+    Item {
+        name: "dialog::frame", source: "board-kit/dashboard/src/dialog.rs"
+        used_in: "Board dialogs in Actions, IRC, Terminal and the host."
+        mapping: .Kit, blood: "ui.kit.dialog", note: ""
+    }
+    Item {
+        name: "dialog::footer", source: "board-kit/dashboard/src/dialog.rs"
+        used_in: "Dialog action rows in the same boards as dialog::frame."
+        mapping: .ToPort, blood: "dashboard.button", note: "A row of dialog actions."
+    }
+    Item {
+        name: "dialog::backdrop", source: "board-kit/dashboard/src/dialog.rs"
+        used_in: "The dimmed modal layer behind dialog frames, drawn here inside a bounded box."
+        mapping: .Kit, blood: "ui.kit.dialog", note: "The dialog draws its own backdrop."
+    }
+    Item {
+        name: "copy_details::CopyDetails", source: "board-kit/dashboard/src/copy_details.rs"
+        used_in: "Error details in chat failures, update errors and About diagnostics. Fixture diagnostics only in this gallery."
+        mapping: .ToPort, blood: "dashboard.Event.Copy", note: "Error text with a copy button."
+    }
+    Item {
+        name: "github_sign_in::status", source: "board-kit/dashboard/src/github_sign_in/view.rs"
+        used_in: "Sign in with GitHub on Settings › Account and in chat when its account is missing or rejected. Fixture codes only in this gallery."
+        mapping: .ToPort, blood: "dashboard.button", note: "The GitHub sign-in service comes first."
+    }
+    Item {
+        name: "feedback::skeleton", source: "board-kit/dashboard/src/feedback.rs"
+        used_in: "First-load placeholders in GitHub diff and the shared list."
+        mapping: .Kit, blood: "ui.kit.skeleton", note: ""
+    }
+    Item {
+        name: "feedback::text_skeleton", source: "board-kit/dashboard/src/feedback.rs"
+        used_in: "Not used yet. Detail panels will hold the place of a description while it loads."
+        mapping: .Kit, blood: "ui.kit.skeleton_lines", note: ""
+    }
+    Item {
+        name: "feedback::loading_line", source: "board-kit/dashboard/src/feedback.rs"
+        used_in: "Inline loading text in Actions, GitHub and Web, and loading notes under shared list groups."
+        mapping: .ToPort, blood: "ui.kit.spinner", note: "A spinner with a line of text."
+    }
+    Item {
+        name: "feedback::empty_line", source: "board-kit/dashboard/src/feedback.rs"
+        used_in: "Empty notes under shared list groups, such as an Actions repository whose filter matches no run."
+        mapping: .ToPort, blood: "dashboard.caption", note: ""
+    }
+    Item {
+        name: "feedback::empty", source: "board-kit/dashboard/src/feedback.rs"
+        used_in: "Empty states in Actions, GitHub diff and Terminal."
+        mapping: .Kit, blood: "ui.kit.empty_state", note: "Its symbol draws an empty box on Linux."
+    }
+    Item {
+        name: "feedback::configuration", source: "board-kit/dashboard/src/feedback.rs"
+        used_in: "The shared list's empty message with a hint."
+        mapping: .ToPort, blood: "ui.kit.empty_state", note: "Needs a Configure event in the Space contract."
+    }
+    Item {
+        name: "feedback::error_box", source: "board-kit/dashboard/src/feedback.rs"
+        used_in: "Board-wide load failures in GitHub diff and Web."
+        mapping: .Kit, blood: "ui.kit.callout", note: "Without the Retry button."
+    }
+    Item {
+        name: "feedback::error_box_with_settings", source: "board-kit/dashboard/src/feedback.rs"
+        used_in: "Shared list load failures that offer Configure."
+        mapping: .ToPort, blood: "ui.kit.callout", note: "Needs action buttons."
+    }
+    Item {
+        name: "feedback::error_box_with_actions", source: "board-kit/dashboard/src/feedback.rs"
+        used_in: "Load failures with board-owned actions in Terminal."
+        mapping: .ToPort, blood: "ui.kit.callout", note: "Needs action buttons."
+    }
+    Item {
+        name: "feedback::error_banner", source: "board-kit/dashboard/src/feedback.rs"
+        used_in: "Partial failures above content in Copilot Agents, GitHub diff and the shared list."
+        mapping: .Kit, blood: "ui.kit.callout", note: "Without the Retry button."
+    }
+    Item {
+        name: "feedback::error_banner_with_actions", source: "board-kit/dashboard/src/feedback.rs"
+        used_in: "The Actions run graph banner."
+        mapping: .ToPort, blood: "ui.kit.callout", note: "Needs action buttons."
+    }
+    Item {
+        name: "Toast", source: "board-kit/dashboard/src/lib.rs"
+        used_in: "Short results in every board through DashboardEvent::Toast; the shell draws the stack. Toast::action adds one command, such as the Issues Inbox's Undo after Mark read."
+        mapping: .Ported, blood: "dashboard.Outbox.info", note: "The shell draws it. Links are not ported."
+    }
+    Item {
+        name: "activity_mark::ActivityMark", source: "board-kit/dashboard/src/activity_mark.rs"
+        used_in: "Active agent turns in Channels and the Subspace toolbar while the current Space is busy."
+        mapping: .ToPort, blood: "ui.View.canvas", note: "An animated mark."
+    }
+    Item {
+        name: "gpu_view::GpuView", source: "board-kit/dashboard/src/gpu_view.rs"
+        used_in: "Custom GPU rendering with wgpu, such as a Space's 3D view. Renders only on demand and stops while hidden; zero copy on macOS. Drag the cube to orbit it."
+        mapping: .Blocked, blood: "", note: "The Linux host of ui has no external textures."
+    }
+    Item {
+        name: "animated_collapsible::AnimatedCollapsible", source: "board-kit/dashboard/src/animated_collapsible.rs"
+        used_in: "Channels summaries: measured height and opacity, reversible over 200 ms with reduced motion support."
+        mapping: .Kit, blood: "ui.kit.accordion_section", note: ""
+    }
+    Item {
+        name: "reference_card::surface", source: "board-kit/dashboard/src/reference_card.rs"
+        used_in: "Channels issue, pull request and document tiles on the shared card surface and 2 px edge, chips and status pills."
+        mapping: .ToPort, blood: "dashboard.press", note: ""
+    }
+    Item {
+        name: "reference_card::frame", source: "board-kit/dashboard/src/reference_card.rs"
+        used_in: "Channels issue, pull request, decision and document hover cards: the shared card surface and 2 px edge with a lifting shadow, and coloured status pills."
+        mapping: .ToPort, blood: "ui.kit.tooltip_with", note: "A hover card with its own content."
+    }
+    Item {
+        name: "media::tile", source: "board-kit/dashboard/src/media.rs"
+        used_in: "Private image previews in Issues, with native Open and Retry actions."
+        mapping: .ToPort, blood: "ui.View.image", note: "A Space cannot upload an image to the window yet."
+    }
+    Item {
+        name: "media::file_chip", source: "board-kit/dashboard/src/media.rs"
+        used_in: "File metadata in Issues descriptions and comments."
+        mapping: .ToPort, blood: "dashboard.press", note: ""
+    }
+    Item {
+        name: "media::thumbnail", source: "board-kit/dashboard/src/media.rs"
+        used_in: "Attachment thumbnails in a message, and the unavailable chip for missing or expired attachments."
+        mapping: .ToPort, blood: "ui.View.image", note: "A Space cannot upload an image to the window yet."
+    }
+    Item {
+        name: "badge::badge", source: "board-kit/dashboard/src/badge.rs"
+        used_in: "Host switcher tab counts and menu digit hints; no board uses it yet."
+        mapping: .Ported, blood: "dashboard.count", note: ""
+    }
+    Item {
+        name: "badge::attention", source: "board-kit/dashboard/src/badge/attention.rs"
+        used_in: "Waiting work on a navigator row: Comms in Channels and Inbox in Issues. A red @ leads the count while a mention or an assignment waits; badge::count_label gives the same 99+ words to a Space's switcher badge."
+        mapping: .ToPort, blood: "dashboard.count", note: "A red mark before the count."
+    }
+    Item {
+        name: "badge::Pill", source: "board-kit/dashboard/src/badge/pill.rs"
+        used_in: "Channels composer draft limits."
+        mapping: .Kit, blood: "ui.kit.badge", note: ""
+    }
+    Item {
+        name: "truncated::text", source: "board-kit/dashboard/src/truncated.rs"
+        used_in: "Shortened titles with the full text on hover in Space Lab, GitHub, chat and the host."
+        mapping: .ToPort, blood: "ui.kit.tooltip_with", note: "Shortened text with the full text on hover."
+    }
+    Item {
+        name: "rich::plain_text", source: "board-kit/dashboard/src/rich.rs"
+        used_in: "Selectable plain text with a copy menu in Actions, GitHub, IRC and the host."
+        mapping: .Blocked, blood: "", note: "ui cannot select text outside a field."
+    }
+    Item {
+        name: "rich::rich_text", source: "board-kit/dashboard/src/rich.rs"
+        used_in: "Markdown and HTML bodies in GitHub and the host."
+        mapping: .Blocked, blood: "", note: "ui has one style for each text node, and cannot select text outside a field."
+    }
+    Item {
+        name: "find_in_page::surface", source: "board-kit/dashboard/src/find_in_page.rs"
+        used_in: "Local text find in each Space and Help, with native selection retained."
+        mapping: .ToPort, blood: "ui.View.paint_rect", note: "Marks need the position of text inside a line."
+    }
+    Item {
+        name: "typography::group_heading", source: "board-kit/dashboard/src/typography.rs"
+        used_in: "Group header titles in GitHub and the host."
+        mapping: .Kit, blood: "ui.kit.section_heading", note: ""
+    }
+    Item {
+        name: "toolbar_label::label", source: "board-kit/dashboard/src/toolbar_label.rs"
+        used_in: "A toolbar fact with nothing to choose: the GitHub Space's account when only one is signed in."
+        mapping: .ToPort, blood: "dashboard.caption", note: ""
+    }
+    Item {
+        name: "avatar::person", source: "board-kit/dashboard/src/avatar.rs"
+        used_in: "Chat member avatars; no board uses it at present."
+        mapping: .Kit, blood: "ui.kit.avatar_initials", note: ""
+    }
+    Item {
+        name: "avatar::group", source: "board-kit/dashboard/src/avatar.rs"
+        used_in: "Group chat avatars; no board uses it at present."
+        mapping: .ToPort, blood: "ui.kit.avatar_initials", note: "Overlapping avatars."
+    }
+    Item {
+        name: "links::external", source: "board-kit/dashboard/src/links.rs"
+        used_in: "External links in the host."
+        mapping: .ToPort, blood: "dashboard.button", note: "Needs an event that opens a link in the browser."
+    }
+    Item {
+        name: "links::external_marked", source: "board-kit/dashboard/src/links.rs"
+        used_in: "External links with a trailing mark."
+        mapping: .ToPort, blood: "dashboard.button", note: "Needs an event that opens a link in the browser."
+    }
+    Item {
+        name: "links::external_marked_with_label", source: "board-kit/dashboard/src/links.rs"
+        used_in: "Decision evidence links show a host and announce the destination's purpose."
+        mapping: .ToPort, blood: "dashboard.button", note: "Needs an event that opens a link in the browser."
+    }
+    Item {
+        name: "chat_input::ChatInput", source: "board-kit/dashboard/src/chat_input.rs"
+        used_in: "The host chat panel's agent input and IRC's plain-text message input."
+        mapping: .ToPort, blood: "ui.doc.Document", note: "Needs the multi-line editor."
+    }
+    Item {
+        name: "chat_input::file_drop::target", source: "board-kit/dashboard/src/chat_input/file_drop.rs"
+        used_in: "File attachments in the channel and Thread composers."
+        mapping: .Blocked, blood: "", note: "The Linux host of ui does not report dropped files."
+    }
+    Item {
+        name: "chat_input::completion::CompletionList", source: "board-kit/dashboard/src/chat_input/completion.rs"
+        used_in: "Chat commands, people and channels, and reference suggestions in decision forms."
+        mapping: .ToPort, blood: "ui.kit.menu_with", note: "A list that follows the caret."
+    }
+    Item {
+        name: "composer::Composer", source: "board-kit/dashboard/src/composer.rs"
+        used_in: "Markdown comments and reviews in the PRs and Issues boards."
+        mapping: .ToPort, blood: "ui.doc.Document", note: "Needs the multi-line editor."
+    }
+    Item {
+        name: "composer::mention::MentionCompletion", source: "board-kit/dashboard/src/composer/mention.rs"
+        used_in: "@mentions in Issues and Decisions comments."
+        mapping: .ToPort, blood: "ui.kit.menu_with", note: "A list that follows the caret."
+    }
+    Item {
+        name: "comment_thread::CommentRow", source: "board-kit/dashboard/src/comment_thread.rs"
+        used_in: "Comments and their replies in Issues and Decisions."
+        mapping: .Blocked, blood: "", note: "Needs rich::rich_text for the comment."
+    }
+    Item {
+        name: "chat_bubble::bubble", source: "board-kit/dashboard/src/chat_bubble.rs"
+        used_in: "Copilot chat transcript bubbles."
+        mapping: .ToPort, blood: "ui.kit.card", note: "A surface that hugs its content."
+    }
+    Item {
+        name: "chat_bubble::message", source: "board-kit/dashboard/src/chat_bubble.rs"
+        used_in: "IRC transcript rows: a native message with a stable identity."
+        mapping: .ToPort, blood: "ui.kit.card", note: ""
+    }
+    Item {
+        name: "avatar::sender", source: "board-kit/dashboard/src/avatar.rs"
+        used_in: "The sender column of IRC transcripts."
+        mapping: .ToPort, blood: "ui.kit.avatar_initials", note: ""
+    }
+    Item {
+        name: "avatar::member", source: "board-kit/dashboard/src/avatar.rs"
+        used_in: "IRC member lists."
+        mapping: .ToPort, blood: "ui.kit.avatar_initials", note: ""
+    }
+    Item {
+        name: "avatar::agent", source: "board-kit/dashboard/src/avatar/agent.rs"
+        used_in: "Captains and the rear admiral in Channels: the transcript gutter, member lists and the channel heading."
+        mapping: .ToPort, blood: "ui.kit.avatar_initials", note: "A square avatar with a glyph."
+    }
+    Item {
+        name: "avatar::external", source: "board-kit/dashboard/src/avatar/external.rs"
+        used_in: "A person relayed from outside the conversation; no Space uses it yet."
+        mapping: .ToPort, blood: "ui.kit.avatar_initials", note: ""
+    }
+    Item {
+        name: "avatar::crew_meter", source: "board-kit/dashboard/src/avatar/crew.rs"
+        used_in: "How many of an agent's crew are busy; its `activity_dot` is Channels' ship and presence dot."
+        mapping: .ToPort, blood: "ui.View.canvas_static", note: ""
+    }
+    Item {
+        name: "glass::nav_button", source: "board-kit/dashboard/src/glass.rs"
+        used_in: "The shell's board tabs and vertical navigation rail."
+        mapping: .ToPort, blood: "dashboard.press", note: "The glass material is only on macOS. The flat form is the shell tab."
+    }
+    Item {
+        name: "glass::control", source: "board-kit/dashboard/src/glass.rs"
+        used_in: "Outlined and quiet toolbar buttons when the theme chooses glass. The material follows Theme Designer."
+        mapping: .ToPort, blood: "dashboard.press", note: "The glass material is only on macOS."
+    }
+    Item {
+        name: "overflow_toolbar::OverflowToolbar", source: "board-kit/dashboard/src/overflow_toolbar.rs"
+        used_in: "Board toolbars, shell tabs and global actions: units that do not fit move behind a chevron."
+        mapping: .ToPort, blood: "ui.View.measure_text", note: "Needs measured units and a menu."
+    }
+    Item {
+        name: "surface_header::SurfaceHeader", source: "board-kit/dashboard/src/surface_header.rs"
+        used_in: "The title bar of Logs and Search, which the shell shows in place of a board."
+        mapping: .ToPort, blood: "dashboard.heading", note: ""
+    }
+    Item {
+        name: "tokens::Tokens", source: "board-kit/dashboard/src/tokens.rs"
+        used_in: "Every Subspace colour and size: the active theme mapped to semantic tokens."
+        mapping: .Ported, blood: "dashboard.Tokens", note: "With new themes. The density tokens are not ported."
+    }
+    Item {
+        name: "workspace::Navigator", source: "board-kit/dashboard/src/workspace/navigator.rs"
+        used_in: "Every Space's leading dock: the Space's name in the header, then workspace::nav_section labels and workspace::NavRow rows for its views, projects, networks or repositories. Settings › Layout can hide the name: the navigator body then starts at the top, or a strip-height header stays for a badge or header actions."
+        mapping: .Ported, blood: "dashboard.navigator", note: "A side dock with rows. The top position and menus are not ported."
+    }
+    Item {
+        name: "workspace::Toolbar", source: "board-kit/dashboard/src/workspace/pane.rs"
+        used_in: "Every Space's pane toolbar: search and filters on the leading side, actions on the trailing side. Toolbar::strip makes it the pane's strip where there is no tab strip, as in Projects and Channels."
+        mapping: .ToPort, blood: "ui.View.row", note: ""
+    }
+    Item {
+        name: "workspace::dock_switch", source: "board-kit/dashboard/src/workspace/docks.rs"
+        used_in: "The two ends of the shell's status bar, for the docks the Space on show reports through Dashboard::docks: the navigator's switch first, the inspector's last."
+        mapping: .ToPort, blood: "dashboard.icon_button", note: "Needs docks in the Space contract."
+    }
+    Item {
+        name: "workspace::Pane", source: "board-kit/dashboard/src/workspace/pane.rs"
+        used_in: "Every Space's work area: a tab strip for what is open, a workspace::Toolbar, then the content."
+        mapping: .ToPort, blood: "ui.View.col", note: ""
+    }
+    Item {
+        name: "list::render", source: "board-kit/dashboard/src/list/view.rs"
+        used_in: "The heading and context used by Issues, PRs and Actions, and grouped rows. Select a row, fold a group or use the arrow keys. Actions adds a note while a repository loads or when its filter matches nothing. A failure over retained rows shows the Space's recovery actions and progress note."
+        mapping: .ToPort, blood: "ui.View.list", note: "Grouped rows with a detail panel."
+    }
+    Item {
+        name: "list::GroupCaption", source: "board-kit/dashboard/src/list/view/rows.rs"
+        used_in: "Captions inside a group from ListDashboard::group_captions, such as SHIPS and PEOPLE in a fleet's group. Not rows: the arrow keys pass over them, and folding the group hides them."
+        mapping: .ToPort, blood: "dashboard.caption", note: "Comes with list::render."
+    }
+    Item {
+        name: "workspace::NotificationRow", source: "board-kit/dashboard/src/workspace/notification_row.rs"
+        used_in: "The Issues Inbox: one two-line row per notification, under workspace::NotificationGroup day headings that fold. Click a row to select it and mark it read, Command-click or use the check box to choose several, or right-click for its menu."
+        mapping: .ToPort, blood: "dashboard.press", note: ""
+    }
+    Item {
+        name: "native_grid::NativeGrid", source: "board-kit/dashboard/src/native_grid.rs"
+        used_in: "Tabular results in the Space Lab project view."
+        mapping: .ToPort, blood: "ui.VList", note: "Sorting, filters and cell selection."
+    }
+    Item {
+        name: "chart::Chart", source: "board-kit/dashboard/src/chart.rs"
+        used_in: "Result charts in Space Lab and chat canvases."
+        mapping: .ToPort, blood: "ui.View.canvas", note: "services/charts has the model. A canvas draws at most 256 strokes."
+    }
+    Item {
+        name: "github::mode_switch", source: "Subspace App example: spaces/github/src/detail.rs"
+        used_in: "Review composer mode tabs (Approve, Request changes, Comment) drawn as Divs with px_2, 2 px vertical padding, a 4 px literal radius and a select background when chosen, with no border, role or accessible label; closest shared: segmented::control."
+        mapping: .ToPort, blood: "dashboard.choice", note: "The closest shared control exists; this one-off does not need its own."
+    }
+    Item {
+        name: "space-lab::row_actions", source: "Subspace App example: spaces/space-lab/src/project_settings/view.rs"
+        used_in: "Rows of Neutral action buttons with selected() and toggled() for one exclusive choice (Keep, Replace, Clear); the project browser marks the open project with selected() on Quiet action buttons; closest shared: segmented::control."
+        mapping: .ToPort, blood: "dashboard.choice", note: "The closest shared control exists; this one-off does not need its own."
+    }
+    Item {
+        name: "github::check_run_link", source: "Subspace App example: spaces/github/src/detail/panel.rs"
+        used_in: "Clickable accent arrow Div on check runs that calls links::open; closest shared: links::external."
+        mapping: .ToPort, blood: "dashboard.button", note: "Needs an event that opens a link in the browser."
+    }
+    Item {
+        name: "inline-confirmations", source: "Subspace App example: spaces/web/src/manager/view.rs"
+        used_in: "The Web manager's remove-board confirmation puts the question, a note, Keep board (Neutral) and Remove board (Reject) inline without a frame; closest shared: dialog::frame with dialog::footer."
+        mapping: .ToPort, blood: "dashboard.button", note: ""
+    }
+    Item {
+        name: "inconsistencies::size_and_radius_strip", source: "spaces/component-gallery/src/samples/inconsistencies/strip.rs"
+        used_in: "Plain replica boxes of the measured heights, radii and padding of one-offs and shared controls, side by side; the real one-offs stay in their boards."
+        mapping: .ToPort, blood: "ui.View.rect", note: ""
+    }
+    Item {
+        name: "shell::window", source: "host/app/src/app/shell.rs"
+        used_in: "The window frame: the board, the optional chat pane and Help dock in resizable splits, the status bar and overlays."
+        mapping: .Ported, blood: "shell.draw", note: "Without the chat pane and the Help dock."
+    }
+    Item {
+        name: "shell::toolbar", source: "host/app/src/app/toolbar.rs"
+        used_in: "The title bar: product mark, board tabs as glass capsules with the Add a Space plus after the last one, the board's own toolbar and the global actions, each overflowing behind a chevron."
+        mapping: .Ported, blood: "shell.draw", note: "Without overflow, or controls of the Space."
+    }
+    Item {
+        name: "shell::navigation_rail", source: "host/app/src/app/navigation.rs"
+        used_in: "The optional vertical board navigation, collapsible to icons, ending with the Add a Space plus."
+        mapping: .ToPort, blood: "dashboard.navigator", note: ""
+    }
+    Item {
+        name: "shell::status_bar", source: "host/app/src/status_bar.rs"
+        used_in: "The Space on show's dock switches at its two ends, board status, the chat engine's state and the always-flat About, Report issue, Commands and Help buttons."
+        mapping: .Ported, blood: "shell.draw", note: "The status of the Space and the keys only."
+    }
+    Item {
+        name: "shell::command_palette", source: "host/app/src/app/palette_view.rs"
+        used_in: "Shell and board commands, and the / item search."
+        mapping: .Ported, blood: "shell.Palette", note: "Without second lists."
+    }
+    Item {
+        name: "shell::help", source: "host/app/src/app/help.rs"
+        used_in: "Global keys, board guides, the shortcut list and app-wide About help."
+        mapping: .Blocked, blood: "", note: "Needs rich::rich_text for the guides."
+    }
+    Item {
+        name: "shell::settings_dialog", source: "host/app/src/app/settings_dialog.rs"
+        used_in: "The Settings tree, pages and forms, with Save and Cancel."
+        mapping: .Ported, blood: "shell.draw", note: "Appearance, Spaces and keys only. It does not save."
+    }
+    Item {
+        name: "shell::about_dialog", source: "host/app/src/app/about_dialog.rs"
+        used_in: "Theme-aware product logo, name, version and channel; updates, repository, diagnostics and verbatim product credits. Open the real dialog to inspect every state."
+        mapping: .ToPort, blood: "ui.kit.dialog", note: ""
+    }
+    Item {
+        name: "shell::report_issue", source: "host/report-issue/src/lib.rs"
+        used_in: "The Report issue form, its diagnostics and image previews."
+        mapping: .Blocked, blood: "", note: "Needs the crate host/report-issue."
+    }
+    Item {
+        name: "shell::theme_designer", source: "host/app/src/jig/view.rs"
+        used_in: "Live theme, typography, density and colour editing; every edit previews in the whole window, this gallery included."
+        mapping: .ToPort, blood: "ui.kit.slider", note: "Needs the colour picker and the density tokens."
+    }
+    Item {
+        name: "shell::toasts", source: "host/app/src/app/toasts.rs"
+        used_in: "The stack that shows board Toasts."
+        mapping: .Ported, blood: "shell.draw", note: ""
+    }
+    Item {
+        name: "shell::chat_panel", source: "host/chat/src/lib.rs"
+        used_in: "The agent chat pane: tabs, transcript, approvals, sessions, input and attachments."
+        mapping: .Blocked, blood: "", note: "Needs the crate host/chat, and rich::rich_text for replies."
+    }
+    Item {
+        name: "shell::chat_canvas", source: "host/chat/src/agent_chat/canvas.rs"
+        used_in: "Copilot's chart, diagram and drawing area beside a chat."
+        mapping: .Blocked, blood: "", note: "Needs the crate host/chat."
+    }
+    Item {
+        name: "shell::search_view", source: "host/search-ui/src/search_view.rs"
+        used_in: "Full-text search across boards, shown in place of the board."
+        mapping: .Blocked, blood: "", note: "Needs the crate host/search-ui."
+    }
+    Item {
+        name: "shell::log_view", source: "board-kit/dashboard/src/log_view.rs"
+        used_in: "The app log, shown in place of the board. It shows real records, so the gallery opens it rather than drawing a copy."
+        mapping: .ToPort, blood: "ui.VList", note: "Needs the log module of services/core."
+    }
+    Item {
+        name: "gpui_kit::component::accordion::Accordion", source: "gpui-component 0.9.1: src/accordion.rs"
+        used_in: "The theme designer's collapsible sections."
+        mapping: .Kit, blood: "ui.kit.accordion_section", note: ""
+        kit: true, used: true, paths: "accordion::Accordion", prefer: ""
+    }
+    Item {
+        name: "gpui_kit::component::alert::Alert", source: "gpui-component 0.9.1: src/alert.rs"
+        used_in: "Not used by the Framework outside the gallery."
+        mapping: .Kit, blood: "ui.kit.callout", note: ""
+        kit: true, used: false, paths: "alert::Alert", prefer: ""
+    }
+    Item {
+        name: "gpui_kit::component::attachment::Attachment", source: "gpui-component 0.9.1: src/attachment.rs"
+        used_in: "Image and file drafts in the chat composer."
+        mapping: .ToPort, blood: "dashboard.press", note: ""
+        kit: true, used: true, paths: "attachment::Attachment", prefer: ""
+    }
+    Item {
+        name: "gpui_kit::component::avatar::Avatar", source: "gpui-component 0.9.1: src/avatar/avatar.rs"
+        used_in: "Behind the shared avatar helpers for people and chat members."
+        mapping: .Kit, blood: "ui.kit.avatar_initials, avatar_image", note: ""
+        kit: true, used: true, paths: "avatar::Avatar avatar::AvatarGroup", prefer: "avatar::person"
+    }
+    Item {
+        name: "gpui_kit::component::badge::Badge", source: "gpui-component 0.9.1: src/badge.rs"
+        used_in: "Not used in Subspace yet; Subspace's count pill is the shared badge::badge."
+        mapping: .ToPort, blood: "dashboard.count", note: "A count on the corner of another control."
+        kit: true, used: false, paths: "badge::Badge", prefer: "badge::badge"
+    }
+    Item {
+        name: "gpui_kit::component::breadcrumb::Breadcrumb", source: "gpui-component 0.9.1: src/breadcrumb.rs"
+        used_in: "Not used in Subspace yet."
+        mapping: .ToPort, blood: "dashboard.button", note: ""
+        kit: true, used: false, paths: "breadcrumb::Breadcrumb", prefer: ""
+    }
+    Item {
+        name: "gpui_kit::component::bubble::Bubble", source: "gpui-component 0.9.1: src/bubble.rs"
+        used_in: "Chat bubbles through the shared chat_bubble helpers."
+        mapping: .ToPort, blood: "ui.kit.card", note: ""
+        kit: true, used: true, paths: "bubble::Bubble", prefer: "chat_bubble::bubble"
+    }
+    Item {
+        name: "gpui_kit::component::button::Button", source: "gpui-component 0.9.1: src/button/button.rs"
+        used_in: "Every Subspace button, through icon_button::IconButton and the action constructors."
+        mapping: .Kit, blood: "ui.kit.button", note: "Its accent is not the product accent: use dashboard.button."
+        kit: true, used: true, paths: "button::Button button::ButtonGroup", prefer: "action::action_button"
+    }
+    Item {
+        name: "gpui_kit::component::checkbox::Checkbox", source: "gpui-component 0.9.1: src/checkbox.rs"
+        used_in: "Not used in Subspace yet. Use it for independent choices in a list; forms use toggle::switch."
+        mapping: .Kit, blood: "ui.kit.checkbox", note: ""
+        kit: true, used: false, paths: "checkbox::Checkbox", prefer: ""
+    }
+    Item {
+        name: "gpui_kit::component::clipboard::Clipboard", source: "gpui-component 0.9.1: src/clipboard.rs"
+        used_in: "The gallery's copy-name button; not used elsewhere in Subspace."
+        mapping: .Ported, blood: "dashboard.Event.Copy", note: "A Space asks the shell to copy the text."
+        kit: true, used: false, paths: "clipboard::Clipboard", prefer: ""
+    }
+    Item {
+        name: "gpui_kit::component::collapsible::Collapsible", source: "gpui-component 0.9.1: src/collapsible.rs"
+        used_in: "Disclosure sections in Help contents, chat failure details, Report issue diagnostics and the GitHub token under Advanced on Settings › Account."
+        mapping: .Kit, blood: "ui.kit.accordion_section", note: ""
+        kit: true, used: true, paths: "collapsible::Collapsible", prefer: ""
+    }
+    Item {
+        name: "gpui_kit::component::button::DropdownButton", source: "gpui-component 0.9.1: src/button/dropdown_button.rs"
+        used_in: "Not used in Subspace. Its menu attaches with .dropdown_menu, which Subspace routes through anchored, so this sample shows the split button without its menu."
+        mapping: .ToPort, blood: "ui.kit.menu_with", note: "A button with a menu beside it."
+        kit: true, used: false, paths: "button::DropdownButton", prefer: "anchored::dropdown_menu"
+    }
+    Item {
+        name: "gpui_kit::component::empty::Empty", source: "gpui-component 0.9.1: src/empty.rs"
+        used_in: "Not used in Subspace; empty states use the shared feedback::empty."
+        mapping: .Kit, blood: "ui.kit.empty_state", note: "Its symbol draws an empty box on Linux."
+        kit: true, used: false, paths: "empty::Empty", prefer: "feedback::empty"
+    }
+    Item {
+        name: "gpui_kit::component::Icon", source: "gpui-component 0.9.1: src/icon.rs"
+        used_in: "Every glyph, with Subspace's Lucide IconNames."
+        mapping: .ToPort, blood: "pkg svg", note: "Needs board-kit/lucide. dashboard.draw_icon has ten shapes."
+        kit: true, used: true, paths: "Icon IconName", prefer: ""
+    }
+    Item {
+        name: "gpui_kit::img", source: "GPUI: the img element, re-exported by gpui_kit"
+        used_in: "Product logos and chat canvas drawings."
+        mapping: .Ui, blood: "ui.View.image", note: "A Space cannot upload an image to the window yet."
+        kit: true, used: true, paths: "img(", prefer: ""
+    }
+    Item {
+        name: "gpui_kit::component::kbd::Kbd", source: "gpui-component 0.9.1: src/kbd.rs"
+        used_in: "Not used in Subspace yet; shortcuts show as text in menus and help."
+        mapping: .Kit, blood: "ui.kit.kbd", note: ""
+        kit: true, used: false, paths: "kbd::Kbd", prefer: ""
+    }
+    Item {
+        name: "gpui_kit::component::label::Label", source: "gpui-component 0.9.1: src/label.rs"
+        used_in: "Not used in Subspace yet; forms label fields with fields::form_field."
+        mapping: .Ui, blood: "ui.View.text", note: ""
+        kit: true, used: false, paths: "label::Label", prefer: "fields::form_field"
+    }
+    Item {
+        name: "gpui_kit::component::link::Link", source: "gpui-component 0.9.1: src/link.rs"
+        used_in: "External links, through the shared links::external."
+        mapping: .ToPort, blood: "dashboard.button", note: "Needs an event that opens a link in the browser."
+        kit: true, used: true, paths: "link::Link Link", prefer: "links::external"
+    }
+    Item {
+        name: "gpui_kit::component::marker::Marker", source: "gpui-component 0.9.1: src/marker.rs"
+        used_in: "Not used in Subspace yet; transcripts draw their own day separators."
+        mapping: .ToPort, blood: "ui.kit.divider_h", note: "A line with text in it."
+        kit: true, used: false, paths: "marker::Marker", prefer: ""
+    }
+    Item {
+        name: "gpui_kit::component::message::Message", source: "gpui-component 0.9.1: src/message.rs"
+        used_in: "Chat and IRC transcript rows, through chat_bubble::message."
+        mapping: .ToPort, blood: "ui.kit.card", note: ""
+        kit: true, used: true, paths: "message::Message", prefer: "chat_bubble::message"
+    }
+    Item {
+        name: "gpui_kit::component::message_scroller::MessageScroller", source: "gpui-component 0.9.1: src/message_scroller.rs"
+        used_in: "Not used in the Framework; Spaces use it for chat transcripts."
+        mapping: .ToPort, blood: "ui.VList", note: "A list that stays at its end."
+        kit: true, used: false, paths: "message_scroller::MessageScroller", prefer: ""
+    }
+    Item {
+        name: "gpui_kit::component::pagination::Pagination", source: "gpui-component 0.9.1: src/pagination.rs"
+        used_in: "Not used in Subspace yet."
+        mapping: .ToPort, blood: "dashboard.button", note: ""
+        kit: true, used: false, paths: "pagination::Pagination", prefer: ""
+    }
+    Item {
+        name: "gpui_kit::component::progress::Progress", source: "gpui-component 0.9.1: src/progress/progress.rs"
+        used_in: "The update download bar in the About dialog."
+        mapping: .Kit, blood: "ui.kit.progress_bar", note: ""
+        kit: true, used: true, paths: "progress::Progress progress::ProgressCircle", prefer: ""
+    }
+    Item {
+        name: "gpui_kit::component::questionnaire::Questionnaire", source: "gpui-component 0.9.1: src/questionnaire/mod.rs"
+        used_in: "Not used in Subspace yet."
+        mapping: .ToPort, blood: "ui.kit.radio_group", note: ""
+        kit: true, used: false, paths: "questionnaire::Questionnaire", prefer: ""
+    }
+    Item {
+        name: "gpui_kit::component::radio::Radio", source: "gpui-component 0.9.1: src/radio.rs"
+        used_in: "Not used in Subspace yet. Use a radio group for a small visible set of exclusive choices."
+        mapping: .Kit, blood: "ui.kit.radio_group", note: ""
+        kit: true, used: false, paths: "radio::Radio radio::RadioGroup", prefer: "segmented::control"
+    }
+    Item {
+        name: "gpui_kit::component::rating::Rating", source: "gpui-component 0.9.1: src/rating.rs"
+        used_in: "Not used in Subspace yet."
+        mapping: .ToPort, blood: "ui.View.canvas_static", note: ""
+        kit: true, used: false, paths: "rating::Rating", prefer: ""
+    }
+    Item {
+        name: "gpui_kit::component::separator::Separator", source: "gpui-component 0.9.1: src/separator.rs"
+        used_in: "Separates format groups in the Markdown editor toolbar."
+        mapping: .Kit, blood: "ui.kit.divider_h, divider_v", note: ""
+        kit: true, used: true, paths: "separator::Separator", prefer: ""
+    }
+    Item {
+        name: "gpui_kit::component::shimmer::ShimmerText", source: "gpui-component 0.9.1: src/shimmer.rs"
+        used_in: "Not used in Subspace yet; the chat status line draws its own accent shimmer."
+        mapping: .ToPort, blood: "ui.View.canvas", note: "Text with a moving highlight."
+        kit: true, used: false, paths: "shimmer::ShimmerText shimmer::ShimmerStyle", prefer: ""
+    }
+    Item {
+        name: "gpui_kit::component::skeleton::Skeleton", source: "gpui-component 0.9.1: src/skeleton.rs"
+        used_in: "Not used directly; loading placeholders use the shared feedback::skeleton."
+        mapping: .Kit, blood: "ui.kit.skeleton", note: ""
+        kit: true, used: false, paths: "skeleton::Skeleton", prefer: "feedback::skeleton"
+    }
+    Item {
+        name: "gpui_kit::component::slider::Slider", source: "gpui-component 0.9.1: src/slider.rs"
+        used_in: "Density sliders in the theme designer and, through slider::control, Space Lab values."
+        mapping: .Kit, blood: "ui.kit.slider", note: ""
+        kit: true, used: true, paths: "slider::Slider", prefer: "slider::control"
+    }
+    Item {
+        name: "gpui_kit::component::spinner::Spinner", source: "gpui-component 0.9.1: src/spinner.rs"
+        used_in: "Busy marks in the status bar and the About update panel."
+        mapping: .Kit, blood: "ui.kit.spinner", note: ""
+        kit: true, used: true, paths: "spinner::Spinner", prefer: ""
+    }
+    Item {
+        name: "gpui_kit::component::stepper::Stepper", source: "gpui-component 0.9.1: src/stepper/stepper.rs"
+        used_in: "Not used in Subspace yet."
+        mapping: .ToPort, blood: "ui.View.row", note: ""
+        kit: true, used: false, paths: "stepper::Stepper", prefer: ""
+    }
+    Item {
+        name: "gpui_kit::component::switch::Switch", source: "gpui-component 0.9.1: src/switch.rs"
+        used_in: "Every switch, built with toggle::switch, which keeps its tracks contrast-safe."
+        mapping: .Kit, blood: "ui.kit.switch", note: "Its accent is not the product accent: use dashboard.toggle_row."
+        kit: true, used: true, paths: "switch::Switch", prefer: "toggle::switch"
+    }
+    Item {
+        name: "gpui_kit::component::tag::Tag", source: "gpui-component 0.9.1: src/tag.rs"
+        used_in: "Status pills through badge::Pill, and the gallery's used and unused marks."
+        mapping: .Kit, blood: "ui.kit.badge", note: ""
+        kit: true, used: true, paths: "tag::Tag", prefer: "badge::Pill"
+    }
+    Item {
+        name: "gpui_kit::component::text::TextView", source: "gpui-component 0.9.1: src/text/compat.rs"
+        used_in: "Markdown and HTML bodies, through the shared rich text."
+        mapping: .Blocked, blood: "", note: "ui has one style for each text node, and cannot select text outside a field."
+        kit: true, used: true, paths: "text::TextView TextView", prefer: "rich::rich_text"
+    }
+    Item {
+        name: "gpui_kit::component::button::Toggle", source: "gpui-component 0.9.1: src/button/toggle.rs"
+        used_in: "Toggles bold, italic and other formatting in the Markdown editor."
+        mapping: .ToPort, blood: "dashboard.press", note: ""
+        kit: true, used: true, paths: "button::Toggle button::ToggleGroup", prefer: "icon_button::latched"
+    }
+    Item {
+        name: "gpui_kit::component::tooltip::Tooltip", source: "gpui-component 0.9.1: src/tooltip.rs"
+        used_in: "Tooltips on buttons and truncated text, and IRC issue cards."
+        mapping: .Kit, blood: "ui.kit.tooltip_with, TooltipState", note: "The program runs the hover timer."
+        kit: true, used: true, paths: "tooltip::Tooltip .tooltip(", prefer: ""
+    }
+    Item {
+        name: "gpui_kit::component::input::Input", source: "gpui-component 0.9.1: src/input/input.rs"
+        used_in: "Every text field, through fields::input and the shared composer and chat input."
+        mapping: .Ui, blood: "ui.View.field, text_field", note: ""
+        kit: true, used: true, paths: "input::Input input::InputState", prefer: "fields::input"
+    }
+    Item {
+        name: "gpui_kit::component::input::Textarea", source: "gpui-component 0.9.1: src/input/textarea.rs"
+        used_in: "Multiline fields: the chat input, the composer, Report issue and the Issues editor."
+        mapping: .ToPort, blood: "ui.doc.Document", note: "Needs the multi-line editor. ui.app does not send keys to View.editor."
+        kit: true, used: true, paths: "input::Textarea input::TextareaState", prefer: "fields::textarea"
+    }
+    Item {
+        name: "gpui_kit::component::input::Editor", source: "gpui-component 0.9.1: src/input/editor.rs"
+        used_in: "Code and JSON fields, through fields::code_editor."
+        mapping: .ToPort, blood: "ui.doc.Document", note: "Needs the multi-line editor and syntax colours from pkg syntax."
+        kit: true, used: true, paths: "input::Editor input::EditorState", prefer: "fields::code_editor"
+    }
+    Item {
+        name: "gpui_kit::component::select::Select", source: "gpui-component 0.9.1: src/select.rs"
+        used_in: "Pickers in Settings, the theme designer, Space Lab and the Web manager, always built with anchored::select."
+        mapping: .Kit, blood: "ui.kit.select", note: ""
+        kit: true, used: true, paths: "select::Select select::SelectState", prefer: "anchored::select"
+    }
+    Item {
+        name: "gpui_kit::component::combobox::Combobox", source: "gpui-component 0.9.1: src/combobox.rs"
+        used_in: "Not used in Subspace yet. Use it for a long, searchable list of choices."
+        mapping: .ToPort, blood: "ui.kit.popover", note: "A select with a search field."
+        kit: true, used: false, paths: "combobox::Combobox combobox::ComboboxState", prefer: ""
+    }
+    Item {
+        name: "gpui_kit::component::input::NumberInput", source: "gpui-component 0.9.1: src/input/number_input.rs"
+        used_in: "Font sizes in Settings > Appearance."
+        mapping: .ToPort, blood: "ui.View.field", note: "Step buttons and a numeric check."
+        kit: true, used: true, paths: "input::NumberInput", prefer: ""
+    }
+    Item {
+        name: "gpui_kit::component::date_picker::DatePicker", source: "gpui-component 0.9.1: src/time/date_picker.rs"
+        used_in: "Not used in Subspace yet."
+        mapping: .ToPort, blood: "ui.kit.popover", note: "Needs the calendar."
+        kit: true, used: false, paths: "date_picker::DatePicker date_picker::DatePickerState", prefer: ""
+    }
+    Item {
+        name: "gpui_kit::component::time_field::TimeField", source: "gpui-component 0.9.1: src/time/time_field.rs"
+        used_in: "Not used in Subspace yet."
+        mapping: .ToPort, blood: "ui.View.field", note: ""
+        kit: true, used: false, paths: "time_field::TimeField time_field::TimeFieldState", prefer: ""
+    }
+    Item {
+        name: "gpui_kit::component::input::OtpInput", source: "gpui-component 0.9.1: src/input/otp_input.rs"
+        used_in: "Not used in Subspace yet."
+        mapping: .ToPort, blood: "ui.View.field", note: ""
+        kit: true, used: false, paths: "input::OtpInput input::OtpState", prefer: ""
+    }
+    Item {
+        name: "gpui_kit::component::speech::SpeechButton", source: "gpui-component 0.9.1: src/speech/button.rs"
+        used_in: "Not used in Subspace. Subspace builds GPUI Kit without its speech feature, so the button shows as unsupported and never opens the microphone."
+        mapping: .Blocked, blood: "", note: "Blood has no microphone or speech package. The source does not use it."
+        kit: true, used: false, paths: "speech::SpeechButton speech::SpeechState", prefer: ""
+    }
+    Item {
+        name: "gpui_kit::component::color_picker::ColorPicker", source: "gpui-component 0.9.1: src/color_picker.rs"
+        used_in: "Through anchored::color_select, every colour in the theme designer."
+        mapping: .ToPort, blood: "ui.View.tris", note: ""
+        kit: true, used: true, paths: "color_picker::ColorPicker color_picker::ColorSelect color_picker::ColorPickerState", prefer: "anchored::color_select"
+    }
+    Item {
+        name: "gpui_kit::component::form::v_form", source: "gpui-component 0.9.1: src/form/form.rs"
+        used_in: "Not used in Subspace; forms stack shared fields::form_field rows."
+        mapping: .ToPort, blood: "ui.View.col", note: ""
+        kit: true, used: false, paths: "form::v_form form::h_form form::field form::Form", prefer: "fields::form_field"
+    }
+    Item {
+        name: "gpui_kit::component::input::InputGroup", source: "gpui-component 0.9.1: src/input/group.rs"
+        used_in: "The chat input's editor and toolbar frame."
+        mapping: .ToPort, blood: "ui.View.field", note: ""
+        kit: true, used: true, paths: "input::InputGroup", prefer: ""
+    }
+    Item {
+        name: "gpui_kit::component::description_list::DescriptionList", source: "gpui-component 0.9.1: src/description_list.rs"
+        used_in: "Not used in Subspace yet; About lists build metadata in its own grid."
+        mapping: .ToPort, blood: "ui.View.grid", note: ""
+        kit: true, used: false, paths: "description_list::DescriptionList", prefer: ""
+    }
+    Item {
+        name: "gpui_kit::component::group_box::GroupBox", source: "gpui-component 0.9.1: src/group_box.rs"
+        used_in: "The About dialog's update panel."
+        mapping: .Kit, blood: "ui.kit.card_titled", note: ""
+        kit: true, used: true, paths: "group_box::GroupBox", prefer: ""
+    }
+    Item {
+        name: "gpui_kit::component::Root", source: "gpui-component 0.9.1: src/root.rs (re-exported from gpui-base)"
+        used_in: "The first view of every Subspace window, through gpui_kit::open_window."
+        mapping: .Ui, blood: "ui.app.Runner", note: ""
+        kit: true, used: true, paths: "Root gpui_kit::open_window(", prefer: ""
+    }
+    Item {
+        name: "gpui_kit::component::Theme", source: "gpui-component 0.9.1: src/theme/mod.rs"
+        used_in: "Every themed colour; Subspace maps it to tokens::Tokens."
+        mapping: .Ui, blood: "ui.Theme, ui.tokens.Theme", note: "Two fixed palettes. dashboard.Tokens has the product themes."
+        kit: true, used: true, paths: "Theme theme::Theme ActiveTheme", prefer: "tokens::Tokens"
+    }
+    Item {
+        name: "gpui_kit::component::dialog::Dialog", source: "gpui-component 0.9.1: src/dialog/dialog.rs"
+        used_in: "About and Settings; board dialogs use the shared dialog frame."
+        mapping: .Kit, blood: "ui.kit.dialog", note: ""
+        kit: true, used: true, paths: "dialog::Dialog .open_dialog(", prefer: "dialog::frame"
+    }
+    Item {
+        name: "gpui_kit::component::dialog::AlertDialog", source: "gpui-component 0.9.1: src/dialog/alert_dialog.rs"
+        used_in: "The unsaved Settings confirmation."
+        mapping: .Kit, blood: "ui.kit.dialog", note: ""
+        kit: true, used: true, paths: "dialog::AlertDialog .open_alert_dialog(", prefer: ""
+    }
+    Item {
+        name: "gpui_kit::component::notification::Notification", source: "gpui-component 0.9.1: src/notification.rs"
+        used_in: "In-app confirmations such as Copy details; board messages use the shell's Toast stack."
+        mapping: .Kit, blood: "ui.kit.toast_stack", note: ""
+        kit: true, used: true, paths: "notification::Notification .push_notification(", prefer: "Toast"
+    }
+    Item {
+        name: "gpui_kit::component::popover::Popover", source: "gpui-component 0.9.1: src/popover.rs"
+        used_in: "Actions filters use the native form popover through anchored::form_popover."
+        mapping: .Kit, blood: "ui.kit.popover", note: ""
+        kit: true, used: true, paths: "popover::Popover", prefer: "anchored::form_popover"
+    }
+    Item {
+        name: "gpui_kit::component::hover_card::HoverCard", source: "gpui-component 0.9.1: src/hover_card.rs"
+        used_in: "Not used in Subspace yet; IRC issue cards use Tooltip::element."
+        mapping: .ToPort, blood: "ui.kit.popover", note: "Opens on hover."
+        kit: true, used: false, paths: "hover_card::HoverCard", prefer: ""
+    }
+    Item {
+        name: "gpui_kit::component::resizable::ResizablePanelGroup", source: "gpui-component 0.9.1: src/resizable.rs (gpui-base)"
+        used_in: "The shell's chat and help split and the navigation rail width."
+        mapping: .ToPort, blood: "ui.View.on_drag", note: ""
+        kit: true, used: true, paths: "resizable::ResizablePanelGroup h_resizable v_resizable resizable_panel ResizableState", prefer: ""
+    }
+    Item {
+        name: "gpui_kit::component::scroll::Scrollable", source: "gpui-component 0.9.1: src/scroll/scrollable.rs"
+        used_in: "Scrollbars in Settings and board viewers."
+        mapping: .Ui, blood: "ui.View.scroll", note: "No horizontal scroll on Linux."
+        kit: true, used: true, paths: "scroll::Scrollbar scroll::Scrollable scroll::ScrollableElement .overflow_y_scrollbar(", prefer: ""
+    }
+    Item {
+        name: "gpui_kit::component::sheet::Sheet", source: "gpui-component 0.9.1: src/sheet.rs"
+        used_in: "Not used in Subspace yet."
+        mapping: .Kit, blood: "ui.kit.drawer", note: ""
+        kit: true, used: false, paths: "sheet::Sheet .open_sheet(", prefer: ""
+    }
+    Item {
+        name: "gpui_kit::component::sidebar::Sidebar", source: "gpui-component 0.9.1: src/sidebar/mod.rs"
+        used_in: "The gallery's own navigation; Settings and the rail use shell compositions."
+        mapping: .ToPort, blood: "dashboard.navigator", note: "Collapsing is not ported."
+        kit: true, used: false, paths: "sidebar::Sidebar", prefer: ""
+    }
+    Item {
+        name: "gpui_kit::component::status_bar::StatusBar", source: "gpui-component 0.9.1: src/status_bar.rs"
+        used_in: "The window status bar."
+        mapping: .Ported, blood: "shell.draw", note: ""
+        kit: true, used: true, paths: "status_bar::StatusBar", prefer: ""
+    }
+    Item {
+        name: "gpui_kit::component::toolbar::Toolbar", source: "gpui-component 0.9.1: src/toolbar.rs"
+        used_in: "Hosts the Markdown editor’s formatting controls."
+        mapping: .ToPort, blood: "ui.View.row", note: ""
+        kit: true, used: true, paths: "toolbar::Toolbar", prefer: "overflow_toolbar::OverflowToolbar"
+    }
+    Item {
+        name: "gpui_kit::component::TitleBar", source: "gpui-component 0.9.1: src/title_bar.rs"
+        used_in: "Not used in Subspace: the shell draws its own title bar. The sample is covered so that dragging it cannot move the window."
+        mapping: .Blocked, blood: "", note: "ui has no window without the system title bar on Linux. The source does not use it."
+        kit: true, used: false, paths: "TitleBar", prefer: ""
+    }
+    Item {
+        name: "gpui_kit::component::FocusTrapElement", source: "gpui-component 0.9.1: src/focus_trap.rs (gpui-base)"
+        used_in: "Not used directly by the Framework outside the gallery; native dialogs manage their own focus."
+        mapping: .Ui, blood: "ui.Style.overlay", note: "A modal overlay keeps the focus."
+        kit: true, used: false, paths: "FocusTrapElement .focus_trap(", prefer: ""
+    }
+    Item {
+        name: "gpui_kit::component::diff::Diff", source: "gpui-component 0.9.1: src/diff/mod.rs"
+        used_in: "Not used in Subspace; the GitHub board draws its own diff view."
+        mapping: .ToPort, blood: "pkg diff", note: "The package compares; the view is missing."
+        kit: true, used: false, paths: "diff::Diff diff::DiffState", prefer: ""
+    }
+    Item {
+        name: "gpui_kit::component::calendar::Calendar", source: "gpui-component 0.9.1: src/time/calendar.rs"
+        used_in: "Not used in Subspace yet."
+        mapping: .ToPort, blood: "ui.View.grid", note: ""
+        kit: true, used: false, paths: "calendar::Calendar calendar::CalendarState", prefer: ""
+    }
+    Item {
+        name: "gpui_kit::component::carousel::Carousel", source: "gpui-component 0.9.1: src/carousel/carousel.rs"
+        used_in: "Not used in Subspace yet."
+        mapping: .ToPort, blood: "ui.View.scroll", note: ""
+        kit: true, used: false, paths: "carousel::Carousel", prefer: ""
+    }
+    Item {
+        name: "gpui_kit::component::command::Command", source: "gpui-component 0.9.1: src/command/command.rs"
+        used_in: "The shell's command palette."
+        mapping: .Ported, blood: "shell.Palette", note: ""
+        kit: true, used: true, paths: "command::Command command::CommandState", prefer: ""
+    }
+    Item {
+        name: "gpui_kit::component::chart::BarChart", source: "gpui-component 0.9.1: src/chart/mod.rs"
+        used_in: "Not used directly: Subspace's chart::Chart draws agent charts on the lower-level plot shapes. Samples: bar, line, area, pie, radar, candlestick and sankey."
+        mapping: .ToPort, blood: "ui.View.canvas", note: "services/charts has the model."
+        kit: true, used: false, paths: "chart::BarChart chart::LineChart chart::AreaChart chart::PieChart chart::RadarChart chart::CandlestickChart chart::SankeyChart", prefer: "chart::Chart"
+    }
+    Item {
+        name: "gpui_kit::component::plot::Plot", source: "gpui-component 0.9.1: src/plot/mod.rs (gpui-base)"
+        used_in: "The plot shapes, axes and tooltip behind Subspace's chart::Chart."
+        mapping: .ToPort, blood: "ui.View.canvas", note: ""
+        kit: true, used: true, paths: "plot::Plot plot::PlotElement plot::shape", prefer: "chart::Chart"
+    }
+    Item {
+        name: "gpui_kit::component::list::List", source: "gpui-component 0.9.1: src/list/list.rs"
+        used_in: "List rows (ListItem) in the shell palette and Settings navigation."
+        mapping: .Ui, blood: "ui.View.list", note: ""
+        kit: true, used: true, paths: "list::List list::ListItem list::ListState", prefer: ""
+    }
+    Item {
+        name: "gpui_kit::component::menu::PopupMenu", source: "gpui-component 0.9.1: src/menu/popup_menu.rs"
+        used_in: "Every menu, hosted through anchored::dropdown_menu and anchored context menus."
+        mapping: .Kit, blood: "ui.kit.menu_with", note: "No nested menus."
+        kit: true, used: true, paths: "menu::PopupMenu menu::PopupMenuItem menu::ContextMenuExt", prefer: "anchored::dropdown_menu"
+    }
+    Item {
+        name: "gpui_kit::component::native_menu::NativeMenu", source: "gpui-component 0.9.1: src/native_menu/mod.rs"
+        used_in: "Not used in Subspace yet."
+        mapping: .Blocked, blood: "", note: "ui has no system menu. The source does not use it."
+        kit: true, used: false, paths: "native_menu::NativeMenu", prefer: ""
+    }
+    Item {
+        name: "gpui_kit::component::setting::Settings", source: "gpui-component 0.9.1: src/setting/mod.rs"
+        used_in: "Not used in Subspace: Settings is a shell composition of shared fields."
+        mapping: .ToPort, blood: "dashboard.toggle_row", note: ""
+        kit: true, used: false, paths: "setting::Settings setting::SettingPage", prefer: "fields::form_field"
+    }
+    Item {
+        name: "gpui_kit::component::table::DataTable", source: "gpui-component 0.9.1: src/table/data_table.rs"
+        used_in: "Not used in Subspace; result grids use the shared native_grid::NativeGrid."
+        mapping: .ToPort, blood: "ui.VList", note: ""
+        kit: true, used: false, paths: "table::DataTable table::TableState", prefer: "native_grid::NativeGrid"
+    }
+    Item {
+        name: "gpui_kit::component::table::Table", source: "gpui-component 0.9.1: src/table/table.rs"
+        used_in: "Not used in Subspace yet."
+        mapping: .ToPort, blood: "ui.View.grid", note: ""
+        kit: true, used: false, paths: "table::Table table::TableRow", prefer: ""
+    }
+    Item {
+        name: "gpui_kit::component::dock::DockArea", source: "gpui-component 0.9.1: src/dock/mod.rs"
+        used_in: "The Channels Space's workspace and the shell's Help dock."
+        mapping: .ToPort, blood: "ui.View.on_drag", note: "Needs split panes and tab dragging."
+        kit: true, used: true, paths: "dock::DockArea dock::DockSkin", prefer: ""
+    }
+    Item {
+        name: "gpui_kit::component::grid_layout::GridLayoutState", source: "gpui-component 0.9.1: src/grid_layout/mod.rs (gpui-base)"
+        used_in: "Not used in Subspace yet."
+        mapping: .ToPort, blood: "ui.View.on_drag", note: ""
+        kit: true, used: false, paths: "grid_layout::GridLayoutState grid_layout::grid_layout", prefer: ""
+    }
+    Item {
+        name: "gpui_kit::component::tab::TabBar", source: "gpui-component 0.9.1: src/tab/tab_bar.rs"
+        used_in: "Section and resource tabs through tabs::tab_bar, and the log level tabs."
+        mapping: .Kit, blood: "ui.kit.tabs", note: ""
+        kit: true, used: true, paths: "tab::TabBar tab::Tab", prefer: "tabs::tab_bar"
+    }
+    Item {
+        name: "gpui_kit::component::tree::Tree", source: "gpui-component 0.9.1: src/tree.rs"
+        used_in: "Settings navigation."
+        mapping: .ToPort, blood: "ui.VList", note: ""
+        kit: true, used: true, paths: "tree::Tree tree::TreeState tree::tree", prefer: ""
+    }
+    Item {
+        name: "gpui_kit::component::v_virtual_list", source: "gpui-component 0.9.1: src/virtual_list.rs (gpui-base)"
+        used_in: "Not used directly; the shared native grid uses GPUI's uniform_list."
+        mapping: .Ui, blood: "ui.VList", note: ""
+        kit: true, used: false, paths: "v_virtual_list h_virtual_list VirtualList", prefer: ""
+    }
+]

@@ -79,6 +79,8 @@ A Space asks the shell for something with `out.events`:
 | `OpenPalette` | opens the palette with commands and items, or with items only |
 | `Opened` | adds the item to the recent items of the palette |
 | `Navigate` | shows another Space and opens an item in it |
+| `Copy` | puts the text on the clipboard |
+| `Reveal` | scrolls until a control is in view, then gives it the focus |
 
 `out.cmds` holds `ui` effects, such as a timer or a focus change. The shell
 drops `Quit` and `Fullscreen` from a Space, because the shell owns the window.
@@ -112,11 +114,16 @@ without a window. `shell.run` opens the window.
 | Ctrl+Shift+R | Cmd+R | Reload the Space |
 | Ctrl+Shift+, | Cmd+, | Open Settings |
 | Ctrl+1 to 9, F1 to F12 | Cmd+1 to 9, F1 to F12 | Show a Space |
+| Page Down, Page Up | Page Down, Page Up | Scroll by one page |
 | Esc | Esc | Close the palette or Settings |
 
 On Linux, F11 is full screen. Tab and Shift+Tab move the focus. Enter and Space use the focused control. A
 key does not reach a Space while an overlay covers it. A plain key, such as
 the slash, does not leave a text field that has the focus.
+
+Tab goes only to the controls that are in view, because `ui` 0.0.23 does not
+scroll to the focus. Use Page Down first. A Space uses the event `Reveal` to
+show a control that is out of view.
 
 ## Themes and tokens
 

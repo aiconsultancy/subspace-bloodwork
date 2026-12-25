@@ -25,6 +25,10 @@ pub enum Msg<M> {
     Move { down: bool }
     /// Run the palette entry at this position in the results.
     Run { at: u64 }
+    /// Give the focus to a control after the next frame, or now.
+    FocusSoon { id: ui.Id }
+    Focus { id: ui.Id }
+    ScrollPage { down: bool }
     SetTheme { theme: dashboard.Theme }
     SetDensity { density: dashboard.Density }
     SwitchSpace { ix: u64 }
@@ -55,6 +59,12 @@ pub struct App<S, M> {
     pub overlay: Overlay<M> = .None
     pub toasts: Vec<ShownToast<M>> = []
     pub next_toast: u64 = 1
+    /// Text for the clipboard. [[run]] takes it after each turn, because only a window can write it.
+    pub to_copy: Option<str> = .None
+    /// A control to scroll to. [[run]] takes it when the window has drawn the control.
+    pub to_reveal: Option<ui.Id> = .None
+    /// One page to scroll, down when true. [[run]] takes it.
+    pub to_scroll: Option<bool> = .None
     /// Messages to send after [[Msg.Start]]. They cannot be a field of `Start`: Blood 0.0.23 does
     /// not build a generic type that contains itself (anomalyco/blood#700).
     pub first: Vec<Msg<M>> = []
@@ -146,6 +156,9 @@ pub fn update<S: dashboard.SpaceSet<M>, M: std.Clone + std.Storable>(mut a: App<
             a.overlay = .Palette { palette: move next }
         }
         .Run { at } => run_entry(mut a, at, mut cmds)
+        .FocusSoon { id } => cmds.after(std.time.millis(0), .Focus { id })
+        .Focus { id } => cmds.focus(id)
+        .ScrollPage { down } => a.to_scroll = .Some(down)
         .SetTheme { theme } => a.theme = theme
         .SetDensity { density } => a.density = density
         .SwitchSpace { ix } => switch_space(mut a, ix, mut cmds)
@@ -189,6 +202,8 @@ priv fn settle<S: dashboard.SpaceSet<M>, M: std.Clone + std.Storable>(mut a: App
             .Toast { toast } => add_toast(mut a, move toast, mut cmds)
             .OpenPalette { mode } => cmds.send(.OpenPalette { mode })
             .Opened { id } => a.recent_items[from_ix] = core.palette.push_recent(a.recent_items[from_ix], move id, MAX_RECENT)
+            .Copy { text } => a.to_copy = .Some(move text)
+            .Reveal { id } => a.to_reveal = .Some(id)
             .Navigate { space, item } => match a.find(space) {
                 .Some(ix) if a.on[ix] => cmds.send(.Show { ix, item: move item })
                 _ => add_toast(mut a, dashboard.Toast { text: "The Space $space is not available.", tone: .Error }, mut cmds)

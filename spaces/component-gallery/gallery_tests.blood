@@ -1,0 +1,179 @@
+namespace component_gallery_board
+
+/// The gallery as the shell mounts it, in a window with no GPU.
+priv struct Rig { app: Gallery = Gallery {}, scene: ui.Scene<Msg>, shell: ui.FakeShell = ui.FakeShell {}, copied: Vec<str> = [], toasts: Vec<str> = [] }
+
+priv fn rig() -> Rig {
+    let r = Rig { scene: ui.Scene.open<Msg>(2048, 1080.0, 640.0) }
+    play(mut r, [.Tick { now_ns: 1 }])
+    r
+}
+
+priv fn draw(r: Gallery, mut v: ui.View<Msg>) {
+    let t = dashboard.Tokens.new(.Serum, .Regular)
+    // The same path as the shell: app, shell, body, space.
+    v.stack("app", ui.Box { h: .Fill }) { mut v =>
+        v.col("shell", ui.Box { h: .Fill }) { mut v =>
+            v.col("body", ui.Box { h: .Fill }) { mut v =>
+                v.scope("space", |move m: Msg| -> Msg { move m }, |mut v| { dashboard.mount(r, t, mut v) { move m => m } })
+            }
+        }
+    }
+}
+
+/// The state and what the gallery asked of the shell.
+priv struct Seen { app: Gallery, copied: Vec<str> = [], toasts: Vec<str> = [], reveal: Option<ui.Id> = .None }
+
+priv fn draw_seen(s: Seen, mut v: ui.View<Msg>) { draw(s.app, mut v) }
+
+priv fn on_seen(mut s: Seen, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    let out = dashboard.Outbox.new<Msg>()
+    dashboard.forward(mut s.app, move msg, mut out) { move m => m }
+    out.cmds.drain() { move e => cmds.push(move e) }
+    for e in out.events {
+        match e {
+            .Copy { text } => s.copied.push(text.clone())
+            .Toast { toast } => s.toasts.push(toast.text.clone())
+            .Reveal { id } => s.reveal = .Some(id)
+            _ => {}
+        }
+    }
+    move cmds
+}
+
+priv fn play(mut r: Rig, move steps: Vec<ui.Input>) {
+    let seen = Seen { app: std.mem.replace(mut r.app, Gallery {}) }
+    let tape = ui.Tape { steps: move steps }
+    let _ = tape.run_with(mut r.scene, mut seen, mut r.shell, ui.OutlineText {}, draw_seen, on_seen)
+    r.app = std.mem.replace(mut seen.app, Gallery {})
+    r.copied.append_move(std.mem.take(mut seen.copied))
+    r.toasts.append_move(std.mem.take(mut seen.toasts))
+}
+
+/// Gives the gallery a message as the runner does.
+priv fn send(mut r: Rig, move msg: Msg) {
+    let seen = Seen { app: std.mem.replace(mut r.app, Gallery {}) }
+    ui.dispatch_with(mut r.scene, mut seen, move msg, draw_seen, on_seen)
+    r.app = std.mem.replace(mut seen.app, Gallery {})
+    play(mut r, [.Tick { now_ns: 2 }])
+    // What the shell does for `Reveal`: scroll, draw, then give the focus.
+    if seen.reveal is .Some(id) {
+        assert dashboard.reveal(mut r.scene, id)
+        play(mut r, [.Tick { now_ns: 3 }, .Focus { id }])
+    }
+}
+
+priv fn main_id() -> ui.Id { dashboard.space_root("component-gallery").child("page").child("main") }
+
+/// The card of item `ix` on its section page.
+priv fn card_id(ix: u64) -> ui.Id { main_id().child("cards-${SECTIONS[section_of(ix)].id}").child("item-${ITEMS[ix].name}") }
+priv fn shows(r: Rig, id: ui.Id) -> bool { r.scene.rect_of(id) is .Some(_) }
+
+test "every section renders each of its cards" {
+    let r = rig()
+    for ix in 0..SECTIONS.len {
+        send(mut r, .Choose { section: ix })
+        let page = main_id().child("cards-${SECTIONS[ix].id}")
+        assert !shows(r, page.child("item-missing"))
+        assert shows(r, page.child("section-${SECTIONS[ix].id}"))
+        for i in SECTIONS[ix].start..SECTIONS[ix].start + SECTIONS[ix].count { assert shows(r, card_id(i)) }
+    }
+}
+
+test "copying a name puts the exact reference on the clipboard" {
+    let r = rig()
+    let names: Vec<str> = ["action::icon_button", "gpui_kit::component::spinner::Spinner"]
+    for name in names {
+        send(mut r, .Reveal { name: name.clone() })
+        play(mut r, [.Activate { id: copy_id(name) }])
+    }
+    assert r.copied == names
+}
+
+test "hiding unused kit components removes their cards" {
+    let r = rig()
+    for ix in 0..SECTIONS.len {
+        if !(SECTIONS[ix].library is .Kit) { continue }
+        for hide in [false, true] {
+            send(mut r, .Choose { section: ix })
+            send(mut r, .HideUnused { on: hide })
+            for i in SECTIONS[ix].start..SECTIONS[ix].start + SECTIONS[ix].count {
+                assert shows(r, card_id(i)) == !(hide && ITEMS[i].is_unused_kit())
+            }
+        }
+    }
+}
+
+test "item search finds every card and reveals its section" {
+    let r = rig()
+    let offers: dashboard.Offers<Msg> = r.app.offers()
+    let items = core.search.Index.new(move offers.items)
+    assert items.docs().len == ITEMS.len
+    for i in 0..ITEMS.len { assert items.docs()[i].id == ITEMS[i].name }
+    send(mut r, .HideUnused { on: true })
+    let target: u64 = 0
+    for i in 0..ITEMS.len { if ITEMS[i].is_unused_kit() { target = i; break } }
+    assert ITEMS[target].is_unused_kit()
+    let out = dashboard.Outbox.new<Msg>()
+    r.app.signal(.Open { id: ITEMS[target].name.clone() }, mut out)
+    let .Some(.Send { msg }) = out.cmds.pop() else { fail std.NotFound {} }
+    send(mut r, move msg)
+    assert shows(r, card_id(target))
+    assert !r.app.browse.hide_unused
+}
+
+test "the filter shows matching cards from every section" {
+    let r = rig()
+    send(mut r, .Filter { text: "spinner" })
+    let found = Browse { query: "spinner" }.matches()
+    assert !found.groups.is_empty()
+    let page = main_id().child("matches")
+    for group in found.groups { for i in group.1 { assert shows(r, page.child("item-${ITEMS[i].name}")) } }
+    assert !shows(r, page.child("item-action::icon_button"))
+}
+
+test "a revealed card is in view with the focus on its copy button" {
+    let r = rig()
+    send(mut r, .Reveal { name: "gpui_kit::component::tooltip::Tooltip" })
+    play(mut r, [.Tick { now_ns: 1_000_000_000 }, .Tick { now_ns: 3_000_000_000 }])
+    let id = copy_id("gpui_kit::component::tooltip::Tooltip")
+    assert r.scene.focused() == id
+    let .Some(b) = r.scene.rect_of(id) else { fail std.NotFound {} }
+    assert b.y >= 0.0 && b.y + b.h <= 640.0
+}
+
+test "a mapping filter shows only that mapping, and a link to a hidden card clears it" {
+    let r = rig()
+    send(mut r, .Only { mapping: .Some(.Blocked) })
+    send(mut r, .Choose { section: section("inputs") })
+    let .Some(secret) = find("secret::secret_field") else { fail std.NotFound {} }
+    let .Some(input) = find("fields::input") else { fail std.NotFound {} }
+    assert shows(r, card_id(secret)) && !shows(r, card_id(input))
+    send(mut r, .Reveal { name: "fields::input" })
+    assert r.app.browse.mapping is .None && shows(r, card_id(input))
+}
+
+test "every listed sample draws, and only listed items have one" {
+    let r = rig()
+    for i in 0..SAMPLED.len { assert find(SAMPLED[i]) is .Some(_) }
+    for ix in 0..SECTIONS.len {
+        send(mut r, .Choose { section: ix })
+        for i in SECTIONS[ix].start..SECTIONS[ix].start + SECTIONS[ix].count {
+            let area = r.scene.rect_of(card_id(i).child("samples"))
+            assert (area is .Some(_)) == has_sample(ITEMS[i].name)
+            // Six points of padding and at least one control.
+            if area is .Some(b) { assert b.h > 20.0 }
+            if ITEMS[i].mapping is .Blocked | .ToPort { assert !has_sample(ITEMS[i].name) }
+        }
+    }
+}
+
+test "sample controls keep their values until a reload" {
+    let r = rig()
+    send(mut r, .Flag { key: "check" })
+    send(mut r, .Number { key: "slider", value: 55.0 })
+    assert r.app.values.flag("check", false) && r.app.values.number("slider", 0.0) == 55.0
+    let out = dashboard.Outbox.new<Msg>()
+    r.app.reload(mut out)
+    assert !r.app.values.flag("check", false)
+}
