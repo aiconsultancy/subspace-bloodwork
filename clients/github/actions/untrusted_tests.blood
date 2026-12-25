@@ -85,11 +85,12 @@ priv layer Foreign(link: str): client_test_support.Answers {
     }
 }
 
-test "a page link to another origin or with a user is not followed" {
-    let links: Vec<str> = ["https://evil.example.test/x", "http://api.github.test/x", "https://user@api.github.test/x", "/x"]
+test "a page link to another origin, with a user or outside the api path is not followed" {
+    let links: Vec<str> = ["https://evil.example.test/x", "http://api.github.test/x", "https://user@api.github.test/api/x", "/x", "$BASE/outside"]
+    let client = client_github.Client.new().with_api_url("$BASE/api")
     for link in links {
-        provide { http.Client.Stub(.empty()), client_test_support.Mock, Foreign(link.clone()), client_github.fixture.Signed(.Environment, "ann", "fixture-token"), std.sys.Clock.Fixed, client_github.Cache.Memory, Actions.Live(test_client()) } {
-            let page = try pages<TagRef>(acting(test_client(), "ann"), PageRequest { repo: "o/r", endpoint: "tags", max_pages: 2 })
+        provide { http.Client.Stub(.empty()), client_test_support.Mock, Foreign(link.clone()), client_github.fixture.Signed(.Environment, "ann", "fixture-token"), std.sys.Clock.Fixed } {
+            let page = try pages<TagRef>(acting(client, "ann"), PageRequest { repo: "o/r", endpoint: "tags", max_pages: 2 })
             assert message_of(page) == "GitHub returned an unexpected pagination link."
             assert request_count() == 1
         }

@@ -98,14 +98,9 @@ priv fn page<T: std.Json>(client: client_github.Client, login: str, repo: str, p
     fails { client_github.Error } {
     client_github.check_login(login)?
     let parsed = client_github.Repo.parse(repo)?
-    // As in Rust's `url`, a `.` or `..` segment is left out.
-    let segments: Vec<str> = ["repos"]
-    for segment in [parsed.owner.clone(), parsed.name.clone()] {
-        if segment != "." && segment != ".." { segments.push(segment.clone()) }
-    }
+    let segments: Vec<str> = ["repos", parsed.owner.clone(), parsed.name.clone()]
     for segment in path { segments.push(segment.clone()) }
-    let all: Vec<(str, str)> = []
-    for pair in query { all.push(pair.clone()) }
+    let all = query.to_vec()
     all.push(("per_page", "100"))
     let url = client_github.internal.rest_url(client.api_url().to_owned(), segments, all)?
     client_github.internal.rest_json<Vec<T>>(login, url)?

@@ -12,7 +12,7 @@ priv fn pinned_pages<T: std.Json>(work: client_github.PinnedWork, request: PageR
     let count: u64 = 0
     while count < request.max_pages && next is .Some(url) {
         count += 1
-        check_page_url(api, url)?
+        client_github.internal.check_page_url(api, url)?
         let answer = work.send_one(client_github.internal.Call.get(url))?
         let (rows, following) = page_items<T>(answer, request.key)?
         items.append_move(rows)

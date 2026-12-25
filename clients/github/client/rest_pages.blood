@@ -55,14 +55,13 @@ priv fn is_api_path(path: str) -> bool {
 }
 
 priv fn collect_pages(client: Client, login: str, path: str, max_pages: u64) -> RestPage needs { Online } fails { Error } {
-    let base = std.url.parse("${client.api_url}/") ?? fail client_github.internal.unexpected("GitHub API URL")
     let next: Option<str> = .Some("${client.api_url}$path")
     let items: Vec<std.json.Value> = []
     let incomplete = false
     let read: u64 = 0
     while read < max_pages && next is .Some(url) {
         read += 1
-        check_page_url(base, url)?
+        client_github.internal.check_page_url(client.api_url, url)?
         let answer = client_github.internal.send_one_as(.Some(login.clone()), client_github.internal.Call.get(url))?
         let (rows, page_incomplete) = page_rows(client_github.internal.decode<std.json.Value>(answer.body.view_of())?)?
         items.append_move(rows)
@@ -73,16 +72,6 @@ priv fn collect_pages(client: Client, login: str, path: str, max_pages: u64) -> 
         }
     }
     RestPage { items, truncated: incomplete || next.is_some() }
-}
-
-/// Refuses an address that is not below `base`.
-priv fn check_page_url(base: std.url.Url, url: str) fails { Error } {
-    let target = std.url.parse(url) ?? fail client_github.internal.unexpected("pagination link")
-    let is_below = target.origin() == base.origin()
-        && target.userinfo.is_empty()
-        && target.fragment.is_none()
-        && target.path.starts_with(base.path)
-    if !is_below { fail client_github.internal.unexpected("pagination link") }
 }
 
 /// The rows of a page, and whether GitHub says that they are not complete.

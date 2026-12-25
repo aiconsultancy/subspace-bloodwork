@@ -70,16 +70,6 @@ priv fn first_url(api: str, request: PageRequest) -> str fails { client_github.E
     action_url(api, request.repo, request.endpoint, query)?
 }
 
-/// Refuses a link to another origin, and one with a user name or password. The credential goes to
-/// every link that this passes.
-priv fn check_page_url(api: str, url: str) fails { client_github.Error } {
-    let base = std.url.parse(api) ?? fail client_github.internal.unexpected("GitHub API URL")
-    let target = std.url.parse(url) ?? fail client_github.internal.unexpected("pagination link")
-    if target.origin() != base.origin() || !target.userinfo.is_empty() {
-        fail client_github.internal.unexpected("pagination link")
-    }
-}
-
 /// The items of one page, and the link to the next.
 priv fn page_items<T: std.Json>(answer: client_github.internal.Answer, key: str) -> (Vec<T>, Option<str>)
     fails { client_github.Error } {
@@ -108,7 +98,7 @@ priv fn pages<T: std.Json>(by: Acting, request: PageRequest) -> Page<T>
     let count: u64 = 0
     while count < request.max_pages && next is .Some(url) {
         count += 1
-        check_page_url(by.api, url)?
+        client_github.internal.check_page_url(by.api, url)?
         let answer = read(by.login, url) catch { error => fail scope_error(error, READ_SCOPE) }
         let (rows, following) = page_items<T>(answer, request.key)?
         items.append_move(rows)
@@ -146,19 +136,17 @@ priv fn deployment_status(by: Acting, repo: str, id: u64) -> Option<DeploymentSt
 }
 
 /// The first MB of a job log. GitHub redirects to the text, and the redirect carries no credential.
-///
-/// greybeard: the shared transport keeps nothing of a body above its limit, so a log above
-/// [[client_github.internal.MAX_BODY_BYTES]] fails with 413 where Rust shows its first MB.
 priv fn job_log(by: Acting, repo: str, job_id: u64) -> JobLog
     needs { client_github.Online }
     fails { client_github.Error } {
     client_github.check_login(by.login)?
-    let url = action_url(by.api, repo, "actions/jobs/$job_id/logs", [])?
-    let call = client_github.internal.Call.get(url, client_github.internal.RAW)
-    let answer = client_github.internal.send_one_as(.Some(by.login.clone()), call) catch { error => fail scope_error(error, READ_SCOPE) }
-    let bytes = answer.body.view_of()
-    let truncated = bytes.len() > JOB_LOG_BYTES
-    let text = std.text.from_utf8_lossy(bytes[0..std.num.min(bytes.len(), JOB_LOG_BYTES)])
+    let call = client_github.internal.Call {
+        max_bytes: JOB_LOG_BYTES
+        ..client_github.internal.Call.get(action_url(by.api, repo, "actions/jobs/$job_id/logs", [])?, client_github.internal.RAW)
+    }
+    let log = client_github.internal.read_start_as(by.login, call) catch { error => fail scope_error(error, READ_SCOPE) }
+    let truncated = log.end == .Cut
+    let text = std.text.from_utf8_lossy(log.body.view_of())
     if truncated { text.push(LOG_TRUNCATION_MARKER) }
     JobLog { text, truncated }
 }
