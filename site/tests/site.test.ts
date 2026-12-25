@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ring, share } from "../src/art.ts";
 import {
-  changedAreas, findExamples, isExcerpt, makeEntries, parseTitle, portingOrder, readAbilities, readCommits, readParity,
+  changedAreas, findExamples, isExcerpt, makeEntries, parseTitle, portingOrder, readAbilities, readCommits, readParity, statusLabel, type Crate,
 } from "../src/data.ts";
 import { githubImage, imageSources, inspect } from "../src/images.ts";
 import { markdown } from "../src/markdown.ts";
@@ -132,8 +132,32 @@ describe("parity", () => {
     await Bun.write(join(folder, "services/core/package.blood"), "");
     await write([{ ...row, status: "todo", ported_tests: 0 }]);
     expect((await readParity(folder)).crates[0]).toMatchObject({ status: "partial", ported: undefined });
-    await write([{ ...row, status: "done" }]);
+    await write([{ ...row, rust_tests: "4" }]);
     expect(readParity(folder)).rejects.toThrow("subspace-core");
+  });
+
+  test("reads a deferred crate and its reason, and keeps an unknown status", async () => {
+    const folder = await mkdtemp(join(tmpdir(), "parity-"));
+    const row = { name: "subspace-search-onnx", source: "services/search-onnx", rust_lines: 780, rust_tests: 14, ported_tests: 0 };
+    await Bun.write(join(folder, "services/search-onnx/package.blood"), "");
+    const read = async (extra: object) => {
+      await Bun.write(join(folder, "parity.json"), JSON.stringify({ crates: [{ ...row, ...extra }] }));
+      return (await readParity(folder)).crates[0]!;
+    };
+    expect(await read({ status: "deferred", note: "Off by default." })).toMatchObject({ status: "deferred", ported: 0, note: "Off by default." });
+    expect(await read({ status: "deferred", reason: "Off by default." })).toMatchObject({ note: "Off by default." });
+    expect(statusLabel((await read({ status: "deferred" })).status)).toBe("Deferred");
+    expect(statusLabel((await read({ status: "on hold" })).status)).toBe("on hold");
+    expect(statusLabel((await read({ status: "toString" })).status)).toBe("toString");
+    expect(read({})).rejects.toThrow("subspace-search-onnx");
+  });
+
+  test("draws each status without fluid in its own shape", () => {
+    const shape = (status: string) => ring({ status, tests: 10, ported: 0 }).text;
+    expect(shape("deferred")).toContain('class="pause"');
+    expect(shape("deferred")).not.toContain('class="fluid"');
+    for (const other of ["todo", "partial", "ported", "dropped"]) expect(shape(other)).not.toContain('class="pause"');
+    expect(shape('x" onload="y')).toContain('class="ring other"');
   });
 
   test("fills a tube only for merged work", () => {
@@ -153,20 +177,54 @@ describe("parity", () => {
   });
 });
 
-test("the pages build with no merged pull request, parity.json or ability", async () => {
-  const dist = await mkdtemp(join(tmpdir(), "site-"));
-  const commits = await readCommits();
-  const site: Site = {
-    ...(await readParity("/nonexistent").then((p) => ({ crates: p.crates, parityFound: p.found }))),
-    entries: await makeEntries(commits, [], dist),
-    examples: [],
-    abilities: await readAbilities("/nonexistent"),
-    commit: commits[0]!.sha,
-    builtAt: new Date(0),
-    themeScript: "",
+describe("pages", () => {
+  const crate = (name: string, status: string, tests: number, ported: number, note = ""): Crate => ({
+    name: `subspace-${name}`, layer: "services", lines: tests * 100, tests, ported, status, note, deps: [], about: "",
+  });
+  const render = async (crates: Crate[], parityFound = true) => {
+    const dist = await mkdtemp(join(tmpdir(), "site-"));
+    const commits = await readCommits();
+    const site: Site = {
+      crates, parityFound, examples: [], themeScript: "", builtAt: new Date(0), commit: commits[0]!.sha,
+      entries: await makeEntries(commits, [], dist), abilities: await readAbilities("/nonexistent"),
+    };
+    return renderPages(site);
   };
-  const pages = await renderPages(site);
-  expect([...pages.keys()].sort()).toEqual(["changelog/index.html", "design/index.html", "icon.svg", "index.html", "process/index.html"]);
-  expect(pages.get("index.html")).toContain("0 of 28 crates ported");
-  for (const page of pages.values()) expect(page).not.toContain("{{");
+
+  test("build with no merged pull request, parity.json or ability", async () => {
+    const { crates, found } = await readParity("/nonexistent");
+    const pages = await render(crates, found);
+    expect([...pages.keys()].sort()).toEqual(["changelog/index.html", "design/index.html", "icon.svg", "index.html", "process/index.html"]);
+    expect(pages.get("index.html")).toContain("0 of 28 crates ported");
+    for (const page of pages.values()) expect(page).not.toContain("{{");
+  });
+
+  const active = [crate("web", "ported", 10, 10), crate("core", "partial", 30, 15), crate("account", "todo", 20, 0)];
+
+  test("count progress against all crates when none is deferred", async () => {
+    const page = (await render(active)).get("index.html")!;
+    expect(page).toContain("1 of 3 crates ported, 1 in part. 25 of 60 Rust tests are ported.");
+    expect(page).toContain("All crates");
+    expect(page).not.toContain("In scope");
+    expect(page).not.toContain("The scope was cut");
+    expect(page).not.toContain("Two bars");
+  });
+
+  test("count progress against the active scope, beside the full source and the deferred part", async () => {
+    const page = (await render([...active, crate("search-onnx", "deferred", 40, 0, "Off <by> default.")])).get("index.html")!;
+    expect(page).toContain("In scope: 1 of 3 crates ported, 1 in part. 25 of 60 Rust tests are ported.");
+    expect(page).toContain("Full source: 4 crates, 10,000 lines and 100 tests. Deferred: 1 crate, 4,000 lines and 40 tests.");
+    expect(page).toContain("The scope was cut");
+    expect(page).toContain("1 of 3 ported, 1 deferred");
+    expect(page).toContain("Off &#60;by&#62; default.");
+    for (const [name, tests] of [["In scope", "25/60"], ["Deferred", "0/40"], ["Full source", "25/100"]]) {
+      expect(page).toMatch(new RegExp(`<th scope="row">${name}</th><td class="n">[\\d,]+</td><td class="n">${tests}</td>`));
+    }
+  });
+
+  test("show an unknown status by its name and keep the crate in scope", async () => {
+    const pages = await render([...active, crate("charts", "on <hold>", 40, 0)]);
+    expect(pages.get("index.html")).toContain("1 of 4 crates ported");
+    for (const page of ["index.html", "design/index.html"]) expect(pages.get(page)).toContain("on &#60;hold&#62;");
+  });
 });

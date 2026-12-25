@@ -37,14 +37,18 @@ export const types: Record<string, string> = {
   other: "Other",
 };
 
-export const statuses = {
-  todo: "Not started",
-  partial: "Partial",
-  ported: "Ported",
-  replaced: "Replaced",
-  dropped: "Dropped",
-} as const;
-export type Status = keyof typeof statuses;
+const statuses = new Map([
+  ["todo", "Not started"],
+  ["partial", "Partial"],
+  ["ported", "Ported"],
+  ["replaced", "Replaced"],
+  ["dropped", "Dropped"],
+  ["deferred", "Deferred"],
+]);
+/** The label of a status. A status that this site does not know shows as its own name. */
+export const statusLabel = (status: string) => statuses.get(status) ?? status;
+/** The CSS class of a status. */
+export const statusClass = (status: string) => (statuses.has(status) ? status : "other");
 
 // ---- Parity
 
@@ -55,7 +59,8 @@ export interface Crate {
   tests: number;
   /** Ported tests. Undefined if nobody has counted them. */
   ported?: number;
-  status: Status;
+  /** A key of `statuses`, or a newer status that parity.json has and this site does not know. */
+  status: string;
   note: string;
   deps: string[];
   about: string;
@@ -67,8 +72,9 @@ interface ParityRow {
   rust_lines: number;
   rust_tests: number;
   ported_tests: number;
-  status: Status;
+  status: string;
   note?: string;
+  reason?: string;
 }
 
 export const shortName = (name: string) => name.replace(/^subspace-/, "");
@@ -93,7 +99,7 @@ export async function readParity(folder = root): Promise<{ crates: Crate[]; foun
     const folder = row.source.split("/")[0]!;
     const layer = folder === "src" ? "facade" : folder;
     const counts = [row.rust_lines, row.rust_tests, row.ported_tests];
-    if (!(layer in layers) || !(row.status in statuses) || !counts.every(Number.isInteger)) {
+    if (!(layer in layers) || typeof row.status !== "string" || !counts.every(Number.isInteger)) {
       throw new Error(`parity.json: the site cannot read the entry for ${row.name}`);
     }
     const fact = facts.find((f) => f.name === row.name);
@@ -104,7 +110,7 @@ export async function readParity(folder = root): Promise<{ crates: Crate[]; foun
       tests: row.rust_tests,
       ported: row.ported_tests,
       status: row.status,
-      note: row.note ?? "",
+      note: row.note ?? row.reason ?? "",
       deps: fact?.deps ?? [],
       about: fact?.about ?? "",
     };
