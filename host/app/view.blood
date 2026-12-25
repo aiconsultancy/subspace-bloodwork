@@ -2,8 +2,9 @@
 namespace shell
 
 priv const ROOT: str = "app"
-/// Below this width the switcher shows icons only.
-priv const NARROW: f32 = 640.0
+priv const FIND_W: f32 = 232.0
+priv const TAB_GAP: f32 = 2.0
+priv const BAR_GAP: f32 = 12.0
 
 priv fn root_id() -> ui.Id { ui.key(ROOT) }
 priv fn tab_id(ix: u64) -> ui.Id { root_id().child("shell").child("top").child("tabs").child("tab-$ix").child("action") }
@@ -34,14 +35,14 @@ pub fn draw<S: dashboard.SpaceSet<M>, M: std.Clone + std.Storable>(a: App<S, M>,
 }
 
 priv fn top_bar<S: dashboard.SpaceSet<M>, M: std.Clone + std.Storable>(a: App<S, M>, t: dashboard.Tokens, mut v: ui.View<Msg<M>>) {
-    let narrow = v.width() < NARROW
+    let narrow = v.width() < labelled_width(a, t, mut v)
     let bar = v.style(ui.Style { bg: .Some(t.chrome), pad: ui.Insets.xy(t.pad_x, 0.0) })
-    v.row("top", ui.Box { h: .Fixed { pt: t.chrome_h }, align: .Center, gap: 12.0, style: bar }) { mut v =>
+    v.row("top", ui.Box { h: .Fixed { pt: t.chrome_h }, align: .Center, gap: BAR_GAP, style: bar }) { mut v =>
         if !narrow {
-            let name = v.style(ui.Style { color: .Some(t.accent), font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD) })
+            let name = v.style(ui.Style { color: .Some(t.accent), font: product_font() })
             v.text("product", a.product, name)
         }
-        v.row("tabs", ui.Box { w: .Hug, gap: 2.0, align: .Center }) { mut v =>
+        v.row("tabs", ui.Box { w: .Hug, gap: TAB_GAP, align: .Center }) { mut v =>
             for i in a.shown() { tab(a, i, narrow, t, mut v) }
         }
         v.space()
@@ -56,6 +57,22 @@ priv fn top_bar<S: dashboard.SpaceSet<M>, M: std.Clone + std.Storable>(a: App<S,
     }
 }
 
+priv fn product_font() -> ui.Font { ui.Font.sized(13.0, ui.FACE_SEMIBOLD) }
+priv fn tab_font() -> ui.Font { ui.Font.sized(12.5, ui.FACE_MEDIUM) }
+
+/// The width that the top bar needs to show each label. Below it, the switcher shows icons only.
+priv fn labelled_width<S: dashboard.SpaceSet<M>, M: std.Clone + std.Storable>(a: App<S, M>, t: dashboard.Tokens, mut v: ui.View<Msg<M>>) -> f32 {
+    // Five spaces between the six parts of the bar, and two icon buttons.
+    let w = t.pad_x * 2.0 + v.measure_text(a.product, product_font()) + FIND_W + 5.0 * BAR_GAP + 56.0
+    for i in a.shown() {
+        // The icon, the space after it and the padding.
+        w += v.measure_text(a.infos[i].title, tab_font()) + 14.0 + 7.0 + 20.0 + TAB_GAP
+        // The badge: its digits, its padding and the space before it.
+        if a.spaces.facts(i).badge != "" { w += v.measure_text(a.spaces.facts(i).badge, tab_font()) + 7.0 + 14.0 }
+    }
+    w
+}
+
 priv fn tab<S: dashboard.SpaceSet<M>, M: std.Clone + std.Storable>(a: App<S, M>, ix: u64, narrow: bool, t: dashboard.Tokens, mut v: ui.View<Msg<M>>) {
     let chosen = ix == a.active
     let info = a.infos[ix]
@@ -66,7 +83,7 @@ priv fn tab<S: dashboard.SpaceSet<M>, M: std.Clone + std.Storable>(a: App<S, M>,
     dashboard.press(mut v, "tab-$ix", label, b, dashboard.pick_look(t, chosen), if chosen { ui.SELECTED } else { 0 }, .Show { ix, item: "" }) { mut v =>
         dashboard.draw_icon(mut v, "icon", info.icon, 14.0, if chosen { t.accent } else { t.muted })
         if !narrow {
-            let label = v.style(ui.Style { color: .Some(ink), font: ui.Font.sized(12.5, ui.FACE_MEDIUM) })
+            let label = v.style(ui.Style { color: .Some(ink), font: tab_font() })
             v.text("title", info.title, label)
         }
         if facts.badge != "" { dashboard.count(mut v, "badge", facts.badge, ink, t) }
@@ -76,7 +93,7 @@ priv fn tab<S: dashboard.SpaceSet<M>, M: std.Clone + std.Storable>(a: App<S, M>,
 /// The control that opens the palette. It looks like a field because it leads to one.
 priv fn find_box<M: std.Clone + std.Storable>(t: dashboard.Tokens, mut v: ui.View<Msg<M>>) {
     let look = ui.Style { bg: .Some(t.bg), border_w: 1.0, border: .Some(t.line), ..dashboard.pick_look(t, false) }
-    let b = ui.Box { w: .Fixed { pt: 232.0 }, h: .Fixed { pt: 28.0 }, gap: 7.0, pad: ui.Insets.xy(8.0, 0.0) }
+    let b = ui.Box { w: .Fixed { pt: FIND_W }, h: .Fixed { pt: 28.0 }, gap: 7.0, pad: ui.Insets.xy(8.0, 0.0) }
     dashboard.press(mut v, "find", "Open the command palette", b, look, 0, .OpenPalette { mode: .Commands }) { mut v =>
         dashboard.draw_icon(mut v, "icon", .Search, 13.0, t.muted)
         dashboard.caption(mut v, "label", "Find or run", t.muted, t)

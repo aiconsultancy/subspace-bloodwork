@@ -30,14 +30,14 @@ pub fn Palette.step<M>(mut p: Palette<M>, down: bool) {
 pub fn Palette.choose<M: std.Clone>(p: Palette<M>, at: u64) -> Option<(Msg<M>, Option<str>)> {
     if at < p.command_hits.len() {
         let c = p.commands[p.command_hits[at]]
-        return .Some((c.msg.clone(), .Some(c.recent())))
+        return .Some((c.msg.clone(), .Some(command_recent_key(c))))
     }
     let i = at - p.command_hits.len()
     if i >= p.item_hits.len() { return .None }
     .Some((.Show { ix: p.space, item: p.items.docs()[p.item_hits[i]].id.clone() }, .None))
 }
 
-/// Sets the query and finds its results. `recent_commands` holds [[dashboard.Command.recent]] and `recent_items` holds
+/// Sets the query and finds its results. `recent_commands` holds [[command_recent_key]] and `recent_items` holds
 /// ids, both newest first.
 pub fn Palette.search<M>(mut p: Palette<M>, move query: str, recent_commands: Vec<str>, recent_items: Vec<str>) {
     p.query = move query
@@ -63,9 +63,19 @@ pub fn Palette.search<M>(mut p: Palette<M>, move query: str, recent_commands: Ve
     }
 }
 
+/// What the recent commands store for `c`: its own key, the key of a known toggle whose label changes, or its label.
+pub fn command_recent_key<Msg>(c: dashboard.Command<Msg>) -> str {
+    if c.recent_key != "" { return c.recent_key.clone() }
+    match c.label {
+        "Wrap titles" | "Truncate titles" => "toggle-wrap"
+        "Open theme designer" | "Close theme designer" => "toggle-theme-designer"
+        _ => c.label.clone()
+    }
+}
+
 /// Where `c` is in `recent`, or its length when it is not there.
 priv fn position<Msg>(recent: Vec<str>, c: dashboard.Command<Msg>) -> u64 {
-    for i in 0..recent.len() { if recent[i] == c.recent() || recent[i] == c.label { return i } }
+    for i in 0..recent.len() { if recent[i] == command_recent_key(c) || recent[i] == c.label { return i } }
     recent.len()
 }
 

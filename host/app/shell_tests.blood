@@ -364,6 +364,30 @@ test "a narrow window keeps every control" {
     }
 }
 
+test "no window width cuts the label of a Space" {
+    let r = rig()?
+    let top = root_id().child("shell").child("top")
+    let title = top.child("tabs").child("tab-1").child("content").child("title")
+    let .Some(full) = r.scene.rect_of(title) else { fail std.NotFound {} }
+    let labelled = 0u64
+    let icons = 0u64
+    for i in 0..70u64 {
+        let width = 300.0 + i.to_f32() * 10.0
+        r.play([.Resize { width, height: 600.0 }, .Tick { now_ns: 2 + i }])
+        let .Some(last) = r.scene.rect_of(tab_id(1)) else { fail std.NotFound {} }
+        let .Some(find) = r.scene.rect_of(top.child("find").child("action")) else { fail std.NotFound {} }
+        assert last.x + last.w <= find.x
+        match r.scene.rect_of(title) {
+            .Some(b) => {
+                assert b.w == full.w
+                labelled += 1
+            }
+            .None => icons += 1
+        }
+    }
+    assert labelled > 10 && icons > 10
+}
+
 test "the start activates the first Space and then sends the first messages" {
     let r = rig()?
     r.app.first = [.Show { ix: 1, item: "r-1" }]

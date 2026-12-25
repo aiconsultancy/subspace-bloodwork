@@ -14,8 +14,6 @@ pub struct Command<Msg> {
     pub msg: Msg
 }
 
-pub fn Command.recent<Msg>(c: Command<Msg>) -> str { if c.recent_key == "" { c.label.clone() } else { c.recent_key.clone() } }
-
 pub struct Offers<Msg> {
     pub commands: Vec<Command<Msg>> = []
     /// The things in the Space that search can find. The shell gives `id` back with

@@ -46,14 +46,18 @@ test "an empty query puts recent commands first without changing search ranking"
     let toggled = palette(.Commands, [command("Truncate titles", "")], [])
     toggled.search("", ["toggle-wrap"], [])
     assert labels(toggled)[0].1 == ["Truncate titles"]
+    // The label changed after the choice was stored, so only the stable key can put it first.
+    let both = palette(.Commands, [command("Reload", ""), command("Truncate titles", "")], [])
+    both.search("", ["toggle-wrap"], [])
+    assert labels(both)[0].1 == ["Truncate titles", "Reload"]
 }
 
 priv fn back(label: str) -> dashboard.Command<Msg<()>> { dashboard.Command { recent_key: "Back to issues", ..command(label, "") } }
 
 test "a command with a changing label is recent by its stable key" {
-    assert back("Back to #discovery").recent() == "Back to issues"
-    assert back("Back to PRs").recent() == "Back to issues"
-    assert command("Reload", "").recent() == "Reload"
+    assert command_recent_key(back("Back to #discovery")) == "Back to issues"
+    assert command_recent_key(back("Back to PRs")) == "Back to issues"
+    assert command_recent_key(command("Reload", "")) == "Reload"
     let p = palette(.Commands, [command("Reload", ""), back("Back to #ops")], [])
     p.search("", ["Back to issues"], [])
     assert labels(p)[0].1 == ["Back to #ops", "Reload"]
