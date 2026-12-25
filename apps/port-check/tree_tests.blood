@@ -52,8 +52,10 @@ test "every package is read with its own files" {
         std.sys.write_text("repo/services/web/nested/package.blood", "Package { name: \"inner-web\" }")?
         std.sys.write_text("repo/services/web/nested/c.blood", "namespace inner_web\n")?
         std.sys.write_text("repo/site/node_modules/x/package.blood", "Package { name: \"x\" }")?
+        std.sys.write_text("repo/services/web/inner/Mark.SVG", "<svg/>")?
         let packages = read_packages("repo")?
         assert packages.len() == 2
+        assert packages[0].images == [Image { path: "services/web/inner/Mark.SVG", bytes: std.bytes.of_str("<svg/>") }]
         assert packages[0].folder == "services/web" && packages[0].tests() == ["one", "two"]
         assert packages[0].files[1].path == "services/web/inner/b_tests.blood"
         assert packages[1].folder == "services/web/nested" && packages[1].namespace() == "inner_web"

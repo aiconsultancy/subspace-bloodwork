@@ -1,0 +1,311 @@
+/// The state file (REQ-08): UI choices kept between runs. Keys are namespaced `<dashboard>.<name>`,
+/// such as `board.layout`. Values are strings; structured values are JSON text.
+namespace core.state
+
+/// The data directory name, [[product.data_directory_name]]: the app's data name on stable,
+/// `<name>-<type>` for a pre-release type. Config, state, caches and logs use it, and so do the
+/// Keychain service `<data name>.github` and any service an app derives from this name.
+pub fn directory_name() -> str needs { product.Naming } {
+    product.data_directory_name()
+}
+
+/// `<directory>/state.json` in the platform state directory: `$XDG_STATE_HOME` on Linux, the local
+/// data directory elsewhere (Application Support on macOS, `%LOCALAPPDATA%` on Windows).
+/// [[directory_name]] gives the directory.
+pub fn path() -> Option<str> needs { product.Naming, std.sys.Env } {
+    let env = (try product.PlatformEnv.from_process()).ok() ?? return .None
+    path_in(env)
+}
+
+priv fn path_in(env: product.PlatformEnv) -> Option<str> needs { product.Naming } {
+    let base = match env.os {
+        .Linux => match env.xdg_state_home {
+            .Some(dir) => if dir.is_absolute() { dir.clone() } else { env.home.join_str(".local").join_str("state") },
+            .None => env.home.join_str(".local").join_str("state"),
+        },
+        .Macos => env.home.join_str("Library").join_str("Application Support"),
+        .Windows => match env.local_app_data {
+            .Some(dir) => dir.clone(),
+            .None => return .None,
+        },
+    }
+    (try base.join_str(directory_name()).join_str("state.json").to_str()).ok()
+}
+
+/// `name` beside the state file, such as `github-cache.json`. Large caches live in files of their
+/// own, so `state.json` stays small.
+pub fn sibling(name: str) -> Option<str> needs { product.Naming, std.sys.Env } {
+    let .Some(state) = path() else { return .None }
+    let dir = (try std.path.parent(state)).ok() ?? return .None
+    .Some(std.path.join(dir, name))
+}
+
+/// Writes `text` to `file` atomically: a temporary file in the same directory, then a rename over
+/// the old file. The file is left to its owner only.
+pub fn write_atomic(file: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    make_parent(file)?
+    let staged = std.sys.AtomicFile.create(file, core.private_file.MODE)?
+    let written = try {
+        core.private_file.set_owner_only(staged.temp_path().to_str_lossy())?
+        staged.write_all(text)?
+    }
+    if written is .Err(error) {
+        std.sys.AtomicFile.abort(move staged)
+        fail error.clone()
+    }
+    std.sys.AtomicFile.commit_durable(move staged, .Stable)?
+}
+
+priv fn make_parent(file: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = (try std.path.parent(file)).ok() ?? return
+    if !dir.is_empty() { std.sys.Fs.make_dir_all(dir)? }
+}
+
+/// True for bytes that hold only JSON whitespace (RFC 8259: space, tab, carriage return, line
+/// feed). Form feed and vertical tab are not JSON whitespace, so a file that holds only those is
+/// not blank.
+priv fn is_blank(bytes: [u8]) -> bool {
+    bytes.all { b => b == ' ' || b == '\t' || b == '\r' || b == '\n' }
+}
+
+/// The state file's entries. A state file that cannot be used gives an empty state with the
+/// failure recorded.
+pub struct State {
+    priv values: std.BTreeMap<str, str>,
+    /// File entries whose value is not a string, with their exact JSON text. They are not readable
+    /// through [[State.get]], but [[State.save]] writes them back until [[State.set]] or
+    /// [[State.remove]] replaces them.
+    priv invalid: std.BTreeMap<str, str>,
+    /// [[State.load]] found a file it could not use. Until a save succeeds, [[State.save]] keeps a
+    /// copy of any different file it finds on disk. Ignored by equality.
+    priv load_failed: bool,
+}
+
+impl std.Eq for State {
+    fn eq(a: Self, b: Self) -> bool {
+        a.values.entries_cloned() == b.values.entries_cloned()
+            && a.invalid.entries_cloned() == b.invalid.entries_cloned()
+    }
+}
+
+pub fn State.new() -> State {
+    State { values: std.BTreeMap.new<str, str>(), invalid: std.BTreeMap.new<str, str>(), load_failed: false }
+}
+
+/// Reads the state file. A missing or unreadable file gives the defaults. An entry whose value is
+/// not a string is kept apart (see [[State.has_invalid_value]]) and does not affect the other
+/// entries. A file that cannot be used gives the defaults: a read error other than "not found", or
+/// content that is not a JSON object. A missing or blank file is a normal first run. After an
+/// unusable file, the next [[State.save]] first copies whatever file it finds, unless it already
+/// holds exactly the document to save, to `<name>.invalid-<unix seconds>-<n>`. That covers a file
+/// that was malformed, and one that was only unreadable or half-written at load time and is valid
+/// by the time of the save. Only space, tab, carriage return and line feed count as blank. A
+/// non-string value keeps its exact JSON text, such as a number with more digits than `u64` or
+/// `f64` hold. Keys and values saved under a Space's former id are read as the Space's own (see
+/// [[core.former_ids.Installed]]); the file is not changed.
+pub fn State.load(file: str) -> State needs { std.sys.Fs, core.former_ids.Installed } {
+    State.load_with(file, core.former_ids.Installed.renames())
+}
+
+/// As [[State.load]], with the former ids `renames`.
+pub fn State.load_with(file: str, renames: std.BTreeMap<str, str>) -> State needs { std.sys.Fs } {
+    let state = read_state(file)
+    let _ = state.rename_board_ids(renames)
+    state
+}
+
+priv fn read_state(file: str) -> State needs { std.sys.Fs } {
+    match try std.sys.Fs.read(file) {
+        .Ok(bytes) => match parse_state(bytes) {
+            .Some(state) => state.clone(),
+            .None => State { load_failed: !is_blank(bytes), ..State.new() },
+        },
+        .Err(error) => State { load_failed: !(error.kind is .NotFound), ..State.new() },
+    }
+}
+
+/// The state in the JSON object `bytes`, or `.None` when they are not one. A string value is a
+/// usable value; every other value is kept as raw JSON.
+///
+/// greybeard: a value nested deeper than 127 levels makes the whole file unusable, so it is copied
+/// aside; Rust keeps it in place.
+priv fn parse_state(bytes: [u8]) -> Option<State> {
+    let at = std.json.skip_ws(bytes, 0)
+    if at == bytes.len() || bytes[at] != '{' { return .None }
+    if (try std.json.skip_value(bytes, mut at)) is .Err(_) { return .None }
+    if std.json.skip_ws(bytes, at) != bytes.len() { return .None }
+    let state = State.new()
+    let cursor = std.json.Cursor.new(bytes)
+    while true {
+        let .Ok(next) = try cursor.next_field() else { return .None }
+        let .Some(field) = next else { break }
+        if has_lone_surrogate(field.key_raw) { return .None }
+        let .Ok(key) = try std.json.key_str(field.key_raw) else { return .None }
+        let .Ok(raw) = try field.value.raw() else { return .None }
+        let text: Option<str> = if raw[0] == '"' && !has_lone_surrogate(raw) {
+            (try field.value.as_str()).ok()
+        } else {
+            .None
+        }
+        state.remove(key)
+        match text {
+            .Some(text) => state.values.insert(key.clone(), text.clone()),
+            .None => {
+                let .Ok(raw) = try std.text.from_utf8_slice(raw) else { return .None }
+                state.invalid.insert(key.clone(), raw)
+            },
+        }
+    }
+    .Some(state)
+}
+
+/// Whether the JSON text `raw` escapes half of a surrogate pair, which no `str` can hold.
+priv fn has_lone_surrogate(raw: [u8]) -> bool {
+    loop (i: u64 = 0) {
+        if i >= raw.len() { break false }
+        if raw[i] != '\\' { continue(i + 1) }
+        if i + 1 >= raw.len() || raw[i + 1] != 'u' { continue(i + 2) }
+        let unit = std.json.decode_hex4(raw, i + 2) ?? return false
+        if unit >= 0xDC00 && unit <= 0xDFFF { break true }
+        if unit < 0xD800 || unit > 0xDBFF { continue(i + 6) }
+        if i + 7 >= raw.len() || raw[i + 6] != '\\' || raw[i + 7] != 'u' { break true }
+        let low = std.json.decode_hex4(raw, i + 8) ?? return false
+        if low < 0xDC00 || low > 0xDFFF { break true }
+        continue(i + 12)
+    }
+}
+
+/// Moves the keys and values saved under a former Space id in `renames` to the Space's id. A key the
+/// Space's id already has wins, and the former key is dropped. True when anything changed.
+pub fn State.rename_board_ids(mut state: State, renames: std.BTreeMap<str, str>) -> bool {
+    let keys = state.values.keys_cloned()
+    for key in state.invalid.keys_cloned() { keys.push(key.clone()) }
+    let moves = core.former_ids.state_moves(keys, renames)
+    let values: Vec<(str, str)> = []
+    for (key, value) in state.values.entries_cloned() {
+        if core.former_ids.renamed_value(key, value, renames) is .Some(to) {
+            values.push((key.clone(), to.clone()))
+        }
+    }
+    let changed = !moves.is_empty() || !values.is_empty()
+    for (from, to) in moves {
+        let text = state.values.remove(from.clone())
+        let raw = state.invalid.remove(from.clone())
+        if state.values.contains(to) || state.invalid.contains(to) { continue }
+        if text is .Some(text) {
+            state.values.insert(to.clone(), text.clone())
+        } else if raw is .Some(raw) {
+            state.invalid.insert(to.clone(), raw.clone())
+        }
+    }
+    for (key, value) in values { state.values.insert(key.clone(), value.clone()) }
+    changed
+}
+
+/// The string value of `key`. `.None` for a missing key and for a key whose stored value is not a
+/// string: use [[State.has_invalid_value]] to tell them apart before calling [[State.set]].
+pub fn State.get(state: State, key: str) -> Option<str> {
+    state.values.get_cloned(key.clone())
+}
+
+/// True when the file holds a non-string value for `key` that has not been replaced or removed. A
+/// caller that must not overwrite unreadable data skips [[State.set]] while this is true; calling
+/// [[State.set]] or [[State.remove]] is the explicit reset.
+pub fn State.has_invalid_value(state: State, key: str) -> bool {
+    state.invalid.contains(key.clone())
+}
+
+/// Stores `value`, replacing any value, including an invalid one.
+pub fn State.set(mut state: State, key: str, value: str) {
+    let _ = state.invalid.remove(key.clone())
+    state.values.insert(key.clone(), value.clone())
+}
+
+/// Deletes `key`, including an invalid value.
+pub fn State.remove(mut state: State, key: str) {
+    let _ = state.invalid.remove(key.clone())
+    let _ = state.values.remove(key.clone())
+}
+
+/// The file text: one object with its keys in order, indented by two spaces. A raw value is written
+/// with its exact text.
+priv fn State.document(state: State) -> str {
+    let entries = std.BTreeMap.new<str, str>()
+    for (key, raw) in state.invalid.entries_cloned() { entries.insert(key.clone(), raw.clone()) }
+    for (key, text) in state.values.entries_cloned() { entries.insert(key.clone(), std.json.encode(text)) }
+    if entries.is_empty() { return "{}\n" }
+    let lines: Vec<str> = []
+    for (key, raw) in entries.entries_cloned() { lines.push("  ${std.json.encode(key)}: $raw") }
+    "{\n${std.text.join(lines, ",\n")}\n}\n"
+}
+
+/// Writes the file atomically: a temporary file in the same directory, then a rename over the old
+/// file. Invalid entries read by [[State.load]] are written back with their exact JSON text. A
+/// current file that is not a JSON object, or that differs from this state after a failed load, is
+/// copied aside first (see [[State.load]]); when that fails, the file is not replaced. The first
+/// successful save after a failed load ends the check, so later saves make no more copies.
+pub fn State.save(mut state: State, file: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    make_parent(file)?
+    keep_unreadable_file(file, if state.load_failed { .Some(state.clone()) } else { .None })?
+    let staged = std.sys.AtomicFile.create(file, core.private_file.MODE)?
+    if (try staged.write_all(state.document())) is .Err(error) {
+        std.sys.AtomicFile.abort(move staged)
+        fail error.clone()
+    }
+    std.sys.AtomicFile.commit_durable(move staged, .Stable)?
+    state.load_failed = false
+}
+
+/// Copies the current state file to `<name>.invalid-<unix seconds>-<n>` beside it, so a save cannot
+/// destroy it, when it is not a JSON object or, given `unless_equal` (the state about to be saved),
+/// when it holds anything else. A missing or blank file needs no copy. Any other failure to read
+/// the file, or to write the copy, is an error and the caller must not replace the file.
+priv fn keep_unreadable_file(file: str, unless_equal: Option<State>) needs { std.sys.Fs, std.sys.Clock } fails {
+    std.sys.IoError,
+} {
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    keep_unreadable_file_stamped(file, if now < 0 { 0 } else { now }, unless_equal)?
+}
+
+priv fn keep_unreadable_file_stamped(file: str, stamp: i64, unless_equal: Option<State>) needs { std.sys.Fs } fails {
+    std.sys.IoError,
+} {
+    let read = try std.sys.Fs.read(file)
+    if read is .Err(error) {
+        if error.kind is .NotFound { return }
+        fail error.clone()
+    }
+    let .Ok(bytes) = read else { return }
+    if is_blank(bytes) { return }
+    if parse_state(bytes) is .Some(current) {
+        match unless_equal {
+            .Some(state) => { if state == current { return } },
+            .None => return,
+        }
+    }
+    // Written and synced under a temporary name, then linked to the first free
+    // `<name>.invalid-<stamp>-<n>`: an earlier copy is never replaced, and no copy is half written.
+    // greybeard: a file system without hard links fails the save.
+    let staged = std.sys.AtomicFile.create(file, core.private_file.MODE)?
+    let (temp, fd) = std.sys.AtomicFile.into_parts(move staged)
+    defer std.sys.close_quiet(move fd)
+    defer remove_quiet(temp)
+    std.sys.Fs.write_all(fd, bytes)?
+    std.sys.Fs.sync(fd, .Stable)?
+    link_free(temp, file, stamp)?
+}
+
+priv fn remove_quiet(path: std.path.OsPath) needs { std.sys.Fs } {
+    std.sys.Fs.remove_os(path) ?? ()
+}
+
+priv fn link_free(temp: std.path.OsPath, file: str, stamp: i64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for attempt in 0..std.u32.MAX {
+        let copy = std.path.OsPath.from_str("$file.invalid-$stamp-$attempt")
+        match try std.sys.Fs.link_os(temp, copy) {
+            .Ok(_) => return,
+            .Err(error) => { if !(error.kind is .Exists) { fail error.clone() } },
+        }
+    }
+    fail std.sys.io(.Exists, "no free name for the state file copy")
+}

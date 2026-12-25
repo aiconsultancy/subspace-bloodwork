@@ -1,0 +1,63 @@
+namespace core.config
+
+priv fn private_write(file: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(file) ?? "/")?
+    std.sys.write_text(file, text)?
+    core.private_file.set_owner_only(file)?
+}
+
+test "a board file sits in the boards folder beside the config file" {
+    provide { std.sys.MemFs, core.former_ids.Installed.Live } {
+        assert board_file("/home/fixture/.config/subspace/config.json", "irc")
+            == "/home/fixture/.config/subspace/irc/config.json"
+    }
+}
+
+test "existing board files load whole and missing ones are silent" {
+    provide { std.sys.MemFs, core.former_ids.Installed.Live } {
+        let config = "/d/config.json"
+        private_write(board_file(config, "irc"), r#"{"networks": [{"id": "local"}], "future": {"keep": 7}}"#)?
+        let (settings, notices) = load_board_files(config, ["irc", "github"])
+        assert notices.is_empty()
+        assert settings.len() == 1
+        let .Some(irc) = settings.get_cloned("irc") else {
+            assert false
+            return
+        }
+        assert irc.get_cloned("networks") == .Some(std.json.Value.parse(r#"[{"id": "local"}]"#)?)
+        assert irc.get_cloned("future") == .Some(std.json.Value.parse(r#"{"keep": 7}"#)?)
+    }
+}
+
+test "unusable board files are named in notices and ignored" {
+    provide { std.sys.MemFs, core.former_ids.Installed.Live } {
+        let config = "/d/config.json"
+        private_write(board_file(config, "irc"), "{ nope")?
+        private_write(board_file(config, "list"), "[]")?
+        let (settings, found) = load_board_files(config, ["irc", "list"])
+        assert settings.is_empty()
+        let notices: Vec<str> = ["$notice" for notice in found]
+        let irc = board_file(config, "irc")
+        let list = board_file(config, "list")
+        assert notices[0].starts_with("$irc: invalid JSON")
+        assert notices[1] == "$list: expected a JSON object; using the defaults"
+    }
+}
+
+// The real disk: an in-memory file system has no permissions.
+@target(os: "linux")
+test "a board file others can read is ignored" {
+    provide { std.sys.Host, core.former_ids.Installed.Live } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let config = dir.join("config.json")?
+        let file = board_file(config, "irc")
+        private_write(file, r#"{"networks": []}"#)?
+        set_mode(file, 0o644)?
+        let (settings, notices) = load_board_files(config, ["irc"])
+        assert settings.is_empty()
+        assert notices.len() == 1
+        assert "${notices[0]}".contains("chmod 600")
+        assert notices[0].file == file
+    }
+}

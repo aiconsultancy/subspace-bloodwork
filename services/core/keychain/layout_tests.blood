@@ -1,0 +1,170 @@
+/// Where each secret is stored, and that it loads back.
+namespace core.keychain
+
+test "a secret that fits one credential is stored as text as before" {
+    let secrets: Vec<str> = [
+        "",
+        "fixture-token",
+        times("a", ITEM_UNITS),
+        times("\u{1d11e}", ITEM_UNITS / 2),
+        "${times("a", ITEM_UNITS - 1)}é",
+    ]
+    for secret in secrets {
+        provide { core.Keychain.Memory(true), CountingRandom } {
+            keep(windows(), ACCOUNT, secret)?
+            assert names(SERVICE) == [ACCOUNT.clone()]
+            assert item_of(ACCOUNT) == Item.text(secret)
+            assert held(windows(), ACCOUNT)? == .Some(secret.clone())
+        }
+    }
+    assert round_trips_split(times("a", ITEM_UNITS + 1))?
+    assert round_trips_split("a${times("\u{1d11e}", ITEM_UNITS / 2)}")?
+}
+
+test "a longer secret is split into chunks that load back" {
+    for units in [ITEM_UNITS + 1, 1_919, 1_920, 1_921, 2_100, 2_881, 64 * 1024] {
+        assert round_trips_split(times("a", units))?
+        assert round_trips_split(times("é€", units / 2 + 1))?
+        assert round_trips_split("a${times("\u{1d11e}", units / 2)}")?
+        assert round_trips_split(times("aé€\u{1d11e}", units / 5 + 1))?
+    }
+    // 64 KiB of UTF-8 in four-byte characters.
+    assert round_trips_split(times("\u{1d11e}", 16 * 1024))?
+}
+
+priv fn store_text(service: str, account: str, text: str) -> Result<(), Error> needs { core.Keychain } {
+    try core.Keychain.write(service, account, Item.text(text))
+}
+
+priv fn store_ones(account: str, count: u64) -> Result<(), Error> needs { core.Keychain } {
+    let data: Vec<u8> = Vec.filled<u8>(count, 1)
+    try core.Keychain.write(SERVICE, account, Item.bytes(data))
+}
+
+test "the test store refuses exactly what windows refuses" {
+    provide { core.Keychain.Memory(true) } {
+        assert store_text(SERVICE, "a", times("a", ITEM_UNITS)) is .Ok(_)
+        assert store_text(SERVICE, "a", times("a", ITEM_UNITS + 1)) is .Err(.TooLarge)
+        assert store_ones("b", BLOB_BYTES) is .Ok(_)
+        assert store_ones("b", BLOB_BYTES + 1) is .Err(.TooLarge)
+        assert store_text(SERVICE, times("c", ACCOUNT_BYTES), "x") is .Ok(_)
+        assert store_text(SERVICE, times("c", ACCOUNT_BYTES + 1), "x") is .Err(.TooLarge)
+        // `c.` and the service make the target name.
+        assert store_text(times("s", TARGET_BYTES - 2), "c", "x") is .Ok(_)
+        assert store_text(times("s", TARGET_BYTES - 1), "c", "x") is .Err(.TooLarge)
+    }
+}
+
+test "the largest chunk is its longest header and a full piece" {
+    assert HEADER_UNITS + PIECE_UNITS < ITEM_UNITS * 4 / 5
+    provide { core.Keychain.Memory(true), CountingRandom } {
+        keep(windows(), ACCOUNT, times("a", CHUNK_LIMIT * PIECE_UNITS))?
+        let longest: u64 = 0
+        for entry in items(SERVICE) {
+            if entry.name == ACCOUNT { continue }
+            assert entry.item.kind is .Text
+            longest = std.num.max(longest, utf16_bytes(entry.item.data)?.len() / 2)
+        }
+        assert longest == HEADER_UNITS + PIECE_UNITS
+    }
+}
+
+test "a split secret is a manifest in bytes and numbered chunks" {
+    provide { core.Keychain.Memory(true), CountingRandom } {
+        let secret = times("a", 2 * PIECE_UNITS + 80)
+        keep(windows(), ACCOUNT, secret)?
+        let manifest = item_of(ACCOUNT)
+        assert manifest.kind is .Bytes
+        let bytes: [u8] = manifest.data
+        assert bytes.len() == 141
+        assert bytes[0] == 0xFF && bytes[1] == 0xDF
+        assert (try text_of(bytes[2..30])) is .Ok("subspace-keychain/chunks/v2/")
+        assert (try text_of(bytes)) is .Err(_)
+        // Not UTF-16 either, at any length.
+        for end in 1..=bytes.len() {
+            assert classify(bytes[0..end]).kind is .Bytes
+        }
+        let .Some(f) = fields(manifest) else {
+            assert false
+            return
+        }
+        assert f.generation.len() == 32
+        assert hex_field(f.generation, 32)
+        assert f.count == 3 && f.length == 2_000
+        assert f.digest == digest_of(f.generation, secret)
+        let namespace_ = namespace_of(ACCOUNT)
+        let joined = ""
+        for index in 0..3 {
+            let chunk = item_of("$namespace_${f.generation}/$index")
+            assert chunk.kind is .Text
+            let text = text_of(chunk.data)?
+            joined.push(text.strip_prefix("${f.generation}/$index/")?)
+        }
+        assert joined == secret
+        assert items(SERVICE).len() == 4
+    }
+}
+
+test "overwriting a secret leaves no chunks of the previous one" {
+    provide { core.Keychain.Memory(true), CountingRandom } {
+        let sequence: Vec<str> = [
+            times("a", 5_000),
+            times("b", 9_000),
+            "fixture-token",
+            times("c", 3_000),
+            times("d", ITEM_UNITS),
+            times("e", ITEM_UNITS + 1),
+        ]
+        for secret in sequence {
+            keep(windows(), ACCOUNT, secret)?
+            assert held(windows(), ACCOUNT)? == .Some(secret.clone())
+            assert no_orphans(ACCOUNT)
+        }
+    }
+}
+
+test "delete removes the manifest and every chunk" {
+    provide { core.Keychain.Memory(true), CountingRandom } {
+        keep(windows(), ACCOUNT, times("a", 5_000))?
+        windows().delete(ACCOUNT)?
+        assert names(SERVICE).is_empty()
+        assert held(windows(), ACCOUNT)? == .None
+        windows().delete(ACCOUNT)?
+
+        keep(windows(), ACCOUNT, times("a", 5_000))?
+        remove(first_chunk().name)
+        windows().delete(ACCOUNT)?
+        assert names(SERVICE).is_empty()
+    }
+}
+
+test "an accounts chunks are its own" {
+    provide { core.Keychain.Memory(true), CountingRandom } {
+        keep(windows(), "one", times("a", 3_000))?
+        keep(windows(), "two", times("b", 3_000))?
+        windows().delete("one")?
+        assert held(windows(), "two")? == .Some(times("b", 3_000))
+        assert no_orphans("two")
+    }
+}
+
+test "without a limit every secret is one item of text as before" {
+    provide { core.Keychain.Memory(false), CountingRandom } {
+        let secrets: Vec<str> = [
+            times("a", 64 * 1024),
+            "subspace-keychain/chunks/v2/fixture",
+            "${namespace_of(ACCOUNT)}fixture",
+        ]
+        for secret in secrets {
+            keep(unsplit(), ACCOUNT, secret)?
+            assert names(SERVICE) == [ACCOUNT.clone()]
+            assert item_of(ACCOUNT) == Item.text(secret)
+            assert held(unsplit(), ACCOUNT)? == .Some(secret.clone())
+        }
+        let bad: [u8; 1] = [0xff]
+        insert(ACCOUNT, Item.bytes(bad))?
+        assert (try held(unsplit(), ACCOUNT)) is .Err(.Damaged)
+        unsplit().delete(ACCOUNT)?
+        assert names(SERVICE).is_empty()
+    }
+}

@@ -1,0 +1,69 @@
+namespace core.config
+
+/// `chat.acp`: an unusable value is reported and the preset is kept.
+priv fn parse_acp(mut parser: Parser, section_of_chat: Option<std.BTreeMap<str, std.json.Value>>) -> AcpConfig {
+    let acp: Option<std.BTreeMap<str, std.json.Value>> = match section_of_chat {
+        .Some(chat) => section(mut parser, chat, "acp"),
+        .None => .None,
+    }
+    let agent = acp_agent(mut parser, member(acp, "agent"))
+    let command = string_at(mut parser, acp, "chat.acp", "command")
+    let args = acp_args(mut parser, member(acp, "args"))
+    let env = acp_env(mut parser, member(acp, "env"))
+    AcpConfig { agent, command, args, env }
+}
+
+priv fn acp_agent(mut parser: Parser, found: Option<std.json.Value>) -> AcpAgent {
+    let .Some(value) = found else { return .OpenCode }
+    if value.as_str() is .Some(id) {
+        if AcpAgent.from_id(id) is .Some(agent) { return agent }
+    }
+    if !value.is_null() {
+        warn(
+            mut parser,
+            "chat.acp.agent",
+            "expected opencode, claude, codex, gemini or custom, got ${show_value(value)}; using opencode",
+        )
+    }
+    .OpenCode
+}
+
+priv fn acp_args(mut parser: Parser, found: Option<std.json.Value>) -> Option<Vec<str>> {
+    let .Some(value) = found else { return .None }
+    if value.is_null() { return .None }
+    if list_of(value) is .Some(items) {
+        let args: Vec<str> = []
+        for item in items {
+            if item.as_str() is .Some(arg) { args.push(arg.clone()) }
+        }
+        if args.len() == items.len() { return .Some(args) }
+    }
+    warn(mut parser, "chat.acp.args", "expected an array of strings; using the preset's")
+    .None
+}
+
+priv fn acp_env(mut parser: Parser, found: Option<std.json.Value>) -> std.BTreeMap<str, str> {
+    let env = std.BTreeMap.new<str, str>()
+    let .Some(value) = found else { return env }
+    if value.is_null() { return env }
+    let .Some(entries) = object_of(value) else {
+        warn(mut parser, "chat.acp.env", "expected an object; ignored")
+        return env
+    }
+    for (name, entry) in entries.entries_cloned() {
+        let text = entry.as_str()
+        if text is .Some(text) && valid_env_name(name) {
+            env.insert(name.clone(), text.clone())
+        } else {
+            warn(mut parser, "chat.acp.env.$name", "expected a string for a NAME made of letters, digits and _; ignored")
+        }
+    }
+    env
+}
+
+priv fn valid_env_name(name: str) -> bool {
+    let bytes: [u8] = name
+    !bytes.is_empty()
+        && !std.text.is_ascii_digit(bytes[0])
+        && bytes.all { b => std.text.is_ascii_alnum(b) || b == '_' }
+}

@@ -1,0 +1,42 @@
+/// JSON files that carry a format version.
+namespace core.state
+
+/// Why [[read_versioned_json]] refused a file.
+@derive(Eq)
+pub enum VersionError {
+    /// The content is not the expected JSON.
+    Malformed { message: str }
+    /// The version is 0 or newer than this build knows.
+    Unknown { message: str }
+}
+
+impl std.Show for VersionError {
+    fn show(e: Self, mut s: str) {
+        match e {
+            .Malformed(message) => s.push(message),
+            .Unknown(message) => s.push(message),
+        }
+    }
+}
+
+/// The JSON in `file`, or `.None` when there is no such file. A file whose version, as `version`
+/// reads it, is 0 or above `latest` is refused with the message `unknown`.
+pub fn read_versioned_json<T: std.Json>(
+    file: str,
+    version: fn(T) -> u32,
+    latest: u32,
+    unknown: str,
+) -> Option<T> needs { std.sys.Fs } fails { std.sys.IoError, VersionError } {
+    let read = try std.sys.Fs.read(file)
+    if read is .Err(error) {
+        if error.kind is .NotFound { return .None }
+        fail error.clone()
+    }
+    let .Ok(bytes) = read else { return .None }
+    let value = try { std.json.decode_bytes<T>(bytes)? } catch {
+        e => fail VersionError.Malformed("$e")
+    }
+    let found = version(value)
+    if found == 0 || found > latest { fail .Unknown(unknown.clone()) }
+    .Some(value)
+}

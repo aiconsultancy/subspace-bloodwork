@@ -1,0 +1,213 @@
+/// Saves and deletes that stop at any step, and operations that interleave.
+namespace core.keychain
+
+priv struct Transition {
+    pub previous: str
+    pub next: str
+}
+
+priv fn transitions() -> Vec<Transition> {
+    [
+        Transition { previous: SHORT.clone(), next: "fixture-next" },
+        Transition { previous: SHORT.clone(), next: long("n") },
+        Transition { previous: long("p"), next: SHORT.clone() },
+        Transition { previous: long("p"), next: long("n") },
+    ]
+}
+
+priv fn save_steps(previous: str, next: str) -> u64 fails { Error } {
+    provide { core.Keychain.Memory(true), CountingRandom } {
+        keep(windows(), ACCOUNT, previous)?
+        core.Keychain.Control.fail_step(std.u64.MAX, .Error)
+        keep(windows(), ACCOUNT, next)?
+        core.Keychain.Control.steps()
+    }
+}
+
+priv fn delete_steps(previous: str) -> u64 fails { Error } {
+    provide { core.Keychain.Memory(true), CountingRandom } {
+        keep(windows(), ACCOUNT, previous)?
+        core.Keychain.Control.fail_step(std.u64.MAX, .Error)
+        windows().delete(ACCOUNT)?
+        core.Keychain.Control.steps()
+    }
+}
+
+/// Holds `previous`, with step `step` of the next operation failing.
+priv fn failing(previous: str, step: u64, failure: Failure)
+    needs { core.Keychain, core.Keychain.Control, std.sys.Random } fails { Error }
+{
+    keep(windows(), ACCOUNT, previous)?
+    core.Keychain.Control.fail_step(step, failure)
+}
+
+test "a save that stops at any step keeps one whole secret" {
+    let failures: Vec<Failure> = [.Error, .Crash, .Lands]
+    for change in transitions() {
+        let total = save_steps(change.previous, change.next)?
+        for step in 1..=total {
+            for failure in failures {
+                provide { core.Keychain.Memory(true), CountingRandom } {
+                    failing(change.previous, step, failure)?
+                    let before = core.Keychain.Control.blobs()
+                    let saved = try keep(windows(), ACCOUNT, change.next)
+                    core.Keychain.Control.recover()
+                    let loaded = held(windows(), ACCOUNT)?
+                    let is_next = loaded == .Some(change.next.clone())
+                    assert loaded == .Some(change.previous.clone()) || is_next
+                    // A save that succeeds holds the new secret; one that fails
+                    // cleanly changes nothing.
+                    assert saved is .Err(_) || is_next
+                    let clean = saved is .Ok(_) || !(failure is .Error)
+                    assert clean || core.Keychain.Control.blobs() == before
+                    windows().delete(ACCOUNT)?
+                    assert names(SERVICE).is_empty()
+                }
+            }
+        }
+    }
+}
+
+test "a commit that lands but reports a failure keeps its chunks" {
+    // The previous item is read, five chunks written, then the commit.
+    provide { core.Keychain.Memory(true), CountingRandom } {
+        failing(SHORT, 7, .Lands)?
+        assert (try keep(windows(), ACCOUNT, long("n"))) is .Err(.Unavailable)
+        assert held(windows(), ACCOUNT)? == .Some(long("n"))
+        assert no_orphans(ACCOUNT)
+    }
+    // When the item cannot be read again, the chunks stay too.
+    provide { core.Keychain.Memory(true), CountingRandom } {
+        failing(SHORT, 7, .Lands)?
+        core.Keychain.Control.also_fail(8, .Error)
+        assert (try keep(windows(), ACCOUNT, long("n"))) is .Err(.Unavailable)
+        assert held(windows(), ACCOUNT)? == .Some(long("n"))
+        assert no_orphans(ACCOUNT)
+    }
+}
+
+test "a delete that stops at any step leaves the secret or none" {
+    let failures: Vec<Failure> = [.Error, .Crash, .Lands]
+    for secret in [SHORT.clone(), long("d")] {
+        let total = delete_steps(secret)?
+        for step in 1..=total {
+            for failure in failures {
+                provide { core.Keychain.Memory(true), CountingRandom } {
+                    failing(secret, step, failure)?
+                    let deleted = try windows().delete(ACCOUNT)
+                    core.Keychain.Control.recover()
+                    let loaded = held(windows(), ACCOUNT)?
+                    // A delete succeeds exactly when the account's item is gone.
+                    match deleted {
+                        .Ok(_) => assert loaded == .None,
+                        .Err(_) => assert loaded == .Some(secret.clone()),
+                    }
+                    windows().delete(ACCOUNT)?
+                    assert names(SERVICE).is_empty()
+                }
+            }
+        }
+    }
+}
+
+test "a crash after the commit leaves the new secret and chunks for a sign out" {
+    // The previous item, five chunks and the commit, then the clean-up.
+    provide { core.Keychain.Memory(true), CountingRandom } {
+        failing(long("p"), 8, .Crash)?
+        let previous = names(SERVICE)
+        keep(windows(), ACCOUNT, long("n"))?
+        core.Keychain.Control.recover()
+        assert held(windows(), ACCOUNT)? == .Some(long("n"))
+        let all = names(SERVICE)
+        for name in previous { assert all.contains(name) }
+        // A later save removes only the generation it replaces.
+        keep(windows(), ACCOUNT, SHORT)?
+        assert names(SERVICE).len() == 1 + 5
+        windows().delete(ACCOUNT)?
+        assert names(SERVICE).is_empty()
+    }
+}
+
+/// What another caller does while an operation is under way.
+priv enum Meanwhile {
+    Save(str)
+    Delete
+}
+
+priv fn interfere(what: Meanwhile) needs { core.Keychain, std.sys.Random } fails { Error } {
+    match what {
+        .Save(text) => keep(windows(), ACCOUNT, text)?,
+        .Delete => windows().delete(ACCOUNT)?,
+    }
+}
+
+/// Runs `what` just before step `at` of the operations through it.
+priv layer Interloper(at: u64, what: Meanwhile): core.Keychain needs { core.Keychain, std.sys.Random } {
+    let count: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    fn read(service: str, account: str) -> Option<Item> fails { Error } {
+        if count.fetch_add(1, .SeqCst) + 1 == at { interfere(what)? }
+        core.Keychain.read(service, account)?
+    }
+    fn write(service: str, account: str, item: Item) fails { Error } {
+        if count.fetch_add(1, .SeqCst) + 1 == at { interfere(what)? }
+        core.Keychain.write(service, account, item)?
+    }
+    fn delete(service: str, account: str) fails { Error } {
+        if count.fetch_add(1, .SeqCst) + 1 == at { interfere(what)? }
+        core.Keychain.delete(service, account)?
+    }
+    fn find(prefix: str, service: str) -> Vec<str> fails { Error } {
+        if count.fetch_add(1, .SeqCst) + 1 == at { interfere(what)? }
+        core.Keychain.find(prefix, service)?
+    }
+}
+
+test "of two interleaved saves the last committed stays readable" {
+    let first = long("a")
+    let total = save_steps(long("p"), first)?
+    // Before the commit at step 7 the other save commits first.
+    for step in 1..=total {
+        for other in [long("b"), SHORT.clone()] {
+            provide { core.Keychain.Memory(true), CountingRandom } {
+                keep(windows(), ACCOUNT, long("p"))?
+                provide { Interloper(step, .Save(other.clone())) } {
+                    keep(windows(), ACCOUNT, first)?
+                }
+                let last = if step <= 7 { first.clone() } else { other.clone() }
+                assert held(windows(), ACCOUNT)? == .Some(last)
+                windows().delete(ACCOUNT)?
+                assert names(SERVICE).is_empty()
+            }
+        }
+    }
+}
+
+test "a save racing a delete ends signed out failed closed or with the save" {
+    let first = long("a")
+    let total = save_steps(long("p"), first)?
+    let failed = false
+    let signed_out = false
+    let kept = false
+    for step in 1..=total {
+        provide { core.Keychain.Memory(true), CountingRandom } {
+            keep(windows(), ACCOUNT, long("p"))?
+            provide { Interloper(step, .Delete) } {
+                let _ = try keep(windows(), ACCOUNT, first)
+            }
+            match try held(windows(), ACCOUNT) {
+                .Ok(.Some(secret)) => {
+                    assert secret == first
+                    kept = true
+                },
+                .Ok(.None) => signed_out = true,
+                .Err(error) => {
+                    assert error is .Damaged
+                    failed = true
+                },
+            }
+            windows().delete(ACCOUNT)?
+            assert names(SERVICE).is_empty()
+        }
+    }
+    assert failed && signed_out && kept
+}

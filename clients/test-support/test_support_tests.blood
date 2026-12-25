@@ -1,0 +1,64 @@
+namespace client_test_support
+
+priv const URL: str = "https://api.github.test/repos/o/r?page=2"
+
+priv layer Count: Answers {
+    fn reply(_request: http.ClientRequest, earlier: [http.ClientRequest]) -> http.StubReply { json(200, "${earlier.len()}") }
+}
+
+test "an answer sees the request and how many came before it" {
+    provide { http.Client.Stub(.empty()), Mock, Count } {
+        for want in 0..3 {
+            let got = http.Client.execute(http.ClientRequest.get(URL))?
+            assert got.text()? == "$want"
+            assert got.header("content-type") == .Some("application/json")
+        }
+        assert requests().len() == 3
+    }
+}
+
+test "a batch keeps its order and counts like single requests" {
+    provide { http.Client.Stub(.empty()), Mock, Count } {
+        let batch: Vec<http.ClientRequest> = [http.ClientRequest.get(URL), http.ClientRequest.post(URL)]
+        let got = http.Client.execute_all(batch, 0)
+        assert got.len() == 2
+        for i in 0..2 {
+            assert got[i] is .Ok(reply) && (reply.text() ?? "") == "$i"
+        }
+        assert line(requests()[1]) == "POST /repos/o/r?page=2"
+    }
+}
+
+priv layer Echo: Answers {
+    fn reply(request: http.ClientRequest, _earlier: [http.ClientRequest]) -> http.StubReply {
+        let headers: Vec<(str, str)> = [("content-type", "text/plain"), ("Link", "<x>")]
+        json_with(201, headers, "${header(request, "AUTHORIZATION")} ${body(request)}")
+    }
+}
+
+test "an answer can read the body and headers and set its own headers" {
+    provide { http.Client.Stub(.empty()), Mock, Echo } {
+        let req = http.ClientRequest.post(URL).with_header("Authorization", "Bearer t")?.with_json_body("{}")
+        let got = http.Client.execute(req)?
+        assert got.status == 201
+        assert got.text()? == "Bearer t {}"
+        assert got.headers.get_all("Content-Type") == ["text/plain"]
+        assert got.header("link") == .Some("<x>")
+    }
+}
+
+priv layer Gone: Answers {
+    fn reply(_request: http.ClientRequest, _earlier: [http.ClientRequest]) -> http.StubReply { disconnect() }
+}
+
+test "a disconnect is a request error and not a status" {
+    provide { http.Client.Stub(.empty()), Mock, Gone } {
+        let got = try http.Client.execute(http.ClientRequest.get(URL))
+        assert got is .Err(err) && err.status() == .None
+    }
+}
+
+test "a target without a path is the root" {
+    assert target(http.ClientRequest.get("https://api.github.test")) == "/"
+    assert target(http.ClientRequest.get(URL)) == "/repos/o/r?page=2"
+}

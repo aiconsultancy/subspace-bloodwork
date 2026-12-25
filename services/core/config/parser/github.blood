@@ -1,0 +1,22 @@
+namespace core.config
+
+priv fn parse_github(mut parser: Parser, root: std.BTreeMap<str, std.json.Value>) -> GitHub {
+    let section = section(mut parser, root, "github")
+    let token: Option<core.Secret> = match string_at(mut parser, section, "github", "token") {
+        .Some(token) => .Some(core.Secret.new(token.clone())),
+        .None => .None,
+    }
+    GitHub { token, package_download_limit_mib: package_download_limit(mut parser, section) }
+}
+
+priv fn package_download_limit(mut parser: Parser, section: Option<std.BTreeMap<str, std.json.Value>>) -> u64 {
+    let .Some(value) = member(section, "packageDownloadLimitMiB") else { return DEFAULT_PACKAGE_DOWNLOAD_LIMIT_MIB }
+    let limit = value.as_u64() ?? 0
+    if limit >= 1 && limit <= MAX_PACKAGE_DOWNLOAD_LIMIT_MIB { return limit }
+    warn(
+        mut parser,
+        "github.packageDownloadLimitMiB",
+        "must be an integer from 1 to 1024; using the default of 300 MiB",
+    )
+    DEFAULT_PACKAGE_DOWNLOAD_LIMIT_MIB
+}

@@ -1,0 +1,120 @@
+namespace core
+
+// Permission bits exist only on a real file system, so the file tests use one.
+
+priv fn kept(vault: Vault, account: str) -> Option<Secret>
+    needs { Keychain, std.sys.Fs, std.sys.Random } fails { core.vault.Error }
+{
+    vault.load(account)?
+}
+
+test "a file vault is owner only and forgets deleted secrets" {
+    provide { std.sys.Host, Keychain.Unavailable } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("secrets.json")?
+        let vault = Vault.file(path.clone())
+        vault.save("profile", Secret.new("fixture-value"))?
+        let reopened = Vault.file(path.clone())
+        assert kept(reopened, "profile")? == .Some(Secret.new("fixture-value"))
+        assert core.private_file.is_owner_only(path)?
+        reopened.delete("profile")?
+        assert kept(reopened, "profile")? == .None
+        assert !std.sys.Fs.read_text(path)?.contains("fixture-value")
+    }
+}
+
+test "a memory vault keeps secrets by account" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, Keychain.Unavailable } {
+        let vault = Vault.memory()
+        vault.save("one", Secret.new("a"))?
+        assert kept(vault, "one")? == .Some(Secret.new("a"))
+        assert kept(vault, "two")? == .None
+        vault.delete("one")?
+        assert kept(vault, "one")? == .None
+    }
+}
+
+test "the file is indented JSON in account order, in a folder it creates" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, Keychain.Unavailable } {
+        let vault = Vault.file("/data/app/secrets.json")
+        vault.save("b", Secret.new("two \"quoted\""))?
+        vault.save("a", Secret.new("one"))?
+        assert std.sys.Fs.read_text("/data/app/secrets.json")?
+            == "{\n  \"a\": \"one\",\n  \"b\": \"two \\\"quoted\\\"\"\n}"
+        vault.delete("a")?
+        vault.delete("b")?
+        assert std.sys.Fs.read_text("/data/app/secrets.json")? == "{}"
+    }
+}
+
+test "a file that is not an object of strings holds no secrets" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, Keychain.Unavailable } {
+        std.sys.write_text("/secrets.json", "{ broken")?
+        let vault = Vault.file("/secrets.json")
+        assert kept(vault, "a")? == .None
+        vault.save("a", Secret.new("one"))?
+        assert kept(vault, "a")? == .Some(Secret.new("one"))
+    }
+}
+
+test "a vault without a file reads nothing and cannot save" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, Keychain.Unavailable } {
+        let vault = Vault { home: .File(.None) }
+        assert kept(vault, "a")? == .None
+        assert (try vault.save("a", Secret.new("one"))) is .Err(_)
+        assert (try vault.delete("a")) is .Err(_)
+    }
+}
+
+test "a file vault refuses a file that others can read, and a link" {
+    provide { std.sys.Host, Keychain.Unavailable } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("secrets.json")?
+        std.sys.write_text(path, r#"{"a":"fixture-value"}"#)?
+        open_to_others(path)?
+        let vault = Vault.file(path.clone())
+        assert (try kept(vault, "a")) is .Err(_)
+        assert (try vault.save("b", Secret.new("x"))) is .Err(_)
+        assert (try vault.delete("a")) is .Err(_)
+        assert std.sys.Fs.read_text(path)? == r#"{"a":"fixture-value"}"#
+
+        core.private_file.set_owner_only(path)?
+        let link = dir.join("link.json")?
+        std.sys.Fs.symlink(path, link)?
+        let linked = Vault.file(link.clone())
+        assert (try kept(linked, "a")) is .Err(_)
+        assert (try linked.save("b", Secret.new("x"))) is .Err(_)
+    }
+}
+
+priv fn open_to_others(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, 0o644)?
+}
+
+test "a keychain vault fails closed without a platform binding" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, Keychain.Unavailable } {
+        let vault = Vault { home: .Keychain(core.keychain.Secrets.new("app.example")) }
+        assert (try kept(vault, "a")) is .Err(_)
+        assert (try vault.save("a", Secret.new("x"))) is .Err(_)
+        assert (try vault.delete("a")) is .Err(_)
+        assert std.sys.Fs.list("/")?.is_empty()
+    }
+}
+
+priv fn uses_file(debug_build: bool) -> bool needs { std.sys.Env } {
+    Vault.system(debug_build, "app.example", .Some("/secrets.json")).home is .File(_)
+}
+
+test "only a debug build without the override keeps secrets in a file" {
+    provide { std.sys.Env.Test } {
+        assert uses_file(true)
+        assert !uses_file(false)
+        std.sys.Env.TestControl.set(core.vault.USE_KEYCHAIN_ENV, "")
+        assert !uses_file(true)
+        assert !uses_file(false)
+    }
+}

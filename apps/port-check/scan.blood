@@ -13,18 +13,36 @@ pub struct Word {
     pub before_dot: bool
 }
 
+/// One part of Blood code. Comments are not listed.
+@derive(Eq, Show)
+pub enum Symbol {
+    Name(Word)
+    /// The text of a string as the source writes it, without its `${..}`.
+    Text { value: str, line: u64 }
+    /// A byte that is not part of a name, a string or a character literal. A `.` is not listed: a
+    /// [[Word]] knows the dots beside it.
+    Mark { byte: u8, line: u64 }
+}
+
 priv struct Scanner {
     source: str
     at: u64 = 0
     line: u64 = 1
-    words: Vec<Word> = []
+    symbols: Vec<Symbol> = []
 }
 
 /// The names in `source`, in order.
 pub fn words(source: str) -> Vec<Word> {
+    let found: Vec<Word> = []
+    for symbol in symbols(source) { if symbol is .Name(word) { found.push(word.clone()) } }
+    found
+}
+
+/// The parts of `source`, in order. The names in a string's `${..}` come before the string.
+pub fn symbols(source: str) -> Vec<Symbol> {
     let scanner = Scanner { source: source.clone() }
     scanner.skip_code(false)
-    scanner.words
+    scanner.symbols
 }
 
 /// The byte `ahead` of the current one, or 0 past the end.
@@ -56,6 +74,7 @@ priv fn Scanner.skip_code(mut s: Scanner, inside_text: bool) {
                 if depth == 0 && inside_text { return }
                 depth = std.num.max(depth, 1) - 1
             }
+            if b > ' ' && b < 127 && b != '.' { s.symbols.push(.Mark { byte: b, line: s.line }) }
             s.advance()
         }
     }
@@ -73,7 +92,7 @@ priv fn Scanner.take_word(mut s: Scanner) {
     }
     let after_dot = start > 0 && s.source.byte(start - 1) == '.'
     let before_dot = s.peek(0) == '.' && s.peek(1) != '.'
-    s.words.push(Word { text, line: s.line, after_dot, before_dot })
+    s.symbols.push(.Name(Word { text, line: s.line, after_dot, before_dot }))
 }
 
 /// Skips `'x'` or `'\n'`.
@@ -89,7 +108,11 @@ priv fn Scanner.skip_raw(mut s: Scanner, hashes: u64) {
     let close = "\""
     for _ in 0..hashes { close.push("#") }
     s.at += hashes + 1
-    while s.at < s.source.len() && !std.bytes.starts_with(std.bytes.of_str(s.source)[s.at..], close) { s.advance() }
+    let line = s.line
+    let start = s.at
+    let end = s.source.find_from(close, start) ?? s.source.len()
+    while s.at < end { s.advance() }
+    s.symbols.push(.Text { value: s.source[start..end].clone(), line })
     s.at += close.len()
 }
 
@@ -97,20 +120,106 @@ priv fn Scanner.skip_raw(mut s: Scanner, hashes: u64) {
 priv fn Scanner.skip_text(mut s: Scanner, interpolates: bool) {
     let quotes: u64 = if s.peek(1) == '"' && s.peek(2) == '"' { 3 } else { 1 }
     s.at += quotes
+    let line = s.line
+    let value = ""
+    let start = s.at
     while s.at < s.source.len() {
         let b = s.peek(0)
         if b == '"' && (quotes == 1 || (s.peek(1) == '"' && s.peek(2) == '"')) {
+            value.push(s.source[start..s.at])
+            s.symbols.push(.Text { value, line })
             s.at += quotes
             return
         }
         if b == '\\' || (b == '$' && s.peek(1) == '$') {
             s.advance()
         } else if interpolates && b == '$' && s.peek(1) == '{' {
+            value.push(s.source[start..s.at])
             s.at += 2
             s.skip_code(true)
+            start = s.at + 1
         }
         s.advance()
     }
+}
+
+/// Blood source as symbols, with its brackets paired.
+pub struct Code {
+    priv symbols: Vec<Symbol>
+    /// For a bracket, the index of the one that pairs with it; for any other symbol, its own index.
+    priv partners: Vec<u64>
+}
+
+pub fn Code.read(source: str) -> Code {
+    let found = symbols(source)
+    let partners: Vec<u64> = [i for i in 0..found.len()]
+    let open: Vec<u64> = []
+    for i in 0..found.len() {
+        let .Mark { byte, .. } = found[i] else { continue }
+        if byte == '(' || byte == '[' || byte == '{' { open.push(i) }
+        if byte == ')' || byte == ']' || byte == '}' {
+            let start = open.pop() ?? i
+            partners[start] = i
+            partners[i] = start
+        }
+    }
+    Code { symbols: found, partners }
+}
+
+pub fn Code.len(code: Code) -> u64 { code.symbols.len() }
+
+/// The name at `i`, or `""` when symbol `i` is not a name or is past the end.
+pub fn Code.name(code: Code, i: u64) -> str {
+    if i < code.len() && code.symbols[i] is .Name(word) { word.text.clone() } else { "" }
+}
+
+/// Whether symbol `i` is a name with a `.` before it. Then `i` is not 0.
+pub fn Code.is_after_dot(code: Code, i: u64) -> bool {
+    i > 0 && i < code.len() && code.symbols[i] is .Name(word) && word.after_dot
+}
+
+/// The text at `i`, when symbol `i` is a string.
+pub fn Code.text(code: Code, i: u64) -> Option<str> {
+    if i < code.len() && code.symbols[i] is .Text { value, .. } { .Some(value.clone()) } else { .None }
+}
+
+pub fn Code.is_mark(code: Code, i: u64, mark: u8) -> bool {
+    i < code.len() && code.symbols[i] is .Mark { byte, .. } && byte == mark
+}
+
+/// The index of the bracket that pairs with the one at `i`, or `i`.
+pub fn Code.partner(code: Code, i: u64) -> u64 { if i < code.len() { code.partners[i] } else { i } }
+
+pub fn Code.line(code: Code, i: u64) -> u64 {
+    match code.symbols[i] { .Name(word) => word.line, .Text { line, .. } => line, .Mark { line, .. } => line }
+}
+
+/// The characters of a string as the source writes it, with each `\u{..}` as its character.
+pub fn code_points(text: str) -> Vec<u32> {
+    let written: Vec<u32> = []
+    for c in text.chars() { let scalar: u32 = c; written.push(scalar) }
+    let out: Vec<u32> = []
+    let i: u64 = 0
+    while i < written.len() {
+        if written[i] != '\\' || i + 2 >= written.len() || written[i + 1] != 'u' || written[i + 2] != '{' {
+            out.push(written[i])
+            i += 1
+            continue
+        }
+        i += 3
+        let value: u32 = 0
+        while i < written.len() && written[i] != '}' {
+            value = (value & 0xFFFFFF) * 16 + hex_digit(written[i])
+            i += 1
+        }
+        out.push(value)
+        i += 1
+    }
+    out
+}
+
+priv fn hex_digit(c: u32) -> u32 {
+    if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { 0 }
 }
 
 /// The line of the first use of the package whose namespace is `root`, if there is one.

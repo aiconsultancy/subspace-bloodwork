@@ -53,7 +53,7 @@
       "rust_lines": 159,
       "rust_tests": 0,
       "ported_tests": 0,
-      "status": "todo"
+      "status": "ported"
     },
     {
       "name": "subspace-shell",
@@ -204,7 +204,7 @@
       "package": "core",
       "rust_lines": 21779,
       "rust_tests": 392,
-      "ported_tests": 84,
+      "ported_tests": 205,
       "status": "partial",
       "note": "Module by module. services/core/README.md lists the ported modules."
     },

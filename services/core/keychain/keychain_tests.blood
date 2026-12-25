@@ -1,0 +1,56 @@
+namespace core.keychain
+
+test "store errors never expose provider details" {
+    provide { core.Keychain.Memory(false) } {
+        assert core.Keychain.read(SERVICE, ACCOUNT)? == .None
+        core.Keychain.delete(SERVICE, ACCOUNT)?
+        core.Keychain.write(SERVICE, ACCOUNT, Item.text("fake"))?
+        assert core.Keychain.read(SERVICE, ACCOUNT)? == .Some(Item.text("fake"))
+    }
+    let errors: Vec<Error> = [.Unavailable, .Damaged, .Name, .TooLarge]
+    for error in errors { assert !"$error".contains("fake") }
+}
+
+test "bytes the store cannot read as text are an item of bytes" {
+    let raw: [u8; 3] = [0xff, 1, 2]
+    assert classify(raw) == Item.bytes(raw)
+    assert classify(utf16_bytes("fixture")?) == Item.text("fixture")
+    provide { core.Keychain.Memory(false) } {
+        assert core.Keychain.read(SERVICE, ACCOUNT)? == .None
+    }
+    provide { core.Keychain.Unavailable } {
+        assert (try core.Keychain.read(SERVICE, ACCOUNT)) is .Err(.Unavailable)
+    }
+}
+
+test "without a platform binding every operation fails closed" {
+    provide { core.Keychain.Unavailable, CountingRandom } {
+        for secrets in [windows(), unsplit()] {
+            assert (try secrets.load(ACCOUNT)) is .Err(.Unavailable)
+            assert (try keep(secrets, ACCOUNT, SHORT)) is .Err(.Unavailable)
+            assert (try keep(secrets, ACCOUNT, long("a"))) is .Err(.Unavailable)
+            assert (try secrets.delete(ACCOUNT)) is .Err(.Unavailable)
+        }
+        assert (try core.Keychain.find("", SERVICE)) is .Err(.Unavailable)
+    }
+}
+
+// The expected values come from an independent SHA-256.
+test "the derived name and the digest are the ones the Rust build computes" {
+    assert namespace_for(SERVICE, ACCOUNT, ACCOUNT_BYTES)? == "subspace-keychain#597813013bc13c1221c67136731dc049/"
+    let generation = times("0123456789abcdef", 2)
+    assert digest(generation, times("a", 2_000)) == "97cdecbe9ebd5be7bb4587328eb0c12885cb4e40a7be2157147bb639e40c7cd8"
+}
+
+test "a save fails closed without randomness" {
+    provide { core.Keychain.Memory(true), NoRandom } {
+        assert (try keep(windows(), ACCOUNT, long("a"))) is .Err(.Unavailable)
+        assert names(SERVICE).is_empty()
+    }
+}
+
+priv layer NoRandom: std.sys.Random {
+    fn bytes(_n: u64) -> Vec<u8> fails { std.os.Errno } {
+        fail std.os.Errno { code: std.os.EIO }
+    }
+}

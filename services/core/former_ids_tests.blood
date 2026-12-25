@@ -1,0 +1,284 @@
+namespace core.former_ids
+
+priv fn example() -> std.BTreeMap<str, str> { renames_of([("example-old", "example-new")]) }
+
+priv fn renames_of(pairs: [(str, str)]) -> std.BTreeMap<str, str> {
+    let renames = std.BTreeMap.new<str, str>()
+    for (from, to) in pairs { renames.insert(from.clone(), to.clone()) }
+    renames
+}
+
+priv fn json(text: str) -> std.json.Value fails { std.json.Bad } { std.json.Value.parse(text)? }
+
+priv fn object(text: str) -> std.BTreeMap<str, std.json.Value> fails { std.json.Bad } {
+    core.config.object_of(json(text)?) ?? std.BTreeMap.new<str, std.json.Value>()
+}
+
+/// Whether `root` holds exactly the object `text`, at any member order.
+priv fn holds(root: std.BTreeMap<str, std.json.Value>, text: str) -> bool fails { std.json.Bad } {
+    sorted(core.config.value_of(root)) == sorted(json(text)?)
+}
+
+priv fn sorted(value: std.json.Value) -> std.json.Value {
+    match value {
+        .Object { .. } => {
+            let .Some(object) = core.config.object_of(value) else { return value.clone() }
+            let out = std.BTreeMap.new<str, std.json.Value>()
+            for (key, child) in object.entries_cloned() { out.insert(key.clone(), sorted(child)) }
+            core.config.value_of(out)
+        },
+        .Null | .Bool(_) | .Number(_) | .Str(_) | .List(_) => value.clone(),
+    }
+}
+
+test "former ids pair each with its space" {
+    let descriptor = product.fixture.descriptor(.Stable)
+    descriptor.boards[0].former_ids = ["example-old", "example-older"]
+    descriptor.boards[1].aliases = ["example-short"]
+    let product = descriptor.validate()?
+    let id = product.boards[0].id.as_str().to_owned()
+    assert declared(product).entries_cloned()
+        == renames_of([("example-old", id.clone()), ("example-older", id.clone())]).entries_cloned()
+}
+
+test "each config family moves to the space s id" {
+    let root = object(r#"{
+        "boards": {"example-old": false, "other": true},
+        "boardOrder": ["other", "example-old"],
+        "features": {"board.example-old.flag": true, "app.flag": false},
+        "mcp": {"groups": {"example-old": false}, "port": 7400},
+        "commands": {"aliases": {"example-old": ["short"], "x": ["y"]}},
+        "unknown": {"example-old": 1}
+    }"#)?
+    assert rename_config(mut root, example())
+    assert holds(root, r#"{
+        "boards": {"example-new": false, "other": true},
+        "boardOrder": ["other", "example-new"],
+        "features": {"board.example-new.flag": true, "app.flag": false},
+        "mcp": {"groups": {"example-new": false}, "port": 7400},
+        "commands": {"aliases": {"example-new": ["short"], "x": ["y"]}},
+        "unknown": {"example-old": 1}
+    }"#)?
+}
+
+test "the space s own config entry wins and the former one is gone" {
+    let root = object(r#"{
+        "boards": {"example-old": false, "example-new": true},
+        "features": {"board.example-old.flag": true, "board.example-new.flag": false},
+        "mcp": {"groups": {"example-old": false, "example-new": true}},
+        "commands": {"aliases": {"example-old": ["old"], "example-new": ["new"]}}
+    }"#)?
+    assert rename_config(mut root, example())
+    assert holds(root, r#"{
+        "boards": {"example-new": true},
+        "features": {"board.example-new.flag": false},
+        "mcp": {"groups": {"example-new": true}},
+        "commands": {"aliases": {"example-new": ["new"]}}
+    }"#)?
+}
+
+test "the application mcp group s choice never moves" {
+    let group = product.MCP_APPLICATION_GROUP
+    let from = object("""
+        {"mcp": {"groups": {"$group": false}}}
+        """)?
+    let renames = renames_of([(group.clone(), "example-new")])
+    assert !rename_config(mut from, renames)
+    assert holds(from, """
+        {"mcp": {"groups": {"$group": false}}}
+        """)?
+
+    let onto = object(r#"{"mcp": {"groups": {"example-old": false}}}"#)?
+    assert !rename_config(mut onto, renames_of([("example-old", group)]))
+    assert holds(onto, r#"{"mcp": {"groups": {"example-old": false}}}"#)?
+}
+
+test "board keys match as the parser trims them" {
+    let spaced = object(r#"{"boards": {" example-old ": false}}"#)?
+    assert rename_config(mut spaced, example())
+    assert holds(spaced, r#"{"boards": {"example-new": false}}"#)?
+
+    let own = object(r#"{"boards": {"example-old": false, "example-new ": true}}"#)?
+    assert rename_config(mut own, example())
+    assert holds(own, r#"{"boards": {"example-new ": true}}"#)?
+}
+
+test "board order never lists a space twice" {
+    let renames = example()
+    renames.insert("example-older", "example-new")
+    let listed = object(r#"{"boardOrder": ["example-old", "x", "example-new"]}"#)?
+    assert rename_config(mut listed, renames)
+    assert holds(listed, r#"{"boardOrder": ["x", "example-new"]}"#)?
+
+    let twice = object(r#"{"boardOrder": ["example-older", "x", "example-old", 7]}"#)?
+    assert rename_config(mut twice, renames)
+    assert holds(twice, r#"{"boardOrder": ["example-new", "x", 7]}"#)?
+}
+
+test "only a whole former id matches" {
+    let text = r#"{
+        "boards": {"example-old-two": false, "example-older": false},
+        "boardOrder": ["example-old-two"],
+        "features": {"board.example-old-two.flag": true, "board.example-old": true}
+    }"#
+    let root = object(text)?
+    assert !rename_config(mut root, example())
+    assert holds(root, text)?
+}
+
+test "each state family moves and the space s own key wins" {
+    let state = core.state.State.new()
+    state.set("app.dashboard", "example-old")
+    state.set("example-old.recent", "[\"a\"]")
+    state.set("example-old.size", "4")
+    state.set("example-new.size", "9")
+    state.set("board.example-old.pref", "x")
+    state.set("notifications.example-old.mode", "system")
+    state.set("example-old", "no dot")
+    state.set("example-old-two.size", "2")
+    state.set("app.other", "example-old")
+    assert state.rename_board_ids(example())
+    let expected = core.state.State.new()
+    expected.set("app.dashboard", "example-new")
+    expected.set("example-new.recent", "[\"a\"]")
+    expected.set("example-new.size", "9")
+    expected.set("board.example-new.pref", "x")
+    expected.set("notifications.example-new.mode", "system")
+    expected.set("example-old", "no dot")
+    expected.set("example-old-two.size", "2")
+    expected.set("app.other", "example-old")
+    assert state == expected
+    assert !state.rename_board_ids(example())
+}
+
+test "the framework s own keys in a space s namespace never move" {
+    let account = GITHUB_ACCOUNT_KEY
+    let from = core.state.State.new()
+    from.set(account, "octo-dev")
+    from.set("github.collapsed", "[]")
+    assert from.rename_board_ids(renames_of([("github", "example-new")]))
+    assert from.get(account) == .Some("octo-dev")
+    assert from.get("example-new.collapsed") == .Some("[]")
+    assert from.get("example-new.activeAccount") == .None
+
+    let onto = core.state.State.new()
+    onto.set("example-old.activeAccount", "someone")
+    assert !onto.rename_board_ids(renames_of([("example-old", "github")]))
+    assert onto.get(account) == .None
+    assert onto.get("example-old.activeAccount") == .Some("someone")
+}
+
+test "the state s own namespaces are names no former id may be" {
+    let namespaces: Vec<str> = []
+    for shape in state_shapes() {
+        match shape {
+            .Prefixed(prefix) => {
+                if (try std.text.strip_suffix(prefix, ".")) is .Ok(name) { namespaces.push(name.clone()) }
+            },
+            .Whole => {},
+            .Trimmed => {},
+        }
+    }
+    namespaces.push(std.text.split_once(ACTIVE_SPACE, ".")?.before.clone())
+    let expected: Vec<str> = ["board", "notifications", "app"]
+    assert namespaces == expected
+    for name in namespaces {
+        let saved: Vec<str> = []
+        for reserved in product.SAVED_NAMES { saved.push(reserved.clone()) }
+        assert saved.contains(name)
+    }
+}
+
+priv fn write(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.join(path, ".."))?
+    std.sys.write_text(path, text)?
+}
+
+test "state loads former keys as the space s own and leaves the file" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let text = r#"{"example-old.layout":{"n":18446744073709551617},
+        "example-old.size":"4","example-new.size":{"kept":1.000000000000000000001},
+        "example-old.width":3,"example-new.width":"9"}"#
+        std.sys.Fs.make_dir_all("/d")?
+        std.sys.write_text("/d/state.json", text)?
+        let state = core.state.State.load_with("/d/state.json", example())
+        assert std.sys.Fs.read_text("/d/state.json")? == text
+        assert state.has_invalid_value("example-new.layout")
+        assert state.has_invalid_value("example-new.size")
+        assert state.get("example-new.width") == .Some("9")
+        assert !state.has_invalid_value("example-old.layout")
+
+        state.save("/d/state.json")?
+        let saved = std.sys.Fs.read_text("/d/state.json")?
+        assert saved.contains(r#"{"n":18446744073709551617}"#)
+        assert saved.contains(r#"{"kept":1.000000000000000000001}"#)
+        assert !saved.contains("example-old")
+    }
+}
+
+test "a space s settings file is its own then a former one then its own path" {
+    provide { std.sys.MemFs } {
+        let own = "/d/example-new/config.json"
+        assert board_file("/d", "example-new", example()) == own
+
+        std.sys.Fs.make_dir_all("/d/example-old")?
+        std.sys.write_text("/d/example-old/config.json", "{}")?
+        let former = "/d/example-old/config.json"
+        assert board_file("/d", "example-new", example()) == former
+
+        std.sys.Fs.make_dir_all("/d/example-new")?
+        std.sys.write_text(own, "{}")?
+        assert board_file("/d", "example-new", example()) == own
+        assert board_file("/d", "example-old", example()) == former
+    }
+}
+
+// The real disk: an in-memory file system has no permissions.
+@target(os: "linux")
+test "a space s own file that cannot be looked up is still its file" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        std.sys.Fs.make_dir_all(dir.join("example-old")?)?
+        std.sys.write_text(dir.join("example-old/config.json")?, "{}")?
+        std.sys.Fs.make_dir_all(dir.join("example-new")?)?
+        let own = dir.join("example-new/config.json")?
+        std.sys.write_text(own, "{}")?
+        let folder = std.sys.Fs.open(dir.join("example-new")?, .Read)?
+        defer std.sys.Fs.close_quiet(move folder)
+        std.sys.set_file_mode(folder, 0o000)?
+        let resolved = board_file(dir.path(), "example-new", example())
+        std.sys.set_file_mode(folder, 0o700)?
+        assert resolved == own
+    }
+}
+
+test "the installed former ids are none until installed and then replaced whole" {
+    provide { Installed.Live } {
+        assert Installed.renames().is_empty()
+        Installed.install(example())
+        assert Installed.renames().entries_cloned() == example().entries_cloned()
+        Installed.install(renames_of([]))
+        assert Installed.renames().is_empty()
+    }
+}
+
+test "the config is parsed under the space s id despite unrelated warnings" {
+    provide { std.sys.Env.Test, core.config.ChatDefault.Live } {
+        let text = r#"{"boards":{"example-old":false},"repos":"not a list",
+        "mcp":{"groups":{"example-old":false}}}"#
+        let (config, notices) = core.config.parse_with(text, "config.json", example())
+        assert !notices.is_empty()
+        assert !config.board_enabled("example-new")
+        assert !config.mcp.group_enabled("example-new")
+        assert config.mcp.group_enabled("example-old")
+    }
+}
+
+test "nothing is mapped before former ids are installed" {
+    provide { std.sys.Env.Test, core.config.ChatDefault.Live, Installed.Live } {
+        let (config, _) = core.config.parse(r#"{"boards":{"example-old":false}}"#, "config.json")
+        assert config.board_enabled("example-new")
+        assert !config.board_enabled("example-old")
+    }
+}

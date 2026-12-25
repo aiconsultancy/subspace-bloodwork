@@ -1,0 +1,76 @@
+namespace core.config
+
+/// Saved MCP policy. A missing group is served by default.
+@derive(Eq)
+pub struct McpSettings {
+    pub enabled: bool
+    pub bind: std.sys.IpAddr
+    pub port: u16
+    pub require_token: bool
+    pub groups: std.BTreeMap<str, bool>
+}
+
+pub fn McpSettings.new() -> McpSettings {
+    McpSettings {
+        enabled: false,
+        bind: std.sys.IpAddr.V4(std.sys.Ipv4Addr.LOCALHOST),
+        port: 7331,
+        require_token: false,
+        groups: std.BTreeMap.new<str, bool>(),
+    }
+}
+
+@derive(Eq)
+pub struct McpFieldError {
+    pub field: str
+    pub reason: str
+}
+
+impl std.Show for McpFieldError {
+    fn show(e: Self, mut s: str) { s.push("${e.field}: ${e.reason}") }
+}
+
+/// Validates saved policy, including the non-loopback authentication rule.
+pub fn McpSettings.validate(settings: McpSettings) fails { McpFieldError } {
+    let _ = McpSettings.validate_fields(settings.bind.text(), "${settings.port}", settings.require_token)?
+}
+
+/// Validates text fields before a Settings draft becomes typed policy.
+pub fn McpSettings.validate_fields(
+    bind: str,
+    port: str,
+    require_token: bool,
+) -> std.sys.SocketAddr fails { McpFieldError } {
+    let address = try { std.sys.IpAddr.parse(core.text.trim(bind).clone())? } catch {
+        std.Malformed { .. } => fail McpFieldError { field: "mcp.bind", reason: "must be an IPv4 or IPv6 address" },
+    }
+    let .Some(number) = port_number(core.text.trim(port).clone()) else {
+        fail McpFieldError { field: "mcp.port", reason: "must be an integer from 1 to 65535" }
+    }
+    if !is_loopback(address) && !require_token {
+        fail McpFieldError { field: "mcp.requireToken", reason: "a non-loopback address needs a token" }
+    }
+    std.sys.SocketAddr.from_ip(address, number)
+}
+
+priv fn port_number(text: str) -> Option<u16> {
+    let digits = if text.starts_with("+") { text[1..].clone() } else { text.clone() }
+    let number = (try std.num.parse_u64(digits)).ok() ?? return .None
+    if number == 0 || number > 65535 { return .None }
+    .Some(number.to_u16())
+}
+
+priv fn is_loopback(address: std.sys.IpAddr) -> bool {
+    match address {
+        .V4(v4) => std.sys.IpAddr.V4(v4).text().starts_with("127."),
+        .V6(v6) => v6 == std.sys.Ipv6Addr.LOCALHOST,
+    }
+}
+
+pub fn McpSettings.group_enabled(settings: McpSettings, id: str) -> bool {
+    settings.groups.get_cloned(id.clone()) ?? true
+}
+
+pub fn McpSettings.address(settings: McpSettings) -> std.sys.SocketAddr {
+    std.sys.SocketAddr.from_ip(settings.bind, settings.port)
+}

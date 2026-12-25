@@ -1,0 +1,187 @@
+/// The stored format computed as `format.blood` describes it, and helpers that
+/// read and change what a memory store holds.
+namespace core.keychain
+
+priv const SERVICE: str = "app.example"
+priv const ACCOUNT: str = "session"
+priv const BLOB_BYTES: u64 = 2_560
+priv const ITEM_UNITS: u64 = 1_280
+priv const ACCOUNT_BYTES: u64 = 513
+priv const TARGET_BYTES: u64 = 32_767
+priv const PIECE_UNITS: u64 = 960
+priv const HEADER_UNITS: u64 = 37
+priv const CHUNK_LIMIT: u64 = 256
+priv const PREFIX: str = "subspace-keychain/chunks/v2/"
+priv const SHORT: str = "fixture-short"
+
+/// Differs on every call, so that two saves never share a generation.
+priv layer CountingRandom: std.sys.Random {
+    let calls: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        std.rand.stream_bytes(calls.fetch_add(1, .SeqCst), n)
+    }
+}
+
+priv fn windows_at(service: str) -> Secrets { Secrets { service: service.clone(), platform: .Windows } }
+
+priv fn windows() -> Secrets { windows_at(SERVICE) }
+
+priv fn unsplit() -> Secrets { Secrets { service: SERVICE.clone(), platform: .Other } }
+
+priv fn keep(secrets: Secrets, account: str, text: str) needs { core.Keychain, std.sys.Random } fails { Error } {
+    secrets.save(account, core.Secret.new(text.clone()))?
+}
+
+priv fn held(secrets: Secrets, account: str) -> Option<str> needs { core.Keychain } fails { Error } {
+    match secrets.load(account)? {
+        .Some(secret) => .Some(secret.expose().to_owned()),
+        .None => .None,
+    }
+}
+
+priv fn times(text: str, count: u64) -> str {
+    let out = ""
+    for _ in 0..count { out.push(text) }
+    out
+}
+
+/// A secret of five chunks.
+priv fn long(fill: str) -> str { times(fill, 4 * PIECE_UNITS + 1) }
+
+priv struct Entry {
+    pub name: str
+    pub item: Item
+}
+
+/// The items under `service`, by account.
+priv fn items(service: str) -> Vec<Entry> needs { core.Keychain.Control } {
+    let suffix = std.text.ascii_lower_str(".$service")
+    let out: Vec<Entry> = []
+    for blob in core.Keychain.Control.blobs() {
+        if !std.text.ascii_lower_str(blob.target).ends_with(suffix) { continue }
+        let name = blob.target[0..blob.target.len() - suffix.len()].clone()
+        out.push(Entry { name, item: classify(blob.data) })
+    }
+    out
+}
+
+priv fn names(service: str) -> Vec<str> needs { core.Keychain.Control } {
+    let out: Vec<str> = []
+    for entry in items(service) { out.push(entry.name.clone()) }
+    out.sort()
+    out
+}
+
+priv fn item_of(account: str) -> Item needs { core.Keychain.Control } {
+    for entry in items(SERVICE) {
+        if entry.name == account { return entry.item.clone() }
+    }
+    Item.text("no such item")
+}
+
+/// The first account that is a chunk's.
+priv fn first_chunk() -> Entry needs { core.Keychain.Control } {
+    for entry in items(SERVICE) {
+        if entry.name != ACCOUNT { return Entry { name: entry.name.clone(), item: entry.item.clone() } }
+    }
+    Entry { name: "", item: Item.text("") }
+}
+
+priv fn targets() -> Vec<str> needs { core.Keychain.Control } {
+    let out: Vec<str> = []
+    for blob in core.Keychain.Control.blobs() { out.push(blob.target.clone()) }
+    out.sort()
+    out
+}
+
+priv fn insert_target(target: str, item: Item) needs { core.Keychain.Control } fails { Error } {
+    let data = match item.kind {
+        .Text => utf16_bytes(item.data)?,
+        .Bytes => item.data.clone(),
+    }
+    core.Keychain.Control.put_blob(target, data)
+}
+
+priv fn insert(account: str, item: Item) needs { core.Keychain.Control } fails { Error } {
+    insert_target("$account.$SERVICE", item)?
+}
+
+priv fn remove(account: str) needs { core.Keychain.Control } {
+    core.Keychain.Control.drop_blob("$account.$SERVICE")
+}
+
+priv fn text_of(data: [u8]) -> str fails { std.Malformed } { std.text.from_utf8_slice(data)? }
+
+priv fn namespace_in(service: str, account: str) -> str {
+    let folded = "${service.len()}:${std.text.ascii_lower_str(service)}${std.text.ascii_lower_str(account)}"
+    let hash = std.enc.hex_str(std.crypto.sha256(folded))
+    "subspace-keychain#${hash[0..32]}/"
+}
+
+priv fn namespace_of(account: str) -> str { namespace_in(SERVICE, account) }
+
+priv struct Fields {
+    pub generation: str
+    pub count: u64
+    pub length: u64
+    pub digest: str
+}
+
+priv fn manifest_bytes(fields: str) -> Item {
+    let data: Vec<u8> = [0xFF, 0xDF]
+    data.push_bytes(PREFIX)
+    data.push_bytes(fields)
+    Item.bytes(data)
+}
+
+/// A manifest's fields, read as the format says.
+priv fn fields(item: Item) -> Option<Fields> {
+    let bytes: [u8] = item.data
+    if !(item.kind is .Bytes) || bytes.len() < 2 || bytes[0] != 0xFF || bytes[1] != 0xDF { return .None }
+    let text = (try text_of(bytes[2..])).ok()?
+    let rest = text.strip_prefix(PREFIX) ?? return .None
+    let parts = rest.split("/")
+    let count = (try std.num.parse_u64(parts[1])).ok()?
+    let length = (try std.num.parse_u64(parts[2])).ok()?
+    .Some(Fields { generation: parts[0].clone(), count, length, digest: parts[3].clone() })
+}
+
+priv fn digest_of(generation: str, secret: str) -> str {
+    std.enc.hex_str(std.crypto.sha256("$generation$secret"))
+}
+
+/// Every item is the account's or a chunk its manifest names.
+priv fn no_orphans(account: str) -> bool needs { core.Keychain.Control } {
+    let namespace_ = namespace_of(account)
+    let expected: Vec<str> = [account.clone()]
+    if fields(item_of(account)) is .Some(f) {
+        for index in 0..f.count { expected.push("$namespace_${f.generation}/$index") }
+    }
+    expected.sort()
+    names(SERVICE) == expected
+}
+
+/// What a build from before the split reads: text, or an error for bytes.
+priv fn old_build_load(account: str) -> Option<str> needs { core.Keychain.Control } fails { Error } {
+    for entry in items(SERVICE) {
+        if entry.name != account { continue }
+        if entry.item.kind is .Bytes { fail Error.Damaged }
+        return .Some(secret_from(entry.item.data)?.expose().to_owned())
+    }
+    .None
+}
+
+/// Saves `secret` on a Windows store, split, and loads it back.
+priv fn round_trips_split(secret: str) -> bool fails { Error } {
+    provide { core.Keychain.Memory(true), CountingRandom } {
+        keep(windows(), ACCOUNT, secret)?
+        let manifest = fields(item_of(ACCOUNT))
+        let lengths = if manifest is .Some(f) { f.length == secret.len() } else { false }
+        let small = true
+        for entry in items(SERVICE) {
+            if entry.name == ACCOUNT { continue }
+            small = small && entry.item.kind is .Text && utf16_bytes(entry.item.data)?.len() / 2 <= HEADER_UNITS + PIECE_UNITS
+        }
+        lengths && small && held(windows(), ACCOUNT)? == .Some(secret.clone()) && no_orphans(ACCOUNT)
+    }
+}

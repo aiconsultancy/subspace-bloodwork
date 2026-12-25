@@ -1,0 +1,72 @@
+/// Reading a split secret back: its chunks, checked against the manifest and
+/// against the pieces a save would make.
+namespace core.keychain
+
+priv fn decode(service: str, prefix: str, item: Item) -> core.Secret
+    needs { core.Keychain } fails { Error }
+{
+    match item.kind {
+        .Text => secret_from(item.data)?,
+        .Bytes => {
+            let .Some(manifest) = read_manifest(item.data) else { fail .Damaged }
+            join(service, prefix, manifest)?
+        },
+    }
+}
+
+priv fn join(service: str, prefix: str, manifest: Manifest) -> core.Secret
+    needs { core.Keychain } fails { Error }
+{
+    let secret: Vec<u8> = []
+    let read: Vec<Piece> = []
+    let gathered = try gather(service, prefix, manifest, mut secret, mut read)
+    let checked = try {
+        gathered?
+        verified(manifest, secret, read)?
+    }
+    std.crypto.Wipe.wipe_in_place(mut secret)
+    checked?
+}
+
+/// Appends each chunk's piece to `secret` and records where it lies. The buffer
+/// is sized first, so that no copy stays behind when it grows.
+priv fn gather(service: str, prefix: str, manifest: Manifest, mut secret: Vec<u8>, mut read: Vec<Piece>)
+    needs { core.Keychain } fails { Error }
+{
+    secret = Vec.with_capacity<u8>(manifest.count * WINDOWS_ITEM_UNITS * 3)
+    for index in 0..manifest.count {
+        let .Some(item) = core.Keychain.read(service, chunk_name(prefix, manifest.generation, index))? else {
+            fail .Damaged
+        }
+        let appended = try append_piece(item, chunk_header(manifest.generation, index), mut secret)
+        item.wipe()
+        read.push(appended?)
+    }
+}
+
+/// Fails unless the chunk is text under this header with a piece that is not
+/// empty and fits in one item.
+priv fn append_piece(item: Item, header: str, mut secret: Vec<u8>) -> Piece fails { Error } {
+    let start: [u8] = header
+    if !(item.kind is .Text) || !starts_with_bytes(item.data, start) { fail .Damaged }
+    let size = item.data.len() - start.len()
+    if size == 0 || size > WINDOWS_ITEM_UNITS * 3 { fail .Damaged }
+    let from = secret.len()
+    secret.push_bytes(item.data[start.len()..])
+    Piece { from, to: secret.len() }
+}
+
+/// Fails unless the secret has the manifest's length and digest, needed
+/// splitting, and was read as exactly the pieces a save makes of it.
+priv fn verified(manifest: Manifest, data: [u8], read: Vec<Piece>) -> core.Secret fails { Error } {
+    let actual: [u8] = digest(manifest.generation, data)
+    let expected: [u8] = manifest.digest
+    if data.len() != manifest.length || !std.crypto.ct_eq(actual, expected) { fail .Damaged }
+    let secret = secret_from(data)?
+    let cut = pieces(secret.expose(), WINDOWS_PIECE_UNITS)?
+    if fits(secret.expose(), WINDOWS_ITEM_UNITS) || cut.len() != read.len() { fail .Damaged }
+    for i in 0..cut.len() {
+        if cut[i].from != read[i].from || cut[i].to != read[i].to { fail .Damaged }
+    }
+    secret
+}

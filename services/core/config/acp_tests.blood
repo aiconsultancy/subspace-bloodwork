@@ -1,0 +1,14 @@
+namespace core.config
+
+test "every agent round trips through its config id" {
+    for agent in ACP_AGENTS {
+        assert AcpAgent.from_id(agent.id()) == .Some(agent)
+        assert std.json.encode(agent) == std.json.encode(agent.id())
+    }
+    assert AcpAgent.from_id("cursor") == .None
+    assert std.Default.default<AcpAgent>() == .OpenCode
+    assert AcpAgent.OpenCode.engine_label() == "OpenCode"
+    assert AcpAgent.Claude.engine_label() == "Claude"
+    assert AcpAgent.Gemini.label() == "Gemini CLI"
+    assert AcpAgent.Gemini.engine_label() == "Gemini"
+}

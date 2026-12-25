@@ -1,0 +1,221 @@
+/// An in-memory credential store for tests. It answers as Windows Credential
+/// Manager does through the Rust `keyring` crate, on every platform: an item of
+/// even length that is UTF-16LE reads back as text, anything else as bytes.
+namespace core
+
+/// Steers [[Keychain.Memory]]: failures at a step, and the stored items as they
+/// are. A step is one read, write, delete or find.
+pub service Keychain.Control {
+    /// Restarts the count and makes step `step` fail.
+    fn fail_step(step: u64, failure: core.keychain.Failure);
+    /// Makes another step of the same count fail too.
+    fn also_fail(step: u64, failure: core.keychain.Failure);
+    fn recover();
+    fn steps() -> u64;
+    /// Makes every later find also answer `target`.
+    fn stray(target: str);
+    /// Stores raw bytes under a target name, with no step and no limit.
+    fn put_blob(target: str, data: [u8]);
+    fn drop_blob(target: str);
+    /// Every item, whatever its service, by target name in folded order.
+    fn blobs() -> Vec<core.keychain.Blob>;
+}
+
+/// With `windows`, it also refuses what Windows refuses.
+pub layer Keychain.Memory(windows: bool): Keychain, Keychain.Control {
+    let state: std.sync.Shared<std.sync.Mutex<core.keychain.MemoryState>> =
+        std.sync.Shared.new_mutex<core.keychain.MemoryState>(core.keychain.MemoryState {})
+    fn read(service: str, account: str) -> Option<core.keychain.Item> fails { core.keychain.Error } {
+        let done = std.sync.Shared.with_mutex(state) { mut s => try s.read(service, account) }
+        done?
+    }
+    fn write(service: str, account: str, item: core.keychain.Item) fails { core.keychain.Error } {
+        let done = std.sync.Shared.with_mutex(state) { mut s => try s.write(windows, service, account, item) }
+        done?
+    }
+    fn delete(service: str, account: str) fails { core.keychain.Error } {
+        let done = std.sync.Shared.with_mutex(state) { mut s => try s.delete(service, account) }
+        done?
+    }
+    fn find(prefix: str, service: str) -> Vec<str> fails { core.keychain.Error } {
+        let done = std.sync.Shared.with_mutex(state) { mut s => try s.find(prefix, service) }
+        done?
+    }
+    fn fail_step(step: u64, failure: core.keychain.Failure) {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            s.steps = 0
+            s.failures.clear()
+            s.failures.push(core.keychain.Planned { step, failure })
+        }
+    }
+    fn also_fail(step: u64, failure: core.keychain.Failure) {
+        std.sync.Shared.with_mutex(state) { mut s => s.failures.push(core.keychain.Planned { step, failure }) }
+    }
+    fn recover() {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            s.failures.clear()
+            s.down = false
+        }
+    }
+    fn steps() -> u64 {
+        std.sync.Shared.with_mutex(state) { s => s.steps }
+    }
+    fn stray(target: str) {
+        std.sync.Shared.with_mutex(state) { mut s => s.strays.push(target.clone()) }
+    }
+    fn put_blob(target: str, data: [u8]) {
+        std.sync.Shared.with_mutex(state) { mut s => s.put(target, data) }
+    }
+    fn drop_blob(target: str) {
+        std.sync.Shared.with_mutex(state) { mut s => let _ = s.blobs.remove(std.text.ascii_lower_str(target)) }
+    }
+    fn blobs() -> Vec<core.keychain.Blob> {
+        std.sync.Shared.with_mutex(state) { s => s.all() }
+    }
+}
+
+namespace core.keychain
+
+/// How a chosen step fails.
+@derive(Copy, Eq)
+pub enum Failure {
+    /// It fails and changes nothing.
+    Error
+    /// It fails, and so does every later step, as if the process stopped.
+    Crash
+    /// It changes the store but reports a failure.
+    Lands
+}
+
+/// A stored item: its target name as first written, and its bytes.
+@derive(Eq)
+pub struct Blob {
+    pub target: str
+    pub data: Vec<u8>
+}
+
+@derive(Copy)
+pub struct Planned {
+    pub step: u64
+    pub failure: Failure
+}
+
+/// The state of `core.Keychain.Memory`. Items are keyed by target name in ASCII
+/// lower case, as Windows compares names.
+pub struct MemoryState {
+    pub blobs: std.BTreeMap<str, Blob> = std.BTreeMap.new()
+    pub steps: u64 = 0
+    pub failures: Vec<Planned> = []
+    pub down: bool = false
+    pub strays: Vec<str> = []
+}
+
+/// Counts a step: fails if it fails before changing anything, or answers `true`
+/// if it changes the store but reports a failure.
+priv fn MemoryState.step(mut state: MemoryState) -> bool fails { Error } {
+    state.steps += 1
+    if state.down { fail .Unavailable }
+    for planned in state.failures {
+        if planned.step != state.steps { continue }
+        match planned.failure {
+            .Lands => return true,
+            .Error => fail .Unavailable,
+            .Crash => {
+                state.down = true
+                fail .Unavailable
+            },
+        }
+    }
+    false
+}
+
+priv fn target_name(service: str, account: str) -> str { "$account.$service" }
+
+pub fn MemoryState.read(mut state: MemoryState, service: str, account: str) -> Option<Item> fails { Error } {
+    let _ = state.step()?
+    let key = std.text.ascii_lower_str(target_name(service, account))
+    let .Some(blob) = state.blobs.get_cloned(key) else { return .None }
+    .Some(classify(blob.data))
+}
+
+pub fn MemoryState.write(mut state: MemoryState, windows: bool, service: str, account: str, item: Item)
+    fails { Error }
+{
+    let lands = state.step()?
+    let target = target_name(service, account)
+    let data = match item.kind {
+        .Text => utf16_bytes(item.data)?,
+        .Bytes => item.data.clone(),
+    }
+    let too_long = data.len() > 2_560 || account.len() > 513 || target.len() > 32_767
+    if windows && too_long { fail .TooLarge }
+    state.put(target, data)
+    if lands { fail .Unavailable }
+}
+
+pub fn MemoryState.delete(mut state: MemoryState, service: str, account: str) fails { Error } {
+    let lands = state.step()?
+    let _ = state.blobs.remove(std.text.ascii_lower_str(target_name(service, account)))
+    if lands { fail .Unavailable }
+}
+
+pub fn MemoryState.find(mut state: MemoryState, names: str, service: str) -> Vec<str> fails { Error } {
+    let _ = state.step()?
+    let prefix = std.text.ascii_lower_str(names)
+    let suffix = ".${std.text.ascii_lower_str(service)}"
+    let out: Vec<str> = []
+    state.blobs.for_each { key, blob =>
+        if key.starts_with(prefix) && key.ends_with(suffix) { out.push(blob.target.clone()) }
+    }
+    for stray in state.strays { out.push(stray.clone()) }
+    out
+}
+
+pub fn MemoryState.put(mut state: MemoryState, target: str, data: [u8]) {
+    let key = std.text.ascii_lower_str(target)
+    let name = match state.blobs.remove(key) {
+        .Some(previous) => previous.target.clone(),
+        .None => target.clone(),
+    }
+    let bytes: Vec<u8> = []
+    bytes.push_bytes(data)
+    state.blobs.insert(move key, Blob { target: name, data: bytes })
+}
+
+pub fn MemoryState.all(state: MemoryState) -> Vec<Blob> {
+    let out: Vec<Blob> = []
+    state.blobs.for_each { _, blob => out.push(blob.clone()) }
+    out
+}
+
+/// What a read of the stored bytes answers.
+pub fn classify(blob: [u8]) -> Item {
+    if blob.len() % 2 != 0 { return Item.bytes(blob) }
+    let units: Vec<u16> = Vec.with_capacity<u16>(blob.len() / 2)
+    for i in 0..blob.len() / 2 { units.push(blob[2 * i].to_u16() | (blob[2 * i + 1].to_u16() << 8)) }
+    try {
+        Item.text(std.utf16.utf16_to_utf8_strict(units)?)
+    } catch {
+        std.Malformed { .. } => Item.bytes(blob),
+    }
+}
+
+/// UTF-8 text as the UTF-16LE bytes that a password write stores.
+pub fn utf16_bytes(text: [u8]) -> Vec<u8> fails { Error } {
+    let decoded = try { std.text.from_utf8_slice(text)? } catch { std.Malformed { .. } => fail .Damaged }
+    let out: Vec<u8> = Vec.with_capacity<u8>(text.len() * 2)
+    for c in decoded.chars() {
+        if c < 0x10000 {
+            push_unit(mut out, c)
+        } else {
+            push_unit(mut out, 0xD800 + ((c - 0x10000) >> 10))
+            push_unit(mut out, 0xDC00 + ((c - 0x10000) & 0x3FF))
+        }
+    }
+    out
+}
+
+priv fn push_unit(mut out: Vec<u8>, unit: u32) {
+    out.push((unit & 0xFF).to_u8())
+    out.push((unit >> 8).to_u8())
+}
