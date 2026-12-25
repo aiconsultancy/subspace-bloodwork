@@ -316,13 +316,13 @@ priv struct RateWindow {
     count: u64 = 0
 }
 
-/// Counts a request at `now`. False when the minute has had [[RATE_LIMIT]] already.
-priv fn allow_request(mut window: RateWindow, now: u64) -> bool {
+/// Counts a request at `now`. False when the minute has had `limit` already.
+priv fn allow_request(mut window: RateWindow, now: u64, limit: u64 = RATE_LIMIT) -> bool {
     if window.count == 0 || now.saturating_sub(window.started) >= RATE_WINDOW_NS {
         window = RateWindow { started: now, count: 1 }
         return true
     }
-    if window.count >= RATE_LIMIT { return false }
+    if window.count >= limit { return false }
     window.count += 1
     true
 }

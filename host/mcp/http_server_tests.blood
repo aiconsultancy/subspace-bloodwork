@@ -1,0 +1,110 @@
+namespace mcp_server
+
+/// Runs [[serve_http]] while `body` asks it, stops it two times, and answers with what `body` kept.
+priv fn with_server(tools: ToolServer, server: HttpServer, body: u16 -> Vec<HttpReply> from { body }) -> Vec<HttpReply> needs { ServerHost, HttpHost } {
+    scope {
+        let serving = fork { serve_http(tools, server) }
+        let kept = body(server.address().port())
+        server.stop()
+        server.stop()
+        let _ = serving.join_ok()
+        kept
+    }
+}
+
+test "host swaps groups without rebinding and stops idempotently" {
+    provide { SocketHost } { provide { OpenGate(true), FixtureTools } {
+        let server = grouped_server(core.config.McpSettings.new())?
+        defer server.close()
+        let settings = turned_off("test")
+        settings.groups.insert("application", false)
+        let off = grouped(settings)?.served_catalog()
+        let listening = HttpServer.bind(HttpOptions { bind: std.sys.SocketAddr.localhost(0) })?
+        let address = listening.address()
+        assert address.port() != 0
+        let got = with_server(server, listening, { port =>
+            let before = ask(port, modern_post(1, "tools/list", "", meta()))
+            server.replace_catalog(off.clone())
+            [
+                before, ask(port, modern_post(2, "tools/list", "", meta())),
+                ask(port, modern_post(3, "tools/call", "echo_read", "${meta()},\"name\":\"echo_read\"")),
+            ]
+        })
+        assert at(event_of(got[0]), "result/tools").len() == 4
+        assert at(event_of(got[1]), "result/tools").encode() == "[]"
+        assert number_at(event_of(got[2]), "error/code") == -32602.0
+        assert ask(address.port(), modern_post(4, "tools/list", "", meta())).status == 0
+        // The address is free again.
+        listening.close()
+        let again = HttpServer.bind(HttpOptions { bind: address })?
+        assert again.address() == address
+        again.close()
+    } }
+}
+
+test "occupied bind is typed and never chooses another port" {
+    provide { std.sys.Host } {
+        let first = HttpServer.bind(HttpOptions { bind: std.sys.SocketAddr.localhost(0) })?
+        defer first.close()
+        let refused = try HttpServer.bind(HttpOptions { bind: first.address() })
+        match move refused {
+            .Ok(second) => {
+                second.close()
+                assert false
+            },
+            .Err(error) => {
+                assert error == .AddressInUse { address: first.address() }
+                assert "$error" == "Cannot listen on ${first.address().text()}: the address is in use"
+            },
+        }
+    }
+}
+
+/// Sends `text` to `address` and reads up to the end of the connection.
+priv fn ask_address(address: std.sys.SocketAddr, text: str) -> HttpReply needs { std.sys.Net, std.sys.Poll } {
+    let opened: Option<std.os.Fd> = try std.sys.Net.connect(address, .None)
+    match move opened { .Some(fd) => ask_on(move fd, text), .None => NO_REPLY.clone() }
+}
+
+test "an ipv6 address can be served" {
+    provide { SocketHost } { provide { OpenGate(true), FixtureTools } {
+        let server = fixture_server()?
+        defer server.close()
+        let listening = HttpServer.bind(HttpOptions { bind: std.sys.SocketAddr.localhost_v6(0), token: .Some(core.Secret.new("six")) })?
+        defer listening.close()
+        assert listening.address().text().starts_with("[::1]:")
+        let got = with_server(server, listening, { port =>
+            let headers: Vec<(str, str)> = [("Host", "[::1]:$port"), ("Authorization", "Bearer six")]
+            headers.append_move(modern_headers("tools/list", ""))
+            [
+                ask_address(std.sys.SocketAddr.localhost_v6(port), post(headers.view_of(), request(1, "tools/list", meta()))),
+                ask_address(std.sys.SocketAddr.localhost_v6(port), modern_post(2, "tools/list", "", meta())),
+            ]
+        })
+        assert got[0].status == 200
+        assert got[1].status == 401
+    } }
+}
+
+test "a stopped server ends a call that runs" {
+    provide { SocketHost } { provide { OpenGate(false), FixtureTools } {
+        let server = fixture_server()?
+        defer server.close()
+        let listening = HttpServer.bind(HttpOptions { bind: std.sys.SocketAddr.localhost(0) })?
+        defer listening.close()
+        let port = listening.address().port()
+        let reply = scope {
+            let serving = fork { serve_http(server, listening) }
+            let asked = fork { ask(port, modern_post(1, "tools/call", "notes_write", "${meta()},$TWO_NOTES")) }
+            wait_for_operations(1)
+            listening.stop()
+            // The gate is still closed, so this ends only because the server stopped.
+            let reply = asked.join_ok()
+            Gate.open()
+            let _ = serving.join_ok()
+            reply
+        }
+        assert events_of(reply).is_empty()
+        assert Gate.arrived() == 1
+    } }
+}

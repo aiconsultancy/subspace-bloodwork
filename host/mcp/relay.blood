@@ -81,9 +81,9 @@ pub fn serve_attached(attach: Attach) needs { RelayHost, std.sys.Stdio } fails {
                     relay_steps(attach, address, steps)
                     reader.join_ok()
                 }
-                .Ok(())
+                Result<(), str>.Ok(())
             },
-            .None => .Err("the address is not on this computer"),
+            .None => Result<(), str>.Err("the address is not on this computer"),
         }
     }
     std.sync.Channel.release(move steps)
@@ -154,7 +154,7 @@ priv fn exchange(
     } catch {
         _ => return .Lost { reason: "the request cannot be sent" },
     }
-    let dialed: Option<std.os.Fd> = try std.sys.Net.connect(address, .Some(std.os.Timespec.from_ns(5_000_000_000)))
+    let dialed: Option<std.os.Fd> = try std.sys.Net.connect(address, .Some(std.os.Timespec { sec: 5, nsec: 0 }))
     let .Some(socket) = move dialed else { return .Lost { reason: "nothing answers there" } }
     provide { http.TlsNone } {
         let config = http.StreamConfig { allow_http: true, allow_private_ips: true }

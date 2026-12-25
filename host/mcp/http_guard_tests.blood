@@ -24,12 +24,12 @@ test "only the exact bearer token passes" {
 test "the gate refuses other paths and missing tokens" {
     let policy = name_policy(v4("127.0.0.1"), [], [])
     let good = head_with([("Host", "localhost"), ("Accept", "application/json, text/event-stream"), ("Content-Type", "application/json")])
-    provide { std.sys.Clock.Test, TokenGatekeeper(.None) } {
+    provide { std.sys.Clock.Test, TokenGatekeeper(.None, RATE_LIMIT) } {
         let other = refuse_head(policy, HttpHead { path: "/other", ..good.clone() })
         assert other is .Some(refused) && refused.status == 404
         assert refuse_head(policy, good) is .None
     }
-    provide { std.sys.Clock.Test, TokenGatekeeper(.Some(core.Secret.new("secret"))) } {
+    provide { std.sys.Clock.Test, TokenGatekeeper(.Some(core.Secret.new("secret")), RATE_LIMIT) } {
         let refused = refuse_head(policy, good)
         assert refused is .Some(answer) && answer.status == 401 && answer.header == .Some(("WWW-Authenticate", "Bearer"))
     }

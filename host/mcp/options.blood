@@ -35,6 +35,8 @@ pub struct HttpOptions {
     pub token: Option<core.Secret> = .None
     pub origins: Vec<str> = []
     pub hosts: Vec<str> = []
+    /// The most requests in a minute. No option of the command changes it.
+    pub request_limit: u64 = RATE_LIMIT
 }
 
 /// The endpoint of a chat in the running app. The token shows as `***`.
@@ -150,9 +152,10 @@ priv fn read_flags(args: [str], flags: [Flag]) -> Option<Given> fails { OptionsE
         at += 1
         if argument == "--help" || argument == "-h" { return .None }
         if !argument.starts_with("-") { fail .UnknownArgument { argument } }
-        let equals = argument.find("=")
+        let equals: Option<u64> = try argument.find("=")
         let name = argument[0..equals ?? argument.len()].clone()
-        let .Some(flag) = flags.find({ known => known.name == name }) else { fail .UnknownFlag { flag: name } }
+        let .Some(found) = flags.find_index({ known => known.name == name }) else { fail .UnknownFlag { flag: name } }
+        let flag = flags[found].clone()
         if !flag.can_repeat && values.any({ pair => pair.0 == name }) { fail .Repeated { flag: name } }
         let value = if flag.value.is_empty() {
             if equals is .Some(_) { fail .UnexpectedValue { flag: name } }
@@ -231,9 +234,9 @@ priv fn read_token(path: str) -> core.Secret needs { std.sys.Fs } fails { Option
         .Private => (),
     }
     core.mcp_token.read(path) catch {
-        .Empty => fail .NoToken { source: "The token file" },
-        .NotPrivate => fail .TokenNotPrivate { path: path.clone() },
-        .NotText => fail .CannotReadToken { path: path.clone(), reason: "not UTF-8 text" },
-        .Io { error } => fail .CannotReadToken { path: path.clone(), reason: error.kind.message() },
+        core.mcp_token.Error.Empty => fail .NoToken { source: "The token file" },
+        core.mcp_token.Error.NotPrivate => fail .TokenNotPrivate { path: path.clone() },
+        core.mcp_token.Error.NotText => fail .CannotReadToken { path: path.clone(), reason: "not UTF-8 text" },
+        core.mcp_token.Error.Io { error } => fail .CannotReadToken { path: path.clone(), reason: error.kind.message() },
     }
 }
