@@ -1,0 +1,260 @@
+namespace chat
+
+priv fn acp_config() -> core.config.Config {
+    let config = core.config.Config.new()
+    config.chat.engine = .Acp
+    config.features.insert(core.features.ACP_CHAT.id.clone(), true)
+    config
+}
+
+priv const TAB: agent.ChatId = agent.ChatId { raw: 1 }
+
+pub fn Panel.tell(mut p: Panel, move msg: Msg) {
+    let out = dashboard.Outbox.new<Msg>()
+    update(mut p, move msg, mut out)
+}
+
+pub fn Panel.hear(mut p: Panel, move event: agent.ChatEvent) { p.tell(.Events { events: [agent.Event.in_chat(TAB, event)] }) }
+
+/// Takes what the panel asked for, and says that the engine took each command.
+pub fn Panel.accept(mut p: Panel) -> Vec<Request> {
+    let asked = std.mem.take(mut p.requests)
+    for request in asked { if request is .Send { command } { p.tell(.Delivered { command: command.clone(), error: .None }) } }
+    asked
+}
+
+priv fn ready_panel() -> Panel {
+    let p = Panel.new(acp_config())
+    p.connect()
+    let _ = p.accept()
+    p.hear(.Ready { session_id: "s-1" })
+    p
+}
+
+priv fn approval(id: str) -> agent.ChatEvent { .Approval { request_id: id.clone(), summary: "OpenCode asks to Update task" } }
+
+test "a new tab starts and becomes idle when ready" {
+    let p = Panel.new(acp_config())
+    assert p.run is .Starting && !p.is_ready() && !p.is_busy()
+    p.hear(.Ready { session_id: "s-1" })
+    assert p.run is .Idle && p.is_ready()
+}
+
+test "ready leaves a running turn running" {
+    let p = ready_panel()
+    p.hear(.Delta { kind: .Assistant, text: "Hello " })
+    assert p.is_busy()
+    p.hear(.Ready { session_id: "s-1" })
+    assert p.is_busy()
+}
+
+test "every end clears the open requests" {
+    let idle = ready_panel()
+    idle.hear(approval("write-1"))
+    assert idle.cards.len() == 1
+    idle.hear(.TurnDone)
+    assert idle.cards.is_empty()
+
+    let running = ready_panel()
+    running.hear(.Delta { kind: .Assistant, text: "Hello " })
+    running.hear(approval("write-1"))
+    running.hear(.TurnDone)
+    assert running.cards.is_empty() && running.run is .Idle
+
+    let lost = ready_panel()
+    lost.hear(approval("write-1"))
+    lost.tell(.Stopped)
+    assert lost.cards.is_empty() && lost.run is .Disconnected
+}
+
+test "resolving one callback preserves other pending requests" {
+    let p = ready_panel()
+    p.hear(approval("write:1"))
+    p.hear(approval("write:2"))
+    p.tell(.Answer { id: "write:1", allow: false })
+    assert p.accept() == [Request.Send { command: .Approve { request_id: "write:1", allow: false } }]
+    assert p.cards.len() == 1 && p.cards[0].id == "write:2"
+}
+
+test "nothing but the answer of the person allows an action" {
+    let p = ready_panel()
+    p.hear(approval("write:1"))
+    let _ = p.accept()
+    // Every other message, and a second event with the same id.
+    p.hear(approval("write:1"))
+    assert p.cards.len() == 1
+    p.tell(.Arm { id: "write:1" })
+    p.tell(.Typed { text: "yes" })
+    p.tell(.Submit)
+    p.tell(.Toggle { id: "write:1" })
+    p.tell(.Expire { id: "write:1" })
+    p.hear(approval("write:2"))
+    p.tell(.Stop)
+    p.hear(.TurnDone)
+    p.hear(approval("write:3"))
+    p.tell(.Stopped)
+    p.tell(.Reconnect)
+    for request in p.requests { assert !(request is .Send { command: .Approve { .. } }) }
+}
+
+test "Allow does nothing before the card was on screen for a moment" {
+    let p = ready_panel()
+    p.hear(approval("write:1"))
+    p.tell(.Answer { id: "write:1", allow: true })
+    assert p.requests.is_empty()
+    // Deny needs no wait.
+    p.hear(approval("write:2"))
+    p.tell(.Answer { id: "write:2", allow: false })
+    assert p.accept().len() == 1
+    p.tell(.Arm { id: "write:1" })
+    p.tell(.Answer { id: "write:1", allow: true })
+    assert p.accept() == [Request.Send { command: .Approve { request_id: "write:1", allow: true } }]
+    // The second click of a double click finds no card.
+    p.tell(.Answer { id: "write:1", allow: true })
+    assert p.requests.is_empty()
+}
+
+test "a request whose text is cut can only be denied" {
+    let p = ready_panel()
+    p.hear(.Approval { request_id: "run:1", summary: "OpenCode asks to Run a command (command=echo padding && echo pad…)" })
+    p.tell(.Arm { id: "run:1" })
+    assert p.cards[0].cut && !p.cards[0].can_allow()
+    p.tell(.Answer { id: "run:1", allow: true })
+    assert p.requests.is_empty()
+    p.tell(.Answer { id: "run:1", allow: false })
+    assert p.requests.len() == 1
+}
+
+test "an answer that the engine did not take leaves the card" {
+    let p = ready_panel()
+    p.hear(approval("write:1"))
+    p.tell(.Arm { id: "write:1" })
+    p.tell(.Answer { id: "write:1", allow: true })
+    for request in std.mem.take(mut p.requests) {
+        if request is .Send { command } { p.tell(.Delivered { command: command.clone(), error: .Some("OpenCode's command queue is full or closed. Try again.") }) }
+    }
+    assert p.cards.len() == 1
+    assert p.error == .Some("OpenCode's command queue is full or closed. Try again.")
+}
+
+test "a request without an answer goes away and says that it was refused" {
+    let p = ready_panel()
+    p.hear(approval("write:1"))
+    p.tell(.Expire { id: "write:1" })
+    assert p.cards.is_empty()
+    assert p.rows[0].text.source.contains("it was refused")
+    p.tell(.Expire { id: "write:1" })
+    assert p.rows.len() == 1
+}
+
+test "a request shows its hidden characters" {
+    assert exact("ls \u{202e}gnp.x\nrm\t-r\u{200b} é…") == "ls \\u{202e}gnp.x\\nrm\\t-r\\u{200b} é…"
+}
+
+test "a message goes when the chat is ready, and waits before that" {
+    let p = Panel.new(acp_config())
+    p.connect()
+    assert p.requests == [Request.Connect]
+    let _ = p.accept()
+    p.tell(.Typed { text: "  Hello  " })
+    p.tell(.Submit)
+    assert p.queued == .Some("Hello") && p.draft == "" && p.requests.is_empty()
+    assert p.rows[0].text.source == "Waiting for OpenCode to start. Your message goes as soon as it does."
+    p.hear(.Ready { session_id: "s-1" })
+    assert p.rows.is_empty()
+    let sent = p.accept()
+    assert sent.len() == 1 && sent[0] is .Send { command: .Chat { command: .Send { text, .. }, .. } } && text == "Hello"
+    assert p.is_busy()
+}
+
+test "a draft stays until the engine took it" {
+    let p = ready_panel()
+    p.tell(.Typed { text: "Hello" })
+    p.tell(.Submit)
+    assert p.draft == "Hello" && !p.is_busy()
+    let command: agent.Command = .Chat { chat: TAB, command: .Send { text: "Hello", context: [], images: [] } }
+    p.tell(.Delivered { command: command.clone(), error: .Some("OpenCode is not running.") })
+    assert p.draft == "Hello" && !p.is_busy() && p.error == .Some("OpenCode is not running.")
+    p.tell(.Delivered { command, error: .None })
+    assert p.draft == "" && p.is_busy() && p.error is .None
+    p.tell(.Typed { text: "Another" })
+    p.requests = []
+    p.tell(.Submit)
+    assert p.requests.is_empty() && p.draft == "Another"
+    assert p.error == .Some("OpenCode is still answering. Wait for it, or press Stop.")
+}
+
+test "Stop ends a turn, or takes back a message that waits" {
+    let p = ready_panel()
+    p.tell(.Stop)
+    assert p.requests.is_empty()
+    p.hear(.Delta { kind: .Assistant, text: "Hello " })
+    p.tell(.Stop)
+    assert p.requests == [Request.Send { command: .Chat { chat: TAB, command: .Abort } }]
+    let waiting = Panel.new(acp_config())
+    waiting.tell(.Typed { text: "Hello" })
+    waiting.tell(.Submit)
+    waiting.tell(.Stop)
+    assert waiting.queued is .None && waiting.draft == "Hello" && waiting.rows.is_empty()
+}
+
+test "an error during a turn is a notice, and the turn goes on" {
+    let p = ready_panel()
+    p.hear(.Delta { kind: .Assistant, text: "Hello " })
+    p.hear(.Error { message: "refused" })
+    assert p.is_busy() && p.error == .Some("refused")
+}
+
+test "an engine that stops leaves its reason, and Reconnect asks for a new one" {
+    let p = ready_panel()
+    p.hear(.Entry { entry: agent.TranscriptEntry { id: "tool:1", entry: .Tool { call: agent.ToolCall { call_id: "1", title: "Read", detail: "", status: .Running, result: "" } } } })
+    p.tell(.Events { events: [.Error { message: "OpenCode was not found." }] })
+    p.tell(.Stopped)
+    assert p.error == .Some("OpenCode was not found.") && p.run is .Disconnected
+    assert p.rows[0].call is .Some(call) && call.status is .Aborted
+    p.requests = []
+    p.tell(.Reconnect)
+    assert p.requests == [Request.Connect] && p.run is .Starting && p.error is .None
+}
+
+test "the panel follows the chat that the engine restores, and closes the others" {
+    let p = Panel.new(acp_config())
+    let two = agent.ChatId { raw: 2 }
+    p.tell(.Events { events: [.Restore { tabs: [agent.RestoredTab { chat: TAB, session: "a" }, agent.RestoredTab { chat: two, session: "b" }], active: two }] })
+    assert p.chat == two
+    assert p.requests == [Request.Send { command: .Chat { chat: TAB, command: .Close } }]
+    p.hear(approval("other-chat"))
+    assert p.cards.is_empty()
+    p.tell(.Events { events: [agent.Event.in_chat(two, .Title { title: "Release risks" })] })
+    assert p.title == "Release risks"
+}
+
+test "opening chat while off shows setup guidance without starting a runtime" {
+    let p = Panel.new(core.config.Config.new())
+    p.connect()
+    p.tell(.Typed { text: "Hello" })
+    p.tell(.Submit)
+    assert p.requests.is_empty()
+    assert p.off == .Some("Chat is off. Choose an engine in Settings > Chat.")
+}
+
+test "a saved copilot choice follows whether the build includes copilot" {
+    for engine in [core.config.ChatEngine.Copilot, .Pi] {
+        let config = core.config.Config.new()
+        config.chat.engine = engine
+        let p = Panel.new(config)
+        p.connect()
+        assert p.requests.is_empty()
+        assert p.off is .Some(why) && why.contains("is not part of this build of Subspace") && why.contains("choice is kept")
+    }
+}
+
+test "acp chat is named after its agent" {
+    let names: Vec<str> = []
+    for a in core.config.ACP_AGENTS {
+        let config = acp_config()
+        config.chat.acp.agent = a
+        names.push(Panel.new(config).engine.clone())
+    }
+    assert names == ["OpenCode", "Claude", "Codex", "Gemini", "ACP agent"]
+}
