@@ -108,7 +108,7 @@ Four ported tests lost the assertions that have no counterpart:
 
 ### keychain
 
-- On Linux, the package [`core.secret-service`](secret-service/README.md) keeps secrets in the
+- On Linux, the package [`core-secret-service`](../core-secret-service/README.md) keeps secrets in the
   Secret Service, in the form of the Rust version. A program adds it, because it has native code.
 - **The macOS Keychain and Windows Credential Manager have no layer.** A program uses
   `Keychain.Unavailable` there, which fails every operation. There is no file or environment

@@ -1,7 +1,7 @@
 /// The system credential store: the macOS Keychain, Windows Credential Manager
 /// or the Secret Service, one item for each service and account.
 ///
-/// The package `core.secret-service` has the layer for the Secret Service of a Linux session. The
+/// The package `core-secret-service` has the layer for the Secret Service of a Linux session. The
 /// others have no binding, so a program uses [[Keychain.Unavailable]] there. There is no file or
 /// environment fallback.
 ///

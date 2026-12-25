@@ -1,12 +1,12 @@
 /// Keeps the app's secrets in the Secret Service of a Linux session: GNOME Keyring, KWallet or
-/// another keyring. It is the only package of `core` with native code, so that a program without a
+/// another keyring. It is apart from `core`, because it has native code: a program without a
 /// keyring does not get any.
 ///
 /// Trust boundary: `native/secret_service.c` loads the system library libsecret, which runs with
 /// the rights of the program. A program that uses this package says
-/// `Dep { name: "core.secret-service", allow_ffi: true }`.
+/// `Dep { name: "core-secret-service", allow_ffi: true }`.
 Package {
-    name: "core.secret-service"
+    name: "core-secret-service"
     caps: []
     test_caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio]
     deps: [Dep { name: "core" }]

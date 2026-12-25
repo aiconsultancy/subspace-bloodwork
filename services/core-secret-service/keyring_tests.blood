@@ -1,5 +1,5 @@
 /// The layer against GNOME Keyring on a private bus.
-namespace core.secret_service
+namespace core_secret_service
 
 test "a secret is saved read replaced and deleted" {
     provide { std.sys.Host, TestProcess } {

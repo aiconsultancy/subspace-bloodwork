@@ -1,4 +1,4 @@
-# core.secret-service
+# core-secret-service
 
 Keeps the secrets of an app in the keyring of a Linux desktop: GNOME Keyring, KWallet or another
 program with the [Secret Service](https://specifications.freedesktop.org/secret-service/latest/)
@@ -9,13 +9,13 @@ interface. It is a layer of the service `core.Keychain`.
 In the `package.blood` of the program:
 
 ```blood
-Dep { name: "core.secret-service", allow_ffi: true }
+Dep { name: "core-secret-service", allow_ffi: true }
 ```
 
 In its `main`:
 
 ```blood
-provide { std.sys.Host, core.secret_service.LibSecret, core.secret_service.Live } {
+provide { std.sys.Host, core_secret_service.LibSecret, core_secret_service.Live } {
     // core.Vault and core.credentials now use the keyring.
 }
 ```
@@ -26,7 +26,7 @@ provide { std.sys.Host, core.secret_service.LibSecret, core.secret_service.Live 
 - The program starts without libsecret, and links only the C library. Without
   `libsecret-1.so.0` each operation fails with `NoLibrary`. A package of the app must name it as a
   dependency: `libsecret` on Arch and Fedora, `libsecret-1-0` on Debian and Ubuntu.
-- `core.secret_service.Live` fails on macOS and Windows. Provide `core.Keychain.Unavailable` there.
+- `core_secret_service.Live` fails on macOS and Windows. Provide `core.Keychain.Unavailable` there.
 
 | `core.keychain.Error` | When |
 | --- | --- |
@@ -86,7 +86,7 @@ other.
 
 ## Tests
 
-`blood test services/core/secret-service` starts `testing/private_bus.py` for each test. It makes
+`blood test services/core-secret-service` starts `testing/private_bus.py` for each test. It makes
 a D-Bus session of its own, with GNOME Keyring or a scripted keyring, a temporary home, no display
 and no service that starts by itself. GCR's test prompter answers the prompts. The keyring of the
 person who runs the tests is not used.
@@ -96,7 +96,7 @@ keyring also `gnome-keyring-daemon` and `libgcr-base-3`. **If one is not install
 with `--show-output` and passes without a check.** To make it fail:
 
 ```sh
-SUBSPACE_KEYRING_TESTS=require blood test services/core/secret-service
+SUBSPACE_KEYRING_TESTS=require blood test services/core-secret-service
 ```
 
 | Against | What |

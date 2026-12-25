@@ -1,5 +1,5 @@
 /// Sessions without a keyring, and a scripted keyring that fails.
-namespace core.secret_service
+namespace core_secret_service
 
 priv fn first_error() -> Option<core.keychain.Error> needs { core.Keychain } {
     match try load("ann") {
@@ -110,6 +110,7 @@ test "an answer that is not a secret of the session is an error" {
 }
 
 /// What fails when the keyring stops or hangs in `method`.
+@derive(Copy)
 priv enum Step {
     Load
     Save

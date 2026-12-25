@@ -1,9 +1,9 @@
 /// Private sessions for the tests. No test can reach the keyring of the person who runs it: the
 /// process of a test forgets the session bus that it got before it does anything else, and
 /// `native/secret_service.c` refuses a bus that is not the one of the process.
-namespace core.secret_service
+namespace core_secret_service
 
-priv const HELPER: str = "services/core/secret-service/testing/private_bus.py"
+priv const HELPER: str = "services/core-secret-service/testing/private_bus.py"
 /// Set to `require` to make a test fail, and not only say so, when it cannot run.
 priv const TESTS: str = "SUBSPACE_KEYRING_TESTS"
 priv const APP: str = "app.example"
