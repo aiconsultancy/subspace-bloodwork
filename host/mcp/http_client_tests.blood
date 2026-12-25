@@ -64,7 +64,8 @@ priv fn read_more(fd: std.os.Fd, mut into: std.bytes.Bytes) -> bool needs { std.
         let _ = slot.remove(source)?
         ready is .Some(_)
     } catch {
-        _ => false,
+        std.sys.IoError { .. } => false,
+        std.tasks.Cancelled { .. } => false,
     }
     let _ = try slot.close()
     if !is_ready { return false }

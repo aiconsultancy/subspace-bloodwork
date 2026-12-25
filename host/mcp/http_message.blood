@@ -18,7 +18,7 @@ priv struct HttpAnswer {
 }
 
 /// What a message is, once the checks passed.
-@derive(Eq)
+@derive(Copy, Eq)
 priv enum Incoming {
     /// It gets no answer. As in Rust, `notifications/cancelled` has no effect here: the client ends its request
     /// to cancel it.

@@ -355,7 +355,7 @@ priv fn run_endpoint(server: ToolServer, move bound: http.BoundServer, handle: h
                 .None
             } catch {
                 std.sys.IoError { kind, .. } => .Some("the connections failed: ${kind.message()}"),
-                _ => .Some("the endpoint has no route"),
+                route => .Some("the endpoint has a wrong route: $route"),
             }
         }
         let _ = traffic.steps.send(.End { failure: .None })
