@@ -1,0 +1,266 @@
+/// The Settings editor's view of the config file and of the native boards' own files. A save that
+/// would lose a change made elsewhere is refused as stale. Unknown keys and the order of keys stay
+/// as the file has them.
+namespace core.settings
+
+pub enum TokenEdit {
+    Keep
+    Replace { secret: core.Secret }
+    Clear
+}
+
+/// What the editor shows and saves.
+pub struct Values {
+    pub mcp: core.config.McpSettings
+    pub chat_engine: core.config.ChatEngine
+    /// `chat.acp.agent`. Its command overrides stay as the file has them.
+    pub acp_agent: core.config.AcpAgent
+    pub board_order: Vec<str>
+    pub auto_refresh: bool
+    /// The config file's `terminal` object. Save sets each key, and removes one whose value is
+    /// `null`.
+    pub terminal: std.json.Value
+    /// Explicit board choices from the config file. A missing id is enabled.
+    pub boards: std.BTreeMap<str, bool>
+    /// Explicit registered-feature choices, including valid future flags.
+    pub features: std.BTreeMap<str, bool>
+    /// The favourite repositories, `owner/name`, in saved order.
+    pub repos: Vec<str>
+    pub github_token: TokenEdit
+    /// Changes to boards' own run-time settings; empty when none changed.
+    pub board_fields: Vec<BoardFieldEdits>
+    /// Changes to native Spaces' settings, keyed by Space id: an object whose members set
+    /// top-level keys in the per-Space file. After [[File.open_board_settings]], a declared secret
+    /// key is kept when absent, replaced by a nonblank string, or cleared by `null`. Empty when
+    /// none changed.
+    pub board_files: std.BTreeMap<str, std.json.Value>
+}
+
+pub enum Error {
+    Io { error: std.sys.IoError }
+    Json
+    Invalid
+    Validation { field: str, reason: str }
+    Stale
+    /// The error of one board's own file.
+    BoardFile { file: str, error: Box<Error> }
+}
+
+impl std.Show for Error {
+    fn show(e: Self, mut s: str) {
+        match e {
+            .Io(error) => s.push("cannot read settings file: $error"),
+            .Json => s.push("settings file contains invalid JSON"),
+            .Invalid => s.push("settings file has invalid values"),
+            .Validation { field, reason } => s.push("invalid $field: $reason"),
+            .Stale => s.push("settings file changed externally; reopen it before saving"),
+            .BoardFile { file, error } => s.push("$file: ${error.view()}"),
+        }
+    }
+}
+
+/// One editing transaction on the config file. It holds tokens and secrets, so it has no
+/// `std.Show`.
+pub struct File {
+    priv file: str
+    priv original: Option<str>
+    priv root: Object
+    priv values: Values
+    priv github_token_present: bool
+    /// The native boards' own files opened so far, keyed by board id.
+    priv boards: std.BTreeMap<str, BoardFile>
+    /// The former Space ids the file was read with.
+    priv renames: std.BTreeMap<str, str>
+    /// The declared secret keys of each Space opened for its editor.
+    priv secrets: std.BTreeMap<str, Vec<str>>
+}
+
+/// Opens the config file for editing. Settings saved under a Space's former id are read, and later
+/// saved, as the Space's own (see [[core.former_ids.Installed]]).
+pub fn File.open(file: str) -> File
+    needs { std.sys.Fs, std.sys.Env, core.former_ids.Installed, core.config.ChatDefault } fails { Error } {
+    File.open_with(file, core.former_ids.Installed.renames())?
+}
+
+/// As [[File.open]], with the former ids `renames`.
+pub fn File.open_with(file: str, renames: std.BTreeMap<str, str>) -> File
+    needs { std.sys.Fs, std.sys.Env, core.config.ChatDefault } fails { Error } {
+    let original = read_existing(file)?
+    let root = match original {
+        .Some(text) => rename_in_order(parse_object(text)?, renames),
+        .None => object_new(),
+    }
+    let text: str = original ?? "{}"
+    let (config, notices) = core.config.parse_with(text, file, renames)
+    if !notices.is_empty() { fail .Invalid }
+    let github_token_present = config.github.token is .Some(_)
+    File {
+        file: file.clone(),
+        original,
+        values: from_config(config, root),
+        root,
+        github_token_present,
+        boards: std.BTreeMap.new<str, BoardFile>(),
+        renames: renames.clone(),
+        secrets: std.BTreeMap.new<str, Vec<str>>(),
+    }
+}
+
+pub fn File.values(f: File) -> Values { f.values.clone() }
+
+/// Opens native board `id`'s own settings file for this transaction, once, and returns its saved
+/// settings. A missing file has none.
+pub fn File.open_board_file(mut f: File, id: str) -> std.json.Value needs { std.sys.Fs } fails { Error } {
+    if !f.boards.contains(id.clone()) {
+        let file = board_path(f, id)
+        let opened = try { read_board(file)? } catch { e => fail board_error(file, e) }
+        f.boards.insert(id.clone(), opened.clone())
+    }
+    f.board_file_values(id)
+}
+
+/// Native board `id`'s settings file as it resolves now (see [[core.config.board_file]]).
+priv fn board_path(f: File, id: str) -> str needs { std.sys.Fs } {
+    let dir = (try std.path.parent(f.file)).ok() ?? ""
+    core.former_ids.board_file(dir, id, f.renames)
+}
+
+/// The saved settings of native board `id`'s opened file.
+pub fn File.board_file_values(f: File, id: str) -> std.json.Value {
+    match f.boards.get_cloned(id.clone()) {
+        .Some(board) => object_value(board.root),
+        .None => object_value(object_new()),
+    }
+}
+
+/// The saved values of the board whose config section is `section`.
+pub fn File.board_values(f: File, section: [str]) -> std.json.Value {
+    object_value(field_values(f.root, section))
+}
+
+/// Whether the board at `section` has a saved secret `key`.
+pub fn File.board_secret_present(f: File, section: [str], key: str) -> bool {
+    field_secret_present(f.root, section, key)
+}
+
+/// The keys of the secrets saved for the board at `section`, never their values.
+pub fn File.board_secret_keys(f: File, section: [str]) -> Vec<str> {
+    field_secret_keys(f.root, section)
+}
+
+pub fn File.board_permission(f: File, section: [str], key: str) -> bool {
+    field_permission(f.root, section, key)
+}
+
+pub fn File.token_present(f: File, section: str) -> bool {
+    section == "github" && f.github_token_present
+}
+
+/// Writes the config file, then each changed board file. Every file is checked before the first
+/// write, so a conflict writes nothing.
+pub fn File.save(mut f: File, values: Values)
+    needs { std.sys.Fs, std.sys.Env, core.former_ids.Installed, core.config.ChatDefault } fails { Error } {
+    check_current(f)?
+    let root = f.root.clone()
+    merge(mut root, values, f.github_token_present)?
+    let boards = edited_board_files(mut f, values.board_files)?
+    f.check_board_permissions()?
+    write_root(mut f, root)?
+    write_board_files(mut f, boards)?
+}
+
+/// Persist the switcher order without changing other settings.
+pub fn File.save_board_order(mut f: File, order: Vec<str>)
+    needs { std.sys.Fs, std.sys.Env, core.former_ids.Installed, core.config.ChatDefault } fails { Error } {
+    let root = f.root.clone()
+    write_board_order(mut root, order)
+    write_root(mut f, root)?
+}
+
+/// Persist the board choices (`boards`) without changing other settings, as Save writes them: a
+/// missing id uses the product default.
+pub fn File.save_board_choices(mut f: File, boards: std.BTreeMap<str, bool>)
+    needs { std.sys.Fs, std.sys.Env, core.former_ids.Installed, core.config.ChatDefault } fails { Error } {
+    let root = f.root.clone()
+    write_choices(mut root, "boards", boards)
+    write_root(mut f, root)?
+}
+
+priv fn check_current(f: File) needs { std.sys.Fs } fails { Error } {
+    if read_existing(f.file)? != f.original { fail .Stale }
+}
+
+priv fn edited_board_files(mut f: File, edits: std.BTreeMap<str, std.json.Value>) -> Vec<(str, Object)>
+    needs { std.sys.Fs } fails { Error } {
+    let edited: Vec<(str, Object)> = []
+    for (id, changes) in edits.entries_cloned() {
+        let _ = f.open_board_file(id)?
+        let .Some(board) = f.boards.get_cloned(id.clone()) else { continue }
+        let .Some(changes) = object_from(changes) else { fail .Invalid }
+        let current = board_path(f, id)
+        let root = try { edited_at(board, current, changes)? } catch { e => fail board_error(board.file, e) }
+        if f.secrets.get_cloned(id.clone()) is .Some(secrets) { apply_secrets(mut root, changes, secrets)? }
+        edited.push((id.clone(), root.clone()))
+    }
+    edited
+}
+
+priv fn write_board_files(mut f: File, edited: Vec<(str, Object)>) needs { std.sys.Fs } fails { Error } {
+    for (id, root) in edited {
+        let .Some(board) = f.boards.get_cloned(id.clone()) else { continue }
+        try { write_board(mut board, root)? } catch { e => fail board_error(board.file, e) }
+        f.boards.insert(id.clone(), board.clone())
+    }
+}
+
+priv fn write_root(mut f: File, root: Object)
+    needs { std.sys.Fs, std.sys.Env, core.former_ids.Installed, core.config.ChatDefault } fails { Error } {
+    let text = file_text(root)
+    let (config, notices) = core.config.parse(text, f.file)
+    if !notices.is_empty() { fail .Validation { field: "settings", reason: "values do not satisfy config constraints" } }
+    check_current(f)?
+    try { core.state.write_atomic(f.file, text)? } catch { e => fail .Io(e) }
+    f.original = .Some(text.clone())
+    f.root = root.clone()
+    f.github_token_present = config.github.token is .Some(_)
+    f.values = from_config(config, f.root)
+}
+
+priv fn from_config(config: core.config.Config, root: Object) -> Values {
+    let repos: Vec<str> = []
+    if object_get(root, "repos") is .Some(.List(items)) {
+        for i in 0..items.len() {
+            if items.get(i).as_str() is .Some(repo) { repos.push(repo.clone()) }
+        }
+        if repos.len() != items.len() { repos.clear() }
+    }
+    Values {
+        mcp: config.mcp.clone(),
+        chat_engine: config.chat.engine,
+        acp_agent: config.chat.acp.agent,
+        board_order: config.board_order.clone(),
+        auto_refresh: config.auto_refresh,
+        terminal: object_value(section_of(root, "terminal")),
+        boards: config.boards.clone(),
+        features: config.features.clone(),
+        repos,
+        github_token: .Keep,
+        board_fields: [],
+        board_files: std.BTreeMap.new<str, std.json.Value>(),
+    }
+}
+
+/// The file's text, or `.None` when it does not exist.
+priv fn read_existing(file: str) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    try { .Some(std.sys.Fs.read_text(file)?) } catch {
+        std.sys.IoError { path, kind } => {
+            if kind is .NotFound { return .None }
+            fail .Io(std.sys.io(kind, path))
+        },
+        std.Malformed { .. } => fail .Io(std.sys.io(.Invalid, file)),
+    }
+}
+
+priv fn board_error(file: str, error: Error) -> Error {
+    .BoardFile { file: file.clone(), error: Box.new(error.clone()) }
+}

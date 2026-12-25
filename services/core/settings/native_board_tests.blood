@@ -1,0 +1,152 @@
+namespace core.settings
+
+priv fn fixture_board(file: str) -> str needs { std.sys.Fs, core.former_ids.Installed } fails { std.sys.IoError } {
+    let board = core.config.board_file(file, "fixture")
+    std.sys.Fs.make_dir_all(std.path.parent(board) ?? "/")?
+    board
+}
+
+priv fn declares(keys: Vec<str>) -> Vec<core.config.BoardSecrets> {
+    [core.config.BoardSecrets { id: "fixture", keys: keys.clone() }]
+}
+
+priv fn board_setting(config: core.config.Config, key: str) -> Option<std.json.Value> {
+    let .Some(board) = config.board_settings.get_cloned("fixture") else { return .None }
+    board.get_cloned(key.clone())
+}
+
+test "native board drafts save to the boards own file and cancel does not write" {
+    provide { std.sys.MemFs, std.sys.Env.Test, core.former_ids.Installed.Live, core.config.ChatDefault.Live } {
+        std.sys.Fs.make_dir_all("/d")?
+        put(FILE, r#"{"extension":7}"#)?
+        let board = core.config.board_file(FILE, "fixture")
+        let file = open(FILE)?
+        assert same(file.open_board_file("fixture")?, "{}")?
+        let draft = file.values()
+        let apps = r#"[
+            {"id":"second","name":"Edited","program":"/test/editor","args":["a b"],"applyEnvironment":false},
+            {"id":"first","name":"First","program":"/test/first","args":[],"applyEnvironment":true}
+        ]"#
+        draft.board_files = changes("fixture", """
+            {"apps": $apps}
+            """)?
+        assert !std.sys.Fs.exists(board)?
+        file.save(draft)?
+
+        assert same(json(board)?, """
+            {"apps": $apps}
+            """)?
+        assert holds(json(FILE)?, "extension", "7")?
+        // Board settings stay out of the config file.
+        assert !text_of(FILE)?.contains("applyEnvironment")
+        assert holds(file.board_file_values("fixture"), "apps", apps)?
+        let (config, notices) = core.config.load_with_boards(FILE, declares([]))
+        assert notices.is_empty()
+        assert board_setting(config, "apps") == .Some(parsed(apps)?)
+        assert loaded(FILE).board_settings.is_empty()
+
+        let before = text_of(board)?
+        draft.board_files = changes("fixture", r#"{"apps": []}"#)?
+        assert text_of(board)? == before
+    }
+}
+
+test "a save keeps the board files other keys" {
+    provide { std.sys.MemFs, std.sys.Env.Test, core.former_ids.Installed.Live, core.config.ChatDefault.Live } {
+        std.sys.Fs.make_dir_all("/d")?
+        let board = fixture_board(FILE)?
+        put(board, r#"{"keep":{"nested":7},"apps":[1]}"#)?
+        let file = open(FILE)?
+        assert holds(file.open_board_file("fixture")?, "apps", "[1]")?
+        let draft = file.values()
+        draft.board_files = changes("fixture", r#"{"apps": [2]}"#)?
+        file.save(draft)?
+        assert same(json(board)?, r#"{"keep": {"nested": 7}, "apps": [2]}"#)?
+    }
+}
+
+test "startup shared config omits declared secrets but keeps other values" {
+    provide { std.sys.MemFs, std.sys.Env.Test, core.former_ids.Installed.Live, core.config.ChatDefault.Live } {
+        std.sys.Fs.make_dir_all("/d")?
+        let board = fixture_board(FILE)?
+        put(board, r#"{"endpoint":"https://example.com","token":"fixture-only","extension":{"keep":7}}"#)?
+        core.private_file.set_owner_only(board)?
+
+        let (config, notices) = core.config.load_with_boards(FILE, declares(["token"]))
+
+        assert notices.is_empty()
+        let .Some(settings) = config.board_settings.get_cloned("fixture") else {
+            assert false
+            return
+        }
+        assert same(core.config.value_of(settings), r#"{"endpoint":"https://example.com","extension":{"keep":7}}"#)?
+        assert holds(json(board)?, "token", r#""fixture-only""#)?
+    }
+}
+
+test "a board file changed elsewhere refuses the save even after a web rebase" {
+    provide { std.sys.MemFs, std.sys.Env.Test, core.former_ids.Installed.Live, core.config.ChatDefault.Live } {
+        std.sys.Fs.make_dir_all("/d")?
+        put(FILE, "{}\n")?
+        let board = core.config.board_file(FILE, "fixture")
+        let file = open(FILE)?
+        let _ = file.open_board_file("fixture")?
+        let _ = fixture_board(FILE)?
+        put(board, r#"{"external":true}"#)?
+        let manager = open(FILE)?
+        manager.update_web_board("notes", .Some(parsed(r#"{"url":"https://example.com"}"#)?))?
+        let main = text_of(FILE)?
+        file.rebase_web_boards()?
+        let draft = file.values()
+        draft.auto_refresh = false
+        draft.board_files = changes("fixture", r#"{"apps": []}"#)?
+        assert refused(try file.save(draft)) == "$board: $STALE"
+        assert text_of(FILE)? == main
+        assert same(json(board)?, r#"{"external":true}"#)?
+    }
+}
+
+test "an invalid board file is named when opened" {
+    provide { std.sys.MemFs, std.sys.Env.Test, core.former_ids.Installed.Live, core.config.ChatDefault.Live } {
+        std.sys.Fs.make_dir_all("/d")?
+        let board = fixture_board(FILE)?
+        put(board, "{ nope")?
+        let file = open(FILE)?
+        assert refused_open(try file.open_board_file("fixture")).starts_with(board)
+        put(board, "[]")?
+        assert (try file.open_board_file("fixture")) is .Err(.BoardFile { .. })
+    }
+}
+
+priv fn refused_open(result: Result<std.json.Value, Error>) -> str {
+    match result {
+        .Ok(_) => "",
+        .Err(error) => "$error",
+    }
+}
+
+// The real disk: an in-memory file system has no permissions.
+@target(os: "linux")
+test "board files and their folders are owner only" {
+    provide { std.sys.Host, core.former_ids.Installed.Live, core.config.ChatDefault.Live } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("config.json")?
+        let board = fixture_board(path)?
+        let folder = dir.join("fixture")?
+        set_mode(folder, 0o755)?
+        put(board, "{}")?
+        set_mode(board, 0o644)?
+        let file = open(path)?
+        let _ = file.open_board_file("fixture")?
+        let draft = file.values()
+        draft.board_files = changes("fixture", r#"{"password": "secret"}"#)?
+        file.save(draft)?
+        assert mode_of(board)? == 0o600
+        assert mode_of(folder)? == 0o700
+        let (config, notices) = core.config.load_with_boards(path, declares([]))
+        assert notices.is_empty()
+        assert board_setting(config, "password") == .Some(std.json.Value.Str("secret"))
+    }
+}
+

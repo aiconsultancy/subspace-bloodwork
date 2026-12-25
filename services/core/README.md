@@ -8,7 +8,8 @@ request by itself.
 Ported so far: `Secret`, `text`, `features`, `keyed_request`, `task_state`,
 `search`, `palette`, `file_id`, `private_file`,
 `path`, `keychain`, `vault`,
-`former_ids`, `state`, `config`, `log`, `run_day_log`.
+`former_ids`, `state`, `config`, `log`, `run_day_log`,
+`settings`.
 
 ## Differences from Rust
 
@@ -186,3 +187,16 @@ test the conversion of `keyring` errors.
   as `password` is not masked.
 - Spans are not recorded.
 - The assertion about the capacity of a line buffer has no counterpart.
+
+### settings
+
+- `SettingsFile`, `ServiceSettings` and `SettingsError` are `settings.File`,
+  `settings.Values` and `settings.Error`. JSON objects are `std.json.Value`.
+- A save keeps the order of keys as Rust does with the `preserve_order` feature of
+  `serde_json`, which the app builds turn on: a new key goes last, and the last key
+  takes the place of a removed one.
+- A save writes numbers as the file has them. Rust rewrites some forms, and refuses a
+  file with a number such as `1e999`.
+- A file that is not UTF-8 gives `Error.Io` with a different detail text.
+- A save also syncs the directory.
+- On Windows every save fails, because Blood cannot set an access control list.

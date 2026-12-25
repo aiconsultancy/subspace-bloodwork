@@ -1,0 +1,53 @@
+/// Checked immediate web-board edits and narrow rebasing of an open editor.
+namespace core.settings
+
+/// Raw native entry, including source provenance and unknown fields.
+pub fn File.web_board(f: File, id: str) -> Option<std.json.Value> {
+    let .Some(entry) = object_get(section_of(f.root, "webBoards"), id) else { return .None }
+    if entry.is_object() { .Some(entry.clone()) } else { .None }
+}
+
+/// Immediately writes one complete entry, or unregisters it when `.None`. The caller supplies the
+/// full raw entry to retain its existing fields. Board enablement, ordering, other entries and
+/// unrelated JSON are untouched.
+pub fn File.update_web_board(mut f: File, id: str, entry: Option<std.json.Value>)
+    needs { std.sys.Fs, std.sys.Env, core.former_ids.Installed, core.config.ChatDefault } fails { Error } {
+    if !core.config.valid_web_board_id(id) {
+        fail .Validation { field: "board id", reason: "use a short lower-case name starting with a letter" }
+    }
+    check_current(f)?
+    let root = f.root.clone()
+    let boards = match object_get(root, "webBoards") {
+        .Some(value) => object_from(value),
+        .None => Option<Object>.Some(object_new()),
+    }
+    let .Some(boards) = boards else { fail .Invalid }
+    match entry {
+        .Some(value) => {
+            if !value.is_object() { fail .Invalid }
+            object_put(mut boards, id, value)
+        },
+        .None => { let _ = object_take(mut boards, id) },
+    }
+    object_put(mut root, "webBoards", object_value(boards))
+    write_root(mut f, root)?
+}
+
+/// Accepts immediate `webBoards` changes without accepting unrelated edits. Retains native Space
+/// snapshots and secret declarations. A conflict leaves the editor's snapshot intact.
+pub fn File.rebase_web_boards(mut f: File)
+    needs { std.sys.Fs, std.sys.Env, core.config.ChatDefault } fails { Error } {
+    let current = File.open_with(f.file, f.renames)?
+    let vanished = f.original is .Some(_) && current.original is .None
+    if vanished || unrelated(f.root) != unrelated(current.root) { fail .Stale }
+    f.original = current.original.clone()
+    f.root = current.root.clone()
+    f.values = current.values.clone()
+    f.github_token_present = current.github_token_present
+}
+
+priv fn unrelated(root: Object) -> std.json.Value {
+    let rest = root.clone()
+    let _ = object_take(mut rest, "webBoards")
+    in_name_order(object_value(rest))
+}

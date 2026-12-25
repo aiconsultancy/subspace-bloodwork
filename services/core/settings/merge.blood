@@ -1,0 +1,119 @@
+/// Writes the editor's values into the config file's object.
+namespace core.settings
+
+priv fn merge(mut root: Object, v: Values, github_token_present: bool)
+    needs { core.config.ChatDefault } fails { Error } {
+    validate_values(v)?
+    validate_board_fields(v.board_fields)?
+    write_app_values(mut root, v)
+    write_mcp(mut root, v.mcp)
+    write_github(mut root, v.github_token, github_token_present)
+    object_put(mut root, "repos", repo_values(v.repos))
+    write_board_fields(mut root, v.board_fields)?
+}
+
+priv fn validate_values(v: Values) fails { Error } {
+    if v.github_token is .Replace(secret) && secret.expose().is_empty() {
+        fail .Validation { field: "token", reason: "replacement cannot be blank" }
+    }
+    validate_repos(v.repos)?
+    try { v.mcp.validate()? } catch {
+        core.config.McpFieldError { field, reason } => fail .Validation { field: field.clone(), reason: reason.clone() },
+    }
+}
+
+priv fn write_app_values(mut root: Object, v: Values) needs { core.config.ChatDefault } {
+    let chat = section_of(root, "chat")
+    let explicit = match object_get(chat, "engine") {
+        .Some(.Str(engine)) => engine == "off" || engine == "copilot" || engine == "pi" || engine == "acp",
+        _ => false,
+    }
+    if v.chat_engine != core.config.ChatDefault.engine() || explicit {
+        object_put(mut chat, "engine", std.json.Value.Str(engine_id(v.chat_engine)))
+    } else {
+        let _ = object_take(mut chat, "engine")
+    }
+    write_acp_agent(mut chat, v)
+    object_put(mut root, "chat", object_value(chat))
+    write_board_order(mut root, v.board_order)
+    object_put(mut root, "autoRefresh", std.json.Value.Bool(v.auto_refresh))
+    write_terminal(mut root, v.terminal)
+    write_choices(mut root, "boards", v.boards)
+    write_choices(mut root, "features", v.features)
+}
+
+priv fn engine_id(engine: core.config.ChatEngine) -> str {
+    match engine {
+        .Off => "off",
+        .Copilot => "copilot",
+        .Pi => "pi",
+        .Acp => "acp",
+    }
+}
+
+/// Sets the `terminal` object's keys, dropping a key set to `null`, and leaves no empty object
+/// behind.
+priv fn write_terminal(mut root: Object, values: std.json.Value) {
+    let terminal = section_of(root, "terminal")
+    let changes = object_from(values) ?? object_new()
+    for i in 0..changes.keys.len() {
+        if changes.values[i].is_null() {
+            let _ = object_take(mut terminal, changes.keys[i])
+        } else {
+            object_put(mut terminal, changes.keys[i], changes.values[i])
+        }
+    }
+    if terminal.keys.is_empty() {
+        let _ = object_take(mut root, "terminal")
+    } else {
+        object_put(mut root, "terminal", object_value(terminal))
+    }
+}
+
+/// Writes `chat.acp.agent` once ACP is in use, keeping the section's other keys.
+priv fn write_acp_agent(mut chat: Object, v: Values) {
+    let acp = section_of(chat, "acp")
+    if !acp.keys.is_empty() || v.chat_engine == .Acp || v.acp_agent != .OpenCode {
+        object_put(mut acp, "agent", std.json.Value.Str(v.acp_agent.id()))
+        object_put(mut chat, "acp", object_value(acp))
+    }
+}
+
+priv fn write_mcp(mut root: Object, settings: core.config.McpSettings) {
+    let mcp = section_of(root, "mcp")
+    object_put(mut mcp, "enabled", std.json.Value.Bool(settings.enabled))
+    object_put(mut mcp, "bind", std.json.Value.Str(settings.bind.text()))
+    object_put(mut mcp, "port", std.json.Value.from_u64(settings.port.to_u64()))
+    object_put(mut mcp, "requireToken", std.json.Value.Bool(settings.require_token))
+    object_put(mut mcp, "groups", bool_object(settings.groups))
+    object_put(mut root, "mcp", object_value(mcp))
+}
+
+priv fn write_github(mut root: Object, edit: TokenEdit, present: bool) {
+    let github = section_of(root, "github")
+    match edit {
+        .Keep => { if !present { let _ = object_take(mut github, "token") } },
+        .Replace(secret) => object_put(mut github, "token", std.json.Value.Str(secret.expose().to_owned())),
+        .Clear => { let _ = object_take(mut github, "token") },
+    }
+    object_put(mut root, "github", object_value(github))
+}
+
+priv fn bool_object(choices: std.BTreeMap<str, bool>) -> std.json.Value {
+    let object = object_new()
+    for (id, on) in choices.entries_cloned() { object_put(mut object, id, std.json.Value.Bool(on)) }
+    object_value(object)
+}
+
+priv fn write_choices(mut root: Object, key: str, choices: std.BTreeMap<str, bool>) {
+    if choices.is_empty() {
+        let _ = object_take(mut root, key)
+    } else {
+        object_put(mut root, key, bool_object(choices))
+    }
+}
+
+priv fn write_board_order(mut root: Object, order: Vec<str>) {
+    let items: Vec<std.json.Value> = [std.json.Value.Str(id.clone()) for id in order]
+    object_put(mut root, "boardOrder", std.json.Value.List { items: items.items })
+}

@@ -1,0 +1,69 @@
+namespace core.settings
+
+priv fn board_root() -> Object fails { Error } {
+    parse_object(r#"{"webBoards": {"notes": {
+        "path": "/apps/notes",
+        "settings": {"endpoint": "https://old.example", "limit": 3},
+        "secrets": {"token": "old"}
+    }}, "github": {"token": "gh"}}"#)?
+}
+
+priv fn notes() -> [str; 2] { ["webBoards", "notes"] }
+
+test "values and secret presence are read from the section" {
+    let root = board_root()?
+    assert object_get(field_values(root, notes()), "limit") == .Some(std.json.Value.from_u64(3))
+    assert field_secret_present(root, notes(), "token")
+    assert !field_secret_present(root, notes(), "other")
+    assert field_values(root, ["webBoards", "missing"]).keys.is_empty()
+    let keys: Vec<str> = ["token"]
+    assert field_secret_keys(root, notes()) == keys
+    assert field_secret_keys(root, ["webBoards", "missing"]).is_empty()
+}
+
+test "edits set remove and keep values and secrets" {
+    let root = board_root()?
+    let edit = BoardFieldEdits { section: ["webBoards", "notes"] }
+    edit.values.insert("endpoint", .Some(std.json.Value.Str("https://new.example")))
+    edit.values.insert("limit", .None)
+    edit.values.insert("compact", .Some(std.json.Value.Bool(true)))
+    edit.secrets.insert("token", .Keep)
+    edit.secrets.insert("key", .Replace(core.Secret.new("k")))
+    write_board_fields(mut root, [edit.clone()])?
+    let value = object_value(root)
+    assert holds(value, "webBoards.notes.settings", r#"{"endpoint": "https://new.example", "compact": true}"#)?
+    assert holds(value, "webBoards.notes.secrets", r#"{"token": "old", "key": "k"}"#)?
+    assert holds(value, "webBoards.notes.path", r#""/apps/notes""#)?
+    assert holds(value, "github.token", r#""gh""#)?
+}
+
+test "clearing the last secret removes the object" {
+    let root = board_root()?
+    let edit = BoardFieldEdits { section: ["webBoards", "notes"] }
+    edit.secrets.insert("token", .Clear)
+    write_board_fields(mut root, [edit.clone()])?
+    assert at(object_value(root), "webBoards.notes.secrets") == .None
+    let missing = BoardFieldEdits { section: ["webBoards", "gone"] }
+    assert (try write_board_fields(mut root, [missing.clone()])) is .Err(_)
+}
+
+priv fn roots_edit(section: Vec<str>) -> BoardFieldEdits {
+    let edit = BoardFieldEdits { section: section.clone() }
+    edit.values.insert("roots", .Some(std.json.Value.Str("key")))
+    edit
+}
+
+test "a top level section is created but a missing board is refused" {
+    let root = board_root()?
+    write_board_fields(mut root, [roots_edit(["tsxSpaces"])])?
+    assert holds(object_value(root), "tsxSpaces.settings.roots", r#""key""#)?
+    assert (try write_board_fields(mut root, [roots_edit(["webBoards", "missing"])])) is .Err(_)
+    assert at(object_value(root), "webBoards.missing") == .None
+}
+
+test "blank replacement secrets are refused" {
+    let edit = BoardFieldEdits { section: ["webBoards", "notes"] }
+    edit.secrets.insert("token", .Replace(core.Secret.new(" ")))
+    assert (try validate_board_fields([edit.clone()])) is .Err(_)
+    assert (try validate_board_fields([BoardFieldEdits {}])) is .Err(_)
+}

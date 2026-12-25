@@ -405,3 +405,21 @@ test "archive limit defaults and inclusive bounds are parsed" {
     assert notices.len() == 1
     assert config.github.package_download_limit_mib == 300
 }
+
+test "ordinary settings save preserves config only archive limit" {
+    provide { std.sys.MemFs, std.sys.Env.Test, ChatDefault.Live, core.former_ids.Installed.Live } {
+        let path = "/d/test-config.json"
+        std.sys.Fs.make_dir_all("/d")?
+        std.sys.write_text(path, r#"{"github":{"packageDownloadLimitMiB":512},"unknown":{"keep":true}}"#)?
+        let file = core.settings.File.open(path)?
+        let values = file.values()
+        values.repos = ["test-org/test-repo"]
+        file.save(values)?
+        let saved = std.sys.Fs.read_text(path)?
+        let value = object_of(std.json.Value.parse(saved)?) ?? std.BTreeMap.new<str, std.json.Value>()
+        let github = object_of(value.get_cloned("github") ?? std.json.Value.Null) ?? std.BTreeMap.new<str, std.json.Value>()
+        assert github.get_cloned("packageDownloadLimitMiB") == .Some(std.json.Value.from_u64(512))
+        assert value.get_cloned("unknown") == .Some(std.json.Value.parse(r#"{"keep":true}"#)?)
+        assert parse(saved, path).0.github.package_download_limit_mib == 512
+    }
+}

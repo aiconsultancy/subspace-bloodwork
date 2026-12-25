@@ -1,0 +1,19 @@
+/// Helpers that more than one module of this package needs.
+namespace core.internal
+
+/// Whether the JSON text `raw` escapes half of a surrogate pair, which no `str`
+/// can hold. `std.json` reads such an escape as U+FFFD.
+pub fn has_lone_surrogate(raw: [u8]) -> bool {
+    loop (i: u64 = 0) {
+        if i >= raw.len() { break false }
+        if raw[i] != '\\' { continue(i + 1) }
+        if i + 1 >= raw.len() || raw[i + 1] != 'u' { continue(i + 2) }
+        let unit = std.json.decode_hex4(raw, i + 2) ?? return false
+        if unit >= 0xDC00 && unit <= 0xDFFF { break true }
+        if unit < 0xD800 || unit > 0xDBFF { continue(i + 6) }
+        if i + 7 >= raw.len() || raw[i + 6] != '\\' || raw[i + 7] != 'u' { break true }
+        let low = std.json.decode_hex4(raw, i + 8) ?? return false
+        if low < 0xDC00 || low > 0xDFFF { break true }
+        continue(i + 12)
+    }
+}
