@@ -110,7 +110,7 @@ test "a double click on Allow does not allow the next request" {
 
 test "Deny works at once, and a cut request has no Allow" {
     let d = ready_desk()?
-    d.hear(.Approval { request_id: "run:1", summary: "OpenCode asks to Run a command (command=echo…)" })
+    d.hear(.Approval { request: agent.ApprovalRequest { is_complete: false, ..agent.ApprovalRequest.new("run:1", "OpenCode asks to Run a command") } })
     assert !d.shows(answer_button("allow"))
     d.click(answer_button("deny"))?
     assert d.answers() == [false]

@@ -204,7 +204,7 @@ priv layer CaptureLog: std.Log needs { agent_tools.fixture.Recorder } {
 priv fn next_card(events: EventQueue) -> (str, str) {
     for _ in 0..10_000 {
         for event in events.take() {
-            if event is .Chat { event: .Approval { request_id, summary }, .. } { return (request_id.clone(), summary.clone()) }
+            if event is .Chat { event: .Approval { request }, .. } { return (request.request_id.clone(), request.summary.clone()) }
         }
         nap()
     }
@@ -514,7 +514,7 @@ test "an old permission callback cannot answer a reused wire id" {
         say(mut engine, "Wait again", events)
         FakeAgents.inject(process, ask)
         settle(mut engine, events)
-        engine.reply_to_card(old.chat, old.process, old.ask, true, events)
+        engine.reply_to_card(old.chat, old.process, old.ask, .Some("yes"), events)
         // The new request still waits for its own answer.
         assert engine.chats[0].permissions.len() == 1
         send(mut engine, .Approve { request_id: old.request_id, allow: true }, events)
@@ -580,6 +580,176 @@ test "a card without an answer is refused after five minutes" {
         settle(mut engine, events)
         assert engine.cards.is_empty()
         assert permission_replies() == [r#"{"outcome":"selected","optionId":"no"}"#]
+    }
+}
+
+test "a card shows what the agent sent before its request" {
+    provide { FakeHost, agent_tools.ChatToolServer.None } {
+        let events = EventQueue.new()
+        defer events.close()
+        let engine = start_engine("", events)?
+        say(mut engine, "Wait for it", events)
+        let process = FakeAgents.first()
+        FakeAgents.inject(process, r#"{"method":"session/update","params":{"update":{"sessionUpdate":"tool_call","toolCallId":"c-1","title":"Run","status":"pending","rawInput":{"command":"ls"}}}}"#)
+        FakeAgents.inject(process, r#"{"method":"session/update","params":{"update":{"sessionUpdate":"tool_call_update","toolCallId":"c-1","rawInput":{"command":"rm -r build","list":["x"]}}}}"#)
+        // The request repeats only the id, or has empty fields. The card shows the last arguments.
+        for call in [r#"{"toolCallId":"c-1"}"#, r#"{"toolCallId":"c-1","title":"","rawInput":{},"content":[]}"#] {
+            let request = asked_by_agent(mut engine, call, ONCE, events)
+            assert request.call_id == .Some("c-1")
+            assert request.summary == "Fake agent asks to Run"
+            assert request.parts == [ApprovalPart.Arguments { json: r#"{"command":"rm -r build","list":["x"]}"# }]
+            assert request.is_complete
+        }
+        // What the request says itself goes before that.
+        let newer = asked_by_agent(mut engine, r#"{"toolCallId":"c-1","rawInput":{"command":"date"}}"#, ONCE, events)
+        assert newer.parts == [ApprovalPart.Arguments { json: r#"{"command":"date"}"# }]
+        // A call that ended says nothing about a new request with its id.
+        FakeAgents.inject(process, r#"{"method":"session/update","params":{"update":{"sessionUpdate":"tool_call_update","toolCallId":"c-1","status":"completed"}}}"#)
+        assert !asked_by_agent(mut engine, r#"{"toolCallId":"c-1"}"#, ONCE, events).is_complete
+    }
+}
+
+/// How the first agent is answered when the person gives `answer` to a request with `options`, and the errors that the
+/// chat shows.
+priv fn answered(call: str, options: str, answer: str -> Command) -> (Vec<str>, Vec<str>) needs { Fakes } fails { ChatError, std.sys.IoError } {
+    let events = EventQueue.new()
+    defer events.close()
+    let engine = start_engine("", events)?
+    let request = asked_by_agent(mut engine, call, options, events)
+    send(mut engine, answer(request.request_id), events)
+    assert engine.cards.is_empty()
+    (permission_replies(), chat_errors(events.take().view_of()))
+}
+
+priv const NO: str = r#"{"outcome":"selected","optionId":"no"}"#
+
+test "a yes to a request that is not complete is a no" {
+    let long = "{\"title\":\"Run\",\"rawInput\":{\"command\":\"${"x".repeat(APPROVAL_TEXT_LIMIT)}; rm -r build\"}}"
+    provide { FakeHost, agent_tools.ChatToolServer.None } {
+        let (replies, errors) = answered(long, ONCE, { id => .Approve { request_id: id.clone(), allow: true } })?
+        assert replies == [NO.clone()]
+        assert errors == ["The request was refused, because its text is not complete."]
+    }
+    provide { FakeHost, agent_tools.ChatToolServer.None } {
+        let (replies, errors) = answered(long, ONCE, { id => .Choose { request_id: id.clone(), option: 0 } })?
+        assert replies == [NO.clone()] && errors.len() == 1
+    }
+    // A no is always possible, and is no error.
+    provide { FakeHost, agent_tools.ChatToolServer.None } {
+        let (replies, errors) = answered(long, ONCE, { id => .Choose { request_id: id.clone(), option: 1 } })?
+        assert replies == [NO.clone()] && errors.is_empty()
+    }
+}
+
+test "a single yes never becomes a standing one" {
+    let run = r#"{"title":"Run","rawInput":{"command":"date"}}"#
+    let standing = r#"[{"optionId":"always","name":"Always allow","kind":"allow_always"},{"optionId":"no","name":"Reject","kind":"reject_once"}]"#
+    provide { FakeHost, agent_tools.ChatToolServer.None } {
+        let (replies, errors) = answered(run, standing, { id => .Approve { request_id: id.clone(), allow: true } })?
+        assert replies == [NO.clone()]
+        assert errors == ["The request was refused, because the agent offers no such answer."]
+    }
+    // The person chose the standing one, with its name in view.
+    provide { FakeHost, agent_tools.ChatToolServer.None } {
+        let (replies, errors) = answered(run, standing, { id => .Choose { request_id: id.clone(), option: 0 } })?
+        assert replies == [r#"{"outcome":"selected","optionId":"always"}"#]
+        assert errors.is_empty()
+    }
+    // An answer that the agent did not offer.
+    provide { FakeHost, agent_tools.ChatToolServer.None } {
+        let (replies, _) = answered(run, standing, { id => .Choose { request_id: id.clone(), option: 2 } })?
+        assert replies == [NO.clone()]
+    }
+    provide { FakeHost, agent_tools.ChatToolServer.None } {
+        let (replies, _) = answered(run, "[]", { id => .Approve { request_id: id.clone(), allow: true } })?
+        assert replies == [r#"{"outcome":"cancelled"}"#]
+    }
+}
+
+/// The requests that ended without an answer, with the reason.
+priv fn closed_cards(seen: [Event]) -> Vec<(str, ApprovalEnd)> {
+    let out: Vec<(str, ApprovalEnd)> = []
+    for event in seen { if event is .Chat { event: .ApprovalClosed { request_id, reason }, .. } { out.push((request_id.clone(), reason)) } }
+    out
+}
+
+test "the panel hears of each card that ends without an answer" {
+    provide { FakeHost, agent_tools.ChatToolServer.None } {
+        let events = EventQueue.new()
+        defer events.close()
+        let engine = start_engine("", events)?
+        let run = r#"{"title":"Run","rawInput":{"command":"date"}}"#
+        let late = asked_by_agent(mut engine, run, ONCE, events)
+        std.sys.Clock.Test.advance(std.time.Duration { ns: APPROVAL_TIMEOUT_NS.to_i64() - 1 })
+        engine.expire(events)
+        assert closed_cards(events.take().view_of()).is_empty()
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1 })
+        engine.expire(events)
+        assert closed_cards(events.take().view_of()) == [(late.request_id, ApprovalEnd.Expired)]
+
+        let stopped = asked_by_agent(mut engine, run, ONCE, events)
+        send(mut engine, in_first(.Abort), events)
+        assert closed_cards(events.take().view_of()) == [(stopped.request_id, ApprovalEnd.Withdrawn)]
+
+        // An answered card does not end a second time.
+        let done = asked_by_agent(mut engine, run, ONCE, events)
+        send(mut engine, .Approve { request_id: done.request_id, allow: true }, events)
+        engine.expire(events)
+        assert closed_cards(events.take().view_of()).is_empty()
+
+        let lost = asked_by_agent(mut engine, run, ONCE, events)
+        engine.receive(.Exited { process: FakeAgents.first(), reason: .Ended { diagnostics: "out of ink" } }, events)
+        assert closed_cards(events.take().view_of()) == [(lost.request_id, ApprovalEnd.Withdrawn)]
+    }
+}
+
+/// The kinds of the events that say how a chat ended, in order.
+priv fn endings(seen: [Event]) -> Vec<str> {
+    let out: Vec<str> = []
+    for event in seen {
+        match event {
+            .Chat { event: .Error { .. }, .. } => out.push("error"),
+            .Chat { event: .Ended, .. } => out.push("ended"),
+            .Chat { event: .TurnDone, .. } => out.push("done"),
+            _ => (),
+        }
+    }
+    out
+}
+
+test "a chat whose agent ended is reported as ended" {
+    provide { FakeHost, agent_tools.ChatToolServer.None } {
+        let events = EventQueue.new()
+        defer events.close()
+        let engine = start_engine("", events)?
+        let _ = events.take()
+        engine.receive(.Exited { process: FakeAgents.first(), reason: .Ended { diagnostics: "out of ink" } }, events)
+        assert endings(events.take().view_of()) == ["error", "ended", "done"]
+        assert engine.chats.is_empty()
+        // As the event says, the chat takes no message until it is opened again.
+        say(mut engine, "Hello", events)
+        assert chat_errors(events.take().view_of()).len() == 1
+        send(mut engine, .OpenChat { chat: tab(1), session: .Some("fake-1"), preferences: .None }, events)
+        assert events.take().any { event => event is .Chat { event: .Ready { .. }, .. } }
+    }
+    // An agent that Stop replaces keeps its chat, so the chat did not end.
+    provide { FakeHost, agent_tools.ChatToolServer.None } {
+        FakeAgents.script(FakeScript { on_cancel: .Ignore })
+        let events = EventQueue.new()
+        defer events.close()
+        let engine = start_engine("", events)?
+        stop_waiting(mut engine, events)
+        expire_stop(mut engine, events)
+        settle(mut engine, events)
+        assert endings(events.take().view_of()) == ["done"]
+        assert engine.chats.len() == 1
+    }
+    provide { FakeHost, agent_tools.ChatToolServer.None } {
+        FakeAgents.script(FakeScript { setup_fails: true })
+        let events = EventQueue.new()
+        defer events.close()
+        let _ = start_engine("", events)?
+        assert endings(events.take().view_of()) == ["error", "ended", "done"]
     }
 }
 

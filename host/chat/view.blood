@@ -7,6 +7,7 @@ priv const COLUMN: f32 = 760.0
 priv const BLOCK_GAP: f32 = 10.0
 /// The tallest an error grows before it scrolls.
 priv const ERROR_H: f32 = 120.0
+priv const REQUEST_H: f32 = 320.0
 /// Wider than the longest line of arguments, which the engine cuts at 120 characters.
 priv const LINE_W: f32 = 1600.0
 /// The tallest an open tool result grows before it scrolls.
@@ -226,11 +227,14 @@ priv fn card_view(card: Card, count: u64, t: dashboard.Tokens, mut v: ui.View<Ms
                 v.space()
                 if count > 1 { dashboard.caption(mut v, "count", "1 of $count", t.muted, t) }
             }
-            v.text("summary", card.summary, v.style(ui.Style { color: .Some(t.fg), font: mono_font(t) }))
+            // The whole request can be long, and the answers must stay in the window.
+            v.scroll("request", ui.Box { max_h: REQUEST_H, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+                v.text("summary", card.summary, v.style(ui.Style { color: .Some(t.fg), font: mono_font(t) }))
+            }
             dashboard.caption(mut v, "about", if card.cut {
-                "The text of this request is cut, so it does not show the whole action. It can only be denied."
+                "This request can only be denied: its text is not complete, or the agent offers no approval for one time."
             } else {
-                "This is how the agent describes the action. Arguments that are lists or objects do not show."
+                "This is how the agent describes the action. Scroll to read all of it. [redacted] stands for a secret."
             }, if card.cut { t.yellow } else { t.muted }, t)
             v.row("answers", ui.Box { gap: 8.0, align: .Center }) { mut v =>
                 dashboard.button(mut v, "deny", "Deny", .Neutral, t, .Answer { id: card.id.clone(), allow: false })

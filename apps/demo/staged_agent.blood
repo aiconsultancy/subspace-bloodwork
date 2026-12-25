@@ -59,11 +59,19 @@ priv fn StagedAgent.answer(mut s: StagedAgent, text: str) {
     s.say(THINKING, .Delta { kind: .Thinking, text: "The person wants to see an answer. " })
     if text.starts_with("Write") {
         s.entry(THINKING, "tool", call("Write notes.md", "path=notes.md text=Ferritin, sample B", .Running, ""))
-        s.say(1, .Approval { request_id: "staged-write", summary: "ACP agent asks to Write notes.md (path=notes.md text=Ferritin, sample B)" })
+        s.say(1, .Approval { request: agent.ApprovalRequest {
+            call_id: .Some("c1"),
+            parts: [.Arguments { json: "{\"path\":\"notes.md\",\"text\":\"Ferritin, sample B\"}" }],
+            ..agent.ApprovalRequest.new("staged-write", "ACP agent asks to Write notes.md")
+        } })
         return
     }
     if text.starts_with("Run") {
-        s.say(1, .Approval { request_id: "staged-run", summary: "ACP agent asks to Run a command (command=${"echo padding && ".repeat(7)}…)" })
+        s.say(1, .Approval { request: agent.ApprovalRequest {
+            parts: [.Arguments { json: "{\"command\":\"${"echo padding && ".repeat(7)}" }],
+            is_complete: false,
+            ..agent.ApprovalRequest.new("staged-run", "ACP agent asks to Run a command")
+        } })
         return
     }
     s.entry(THINKING, "thought", .Thinking { text: "The person wants to see an answer." })

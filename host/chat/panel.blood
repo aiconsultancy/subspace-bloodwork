@@ -33,7 +33,8 @@ pub struct Card {
     pub id: str
     /// The action, with every hidden character made visible. See [[exact]].
     pub summary: str
-    /// Whether the text ends early, so that it does not show the whole action. Such a card has no Allow.
+    /// Whether the text does not show the whole action, or the agent offers no yes for this one time. Such a card has no
+    /// Allow.
     pub cut: bool
     /// Whether the card was on screen for [[ARM_MS]].
     pub armed: bool = false
@@ -246,12 +247,14 @@ priv fn Panel.receive_chat(mut p: Panel, event: agent.ChatEvent, mut out: dashbo
         .TurnDone => p.end()
         .Error { message } => p.error = .Some(message.clone())
         .Title { title } => p.title = title.clone()
-        .Approval { request_id, summary } => if !p.cards.any({ card => card.id == request_id }) {
-            p.cards.push(Card { id: request_id.clone(), summary: exact(summary), cut: summary.contains("…") })
-            out.cmds.after(std.time.millis(ARM_MS), .Arm { id: request_id.clone() })
-            out.cmds.after(std.time.millis(EXPIRE_MS), .Expire { id: request_id.clone() })
+        .Approval { request } => if !p.cards.any({ card => card.id == request.request_id }) {
+            let shown = exact(request.summary)
+            for part in request.parts { shown.push("\n${exact(part.text())}") }
+            p.cards.push(Card { id: request.request_id.clone(), summary: shown, cut: !request.can_allow_once() })
+            out.cmds.after(std.time.millis(ARM_MS), .Arm { id: request.request_id.clone() })
+            out.cmds.after(std.time.millis(EXPIRE_MS), .Expire { id: request.request_id.clone() })
         }
-        .AttachmentsAccepted { .. } | .SelectedModel { .. } | .ModelConfirmed { .. } | .Usage { .. } => {}
+        .ApprovalClosed { .. } | .Ended | .AttachmentsAccepted { .. } | .SelectedModel { .. } | .ModelConfirmed { .. } | .Usage { .. } => {}
     }
 }
 

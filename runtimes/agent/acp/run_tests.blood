@@ -21,7 +21,7 @@ priv fn has_title(seen: [Event], wanted: str) -> bool {
 }
 
 priv fn card_of(seen: [Event]) -> Option<str> {
-    for event in seen { if event is .Chat { event: .Approval { request_id, .. }, .. } { return .Some(request_id.clone()) } }
+    for event in seen { if event is .Chat { event: .Approval { request }, .. } { return .Some(request.request_id.clone()) } }
     .None
 }
 
