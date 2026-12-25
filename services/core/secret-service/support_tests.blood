@@ -8,8 +8,6 @@ priv const HELPER: str = "services/core/secret-service/testing/private_bus.py"
 priv const TESTS: str = "SUBSPACE_KEYRING_TESTS"
 priv const APP: str = "app.example"
 priv const START_NS: u64 = 15_000_000_000
-/// For services that never answer.
-priv const SHORT_MS: i32 = 300
 
 /// Each test has a process of its own, so this changes nothing for another test.
 priv extern service TestProcess {

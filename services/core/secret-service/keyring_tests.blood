@@ -19,3 +19,143 @@ test "a secret is saved read replaced and deleted" {
         }
     }
 }
+
+test "a vault keeps a sign-in in the keyring" {
+    provide { std.sys.Host, TestProcess } {
+        let .Some(session) = start_session(["real"])? else { return }
+        defer stop(move session)
+        provide { std.sys.Env.Fixed(session_env(session.address)?), LibSecret, Live } {
+            let vault = core.Vault.system(false, "app.example.github", .None)
+            vault.save("octo-dev", core.Secret.new("fixture-token"))?
+            let reopened = core.Vault.system(false, "app.example.github", .None)
+            assert reopened.load("octo-dev")? == .Some(core.Secret.new("fixture-token"))
+            // The same account of another app is another secret.
+            assert load("octo-dev")? == .None
+            reopened.delete("octo-dev")?
+            assert vault.load("octo-dev")? == .None
+        }
+    }
+}
+
+test "odd values come back as they were" {
+    provide { std.sys.Host, TestProcess } {
+        let .Some(session) = start_session(["real"])? else { return }
+        defer stop(move session)
+        provide { std.sys.Env.Fixed(session_env(session.address)?), LibSecret, Live } {
+            let values: Vec<str> = ["", " ", "\n", "a\0b", "two\nlines\n", "{\"k\":\"v'\"}", "пароль 🔑", "x".repeat(70_000)]
+            for value in values {
+                save("ann", value)?
+                assert load("ann")? == .Some(value.clone())
+            }
+            // Bytes that are not text stay bytes.
+            let bytes: Vec<u8> = [0xff, 0, 0xdf, 10]
+            core.Keychain.write(APP, "raw", core.keychain.Item.bytes(bytes))?
+            assert core.Keychain.read(APP, "raw")? == .Some(core.keychain.Item.bytes(bytes))
+        }
+    }
+}
+
+test "the longest secret is kept and a longer one is refused" {
+    provide { std.sys.Host, TestProcess } {
+        let .Some(session) = start_session(["real"])? else { return }
+        defer stop(move session)
+        provide { std.sys.Env.Fixed(session_env(session.address)?), LibSecret, Live } {
+            let longest = "x".repeat(MAX_SECRET_BYTES)
+            save("ann", longest)?
+            assert load("ann")? == .Some(longest.clone())
+            assert (try save("ann", "${longest}x")) is .Err(.TooLarge)
+            assert load("ann")? == .Some(longest)
+        }
+    }
+}
+
+test "odd names are separate accounts" {
+    provide { std.sys.Host, TestProcess } {
+        let .Some(session) = start_session(["real"])? else { return }
+        defer stop(move session)
+        provide { std.sys.Env.Fixed(session_env(session.address)?), LibSecret, Live } {
+            let names: Vec<str> = ["", " ", "Ann", "ann", "ann ", "a'b\"c", "a@b/c:d=e", "Анна", "line\nbreak", "n".repeat(2_000)]
+            for name in names { save(name, "of $name")? }
+            for name in names { assert load(name)? == .Some("of $name") }
+            // C would read `ann`.
+            assert (try load("ann\0x")) is .Err(.Name)
+            assert (try save("ann\0x", "bad")) is .Err(.Name)
+            assert (try forget("ann\0x")) is .Err(.Name)
+            assert load("ann")? == .Some("of ann")
+        }
+    }
+}
+
+test "a locked keyring asks and opens with the right password" {
+    provide { std.sys.Host, TestProcess } {
+        let .Some(session) = start_session(["real", "wrong", "right", "right", "right"])? else { return }
+        defer stop(move session)
+        provide { std.sys.Env.Fixed(session_env(session.address)?), LibSecret, Live } {
+            save("ann", "first")?
+            assert ask(mut session, "lock")? == "locked"
+            // The first password is wrong, and the keyring asks again.
+            assert load("ann")? == .Some("first")
+            assert ask(mut session, "lock")? == "locked"
+            save("ann", "second")?
+            assert ask(mut session, "lock")? == "locked"
+            save("new", "third")?
+            assert load("ann")? == .Some("second")
+            assert load("new")? == .Some("third")
+        }
+    }
+}
+
+test "a cancelled prompt is an error of its own and changes nothing" {
+    provide { std.sys.Host, TestProcess } {
+        let answers: Vec<str> = ["real", "cancel", "cancel", "cancel", "cancel", "wrong", "cancel", "right"]
+        let .Some(session) = start_session(answers)? else { return }
+        defer stop(move session)
+        provide { std.sys.Env.Fixed(session_env(session.address)?), LibSecret, Live } {
+            save("ann", "first")?
+            assert ask(mut session, "lock")? == "locked"
+            assert (try load("ann")) is .Err(.Cancelled)
+            assert (try save("ann", "second")) is .Err(.Cancelled)
+            assert (try save("new", "third")) is .Err(.Cancelled)
+            assert (try forget("ann")) is .Err(.Cancelled)
+            // A wrong password, and then no other.
+            assert (try load("ann")) is .Err(.Cancelled)
+            assert load("ann")? == .Some("first")
+            assert load("new")? == .None
+        }
+    }
+}
+
+test "the first secret of a new user makes a keyring" {
+    provide { std.sys.Host, TestProcess } {
+        let .Some(session) = start_session(["fresh", "cancel", "right"])? else { return }
+        defer stop(move session)
+        provide { std.sys.Env.Fixed(session_env(session.address)?), LibSecret, Live } {
+            assert load("ann")? == .None
+            assert (try save("ann", "first")) is .Err(.Cancelled)
+            assert load("ann")? == .None
+            save("ann", "first")?
+            assert load("ann")? == .Some("first")
+        }
+    }
+}
+
+priv fn count_in(folder: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.list(folder)?.len() }
+
+test "each operation closes its connection" {
+    provide { std.sys.Host, TestProcess } {
+        let .Some(session) = start_session(["real"])? else { return }
+        defer stop(move session)
+        provide { std.sys.Env.Fixed(session_env(session.address)?), LibSecret, Live } {
+            save("ann", "first")?
+            for _ in 0..5 { let _ = load("ann")? }
+            let files = count_in("/proc/self/fd")?
+            let threads = count_in("/proc/self/task")?
+            for _ in 0..100 {
+                let _ = load("ann")?
+                let _ = load("none")?
+            }
+            assert count_in("/proc/self/fd")? <= files + 1
+            assert count_in("/proc/self/task")? <= threads + 1
+        }
+    }
+}

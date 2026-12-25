@@ -30,7 +30,6 @@ typedef struct GVariant GVariant;
 typedef struct GCancellable GCancellable;
 typedef struct GDBusConnection GDBusConnection;
 typedef struct GDBusMessage GDBusMessage;
-typedef struct GDBusProxy GDBusProxy;
 typedef struct SecretService SecretService;
 typedef struct SecretItem SecretItem;
 typedef struct SecretValue SecretValue;
@@ -46,7 +45,7 @@ typedef GDBusMessage *(*GDBusMessageFilterFunction)(GDBusConnection *, GDBusMess
 enum { G_BUS_TYPE_SESSION = 2 };
 enum { G_DBUS_ERROR_SERVICE_UNKNOWN = 2, G_DBUS_ERROR_NAME_HAS_NO_OWNER = 3 };
 enum { G_DBUS_ERROR_SPAWN_EXEC_FAILED = 23, G_DBUS_ERROR_SPAWN_FILE_INVALID = 33 };
-enum { SECRET_SERVICE_NONE = 0, SECRET_SEARCH_ALL = 2, SECRET_ERROR_IS_LOCKED = 2 };
+enum { SECRET_SERVICE_OPEN_SESSION = 2, SECRET_SEARCH_ALL = 2, SECRET_ERROR_IS_LOCKED = 2 };
 #endif
 
 #define FUNCTIONS(F) \
@@ -80,12 +79,10 @@ enum { SECRET_SERVICE_NONE = 0, SECRET_SEARCH_ALL = 2, SECRET_ERROR_IS_LOCKED = 
     F(const char *, g_dbus_message_get_interface, (GDBusMessage *)) \
     F(const char *, g_dbus_message_get_member, (GDBusMessage *)) \
     F(GVariant *, g_dbus_message_get_body, (GDBusMessage *)) \
-    F(void, g_dbus_proxy_set_default_timeout, (GDBusProxy *, int)) \
     F(GQuark, secret_error_get_quark, (void)) \
     F(GType, secret_service_get_type, (void)) \
     F(SecretService *, secret_service_open_sync, \
       (GType, const char *, SecretServiceFlags, GCancellable *, GError **)) \
-    F(gboolean, secret_service_ensure_session_sync, (SecretService *, GCancellable *, GError **)) \
     F(const char *, secret_service_get_session_algorithms, (SecretService *)) \
     F(GList *, secret_service_search_sync, \
       (SecretService *, const SecretSchema *, GHashTable *, SecretSearchFlags, GCancellable *, GError **)) \
@@ -112,7 +109,7 @@ _Static_assert(offsetof(GList, data) == 0 && offsetof(GList, next) == 8, "GList"
 _Static_assert(G_BUS_TYPE_SESSION == 2, "GBusType");
 _Static_assert(G_DBUS_ERROR_SERVICE_UNKNOWN == 2 && G_DBUS_ERROR_NAME_HAS_NO_OWNER == 3, "GDBusError");
 _Static_assert(G_DBUS_ERROR_SPAWN_EXEC_FAILED == 23 && G_DBUS_ERROR_SPAWN_FILE_INVALID == 33, "GDBusError");
-_Static_assert(SECRET_SERVICE_NONE == 0 && SECRET_SEARCH_ALL == 2 && SECRET_ERROR_IS_LOCKED == 2, "Secret");
+_Static_assert(SECRET_SERVICE_OPEN_SESSION == 2 && SECRET_SEARCH_ALL == 2 && SECRET_ERROR_IS_LOCKED == 2, "Secret");
 #endif
 
 static struct {
@@ -219,8 +216,7 @@ static enum status unlock(const struct call *call) {
 
 /* Finds the item. DONE means that `items` has exactly one, and that it is unlocked. */
 static enum status open_call(struct call *call, const uint8_t *bus, size_t bus_length, const uint8_t *service,
-                             size_t service_length, const uint8_t *account, size_t account_length,
-                             int32_t timeout_ms) {
+                             size_t service_length, const uint8_t *account, size_t account_length) {
     static pthread_once_t once = PTHREAD_ONCE_INIT;
     pthread_once(&once, load);
     if (!loaded) return NO_LIBRARY;
@@ -247,10 +243,9 @@ static enum status open_call(struct call *call, const uint8_t *bus, size_t bus_l
     call->dismissed = lib.g_malloc0(sizeof *call->dismissed);
     call->filter = lib.g_dbus_connection_add_filter(call->bus, note_dismissal, call->dismissed, lib.g_free);
 
-    call->service = lib.secret_service_open_sync(lib.secret_service_get_type(), NULL, SECRET_SERVICE_NONE, NULL, &error);
+    /* D-Bus waits 25 seconds for an answer to each call, and without limit for a person. */
+    call->service = lib.secret_service_open_sync(lib.secret_service_get_type(), NULL, SECRET_SERVICE_OPEN_SESSION, NULL, &error);
     if (!call->service) return failure(call, error);
-    lib.g_dbus_proxy_set_default_timeout((GDBusProxy *)call->service, timeout_ms);
-    if (!lib.secret_service_ensure_session_sync(call->service, NULL, &error)) return failure(call, error);
     /* libsecret accepts a session without encryption. The Rust version does not. */
     const char *algorithm = lib.secret_service_get_session_algorithms(call->service);
     if (!algorithm || strcmp(algorithm, "dh-ietf1024-sha256-aes128-cbc-pkcs7")) return FAILED;
@@ -262,7 +257,6 @@ static enum status open_call(struct call *call, const uint8_t *bus, size_t bus_l
     if (error) return failure(call, error);
     if (!call->items) return NOT_FOUND;
     if (call->items->next) return FAILED; /* Two items match, and nothing says which one is ours. */
-    lib.g_dbus_proxy_set_default_timeout(call->items->data, timeout_ms);
     return unlock(call);
 }
 
@@ -289,10 +283,10 @@ static int32_t close_call(struct call *call, enum status status) {
 #define NAMES bus, bus_length, service, service_length, account, account_length
 
 /* Copies the secret into `out`, which the caller clears. */
-int32_t subspace_secret_read(NAME_PARAMETERS, int32_t timeout_ms, uint8_t *out, size_t capacity, uint64_t *length) {
+int32_t subspace_secret_read(NAME_PARAMETERS, uint8_t *out, size_t capacity, uint64_t *length) {
     struct call call = {0};
     GError *error = NULL;
-    enum status status = open_call(&call, NAMES, timeout_ms);
+    enum status status = open_call(&call, NAMES);
     if (status == DONE) {
         SecretValue *value = NULL;
         if (lib.secret_item_load_secret_sync(call.items->data, NULL, &error))
@@ -312,10 +306,10 @@ int32_t subspace_secret_read(NAME_PARAMETERS, int32_t timeout_ms, uint8_t *out, 
 }
 
 /* Replaces the secret of the item, or makes the item in the default keyring. */
-int32_t subspace_secret_write(NAME_PARAMETERS, int32_t timeout_ms, const uint8_t *secret, size_t secret_length) {
+int32_t subspace_secret_write(NAME_PARAMETERS, const uint8_t *secret, size_t secret_length) {
     struct call call = {0};
     GError *error = NULL;
-    enum status status = open_call(&call, NAMES, timeout_ms);
+    enum status status = open_call(&call, NAMES);
     if (status == DONE || status == NOT_FOUND) {
         /* libsecret keeps this copy in memory that is not swapped out, and clears it. */
         SecretValue *value = lib.secret_value_new((const char *)secret, (ptrdiff_t)secret_length, "application/octet-stream");
@@ -334,10 +328,10 @@ int32_t subspace_secret_write(NAME_PARAMETERS, int32_t timeout_ms, const uint8_t
 }
 
 /* An item that is not there is not an error. */
-int32_t subspace_secret_delete(NAME_PARAMETERS, int32_t timeout_ms) {
+int32_t subspace_secret_delete(NAME_PARAMETERS) {
     struct call call = {0};
     GError *error = NULL;
-    enum status status = open_call(&call, NAMES, timeout_ms);
+    enum status status = open_call(&call, NAMES);
     if (status == DONE && !lib.secret_item_delete_sync(call.items->data, NULL, &error)) status = failure(&call, error);
     return close_call(&call, status == NOT_FOUND ? DONE : status);
 }
