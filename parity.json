@@ -211,7 +211,7 @@
       "rust_tests": 392,
       "ported_tests": 383,
       "status": "ported",
-      "note": "services/core/README.md gives the reason for the nine dropped tests, and the gaps: no system keychain, no owner-only files on Windows, and no request log or proxy settings for http.Client."
+      "note": "services/core/README.md gives the reason for the nine dropped tests, and the gaps: a system keychain on Linux only, no owner-only files on Windows, and no request log or proxy settings for http.Client."
     },
     {
       "name": "subspace-entra-auth",

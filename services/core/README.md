@@ -108,14 +108,17 @@ Four ported tests lost the assertions that have no counterpart:
 
 ### keychain
 
-- **Blood has no binding for the macOS Keychain, Windows Credential Manager or the
-  Linux Secret Service.** The only production layer is `Keychain.Unavailable`,
-  which fails every operation. There is no file or environment fallback, so a
-  release build cannot save or load a secret until a binding exists.
+- On Linux, the package [`core.secret-service`](secret-service/README.md) keeps secrets in the
+  Secret Service, in the form of the Rust version. A program adds it, because it has native code.
+- **The macOS Keychain and Windows Credential Manager have no layer.** A program uses
+  `Keychain.Unavailable` there, which fails every operation. There is no file or environment
+  fallback, so a release build cannot save or load a secret on these systems.
 - `core.Keychain` is the store, a service. `keychain.Secrets` splits long secrets
   for Windows, and takes the platform as a value. The stored format is that of the
   Rust version, byte for byte.
-- `keychain.Error` has four cases in place of one. All of them show the Rust text.
+- `keychain.Error` has eight cases in place of one. A missing library, no keyring, a locked
+  keyring and a cancelled prompt have a text of their own, also in the errors of `credentials`.
+  The others show the Rust text.
 - `Keychain.find` takes a prefix and a service in place of a regular expression.
 - Account names are compared with the simple case mapping of each character. This
   refuses some names that Rust accepts, such as one with `İ` in the marker.

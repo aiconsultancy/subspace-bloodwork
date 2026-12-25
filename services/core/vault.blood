@@ -47,7 +47,7 @@ pub fn Vault.load(vault: Vault, account: str) -> Option<Secret>
     match vault.home {
         .Keychain(secrets) => match try secrets.load(account) {
             .Ok(found) => found.clone(),
-            .Err(_) => fail core.vault.Error {},
+            .Err(cause) => fail core.vault.Error { cause: .Some(cause) },
         },
         .File(path) => match core.vault.read_file(path)?.get_cloned(account.clone()) {
             .Some(value) => .Some(Secret.new(value)),
@@ -61,7 +61,7 @@ pub fn Vault.save(mut vault: Vault, account: str, secret: Secret)
     needs { Keychain, std.sys.Fs, std.sys.Random } fails { core.vault.Error }
 {
     match vault.home {
-        .Keychain(secrets) => if (try secrets.save(account, secret)) is .Err(_) { fail core.vault.Error {} },
+        .Keychain(secrets) => if (try secrets.save(account, secret)) is .Err(cause) { fail core.vault.Error { cause: .Some(cause) } },
         .File(path) => {
             let stored = core.vault.read_file(path)?
             stored.insert(account.clone(), secret.expose().to_owned())
@@ -75,7 +75,7 @@ pub fn Vault.delete(mut vault: Vault, account: str)
     needs { Keychain, std.sys.Fs, std.sys.Random } fails { core.vault.Error }
 {
     match vault.home {
-        .Keychain(secrets) => if (try secrets.delete(account)) is .Err(_) { fail core.vault.Error {} },
+        .Keychain(secrets) => if (try secrets.delete(account)) is .Err(cause) { fail core.vault.Error { cause: .Some(cause) } },
         .File(path) => {
             let stored = core.vault.read_file(path)?
             let _ = stored.remove(account.clone())
@@ -93,7 +93,10 @@ pub const USE_KEYCHAIN_ENV: str = "SUBSPACE_DEVELOPMENT_USE_KEYCHAIN"
 
 /// The vault could not read or save a secret. No provider details.
 @derive(Copy, Eq, Show)
-pub struct Error {}
+pub struct Error {
+    /// What the keychain said, when the vault has one.
+    pub cause: Option<core.keychain.Error> = .None
+}
 
 /// More than any set of saved secrets needs.
 priv const MAX_FILE_BYTES: u64 = 16_777_216
