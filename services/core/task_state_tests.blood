@@ -1,0 +1,47 @@
+namespace core.task_state
+
+priv fn state(wire: str) -> TaskState {
+    TaskState.from_wire(wire)
+}
+
+test "active and finished states are disjoint and cover the documented set" {
+    let active: Vec<TaskState> = [.Queued, .InProgress, .WaitingForUser]
+    for s in active {
+        assert s.is_active()
+        assert !s.is_finished()
+    }
+    let finished: Vec<TaskState> = [.Completed, .Failed, .TimedOut, .Cancelled, .Idle]
+    for s in finished {
+        assert s.is_finished()
+        assert !s.is_active()
+    }
+    assert !state("new_state").is_active()
+    assert !state("new_state").is_finished()
+    assert state("waiting_for_user").needs_input()
+    assert !state("in_progress").needs_input()
+}
+
+test "alerts fire only when an active task reaches a reportable state" {
+    assert alert_for(state("in_progress"), state("waiting_for_user")) == .Some(.NeedsInput)
+    assert alert_for(state("waiting_for_user"), state("completed")) == .Some(.Completed)
+    assert alert_for(state("queued"), state("failed")) == .Some(.Failed)
+    assert alert_for(state("in_progress"), state("timed_out")) == .Some(.TimedOut)
+    assert alert_for(state("in_progress"), state("cancelled")) == .Some(.Cancelled)
+    assert alert_for(state("in_progress"), state("idle")) == .Some(.Idle)
+    assert alert_for(state("in_progress"), state("in_progress")) == .None
+    assert alert_for(state("queued"), state("in_progress")) == .None
+    assert alert_for(state("completed"), state("failed")) == .None
+    assert alert_for(state("in_progress"), state("new_state")) == .None
+    assert AlertKind.NeedsInput.label() == "needs input"
+    assert AlertKind.TimedOut.label() == "timed out"
+}
+
+test "backoff doubles to the cap and a success resets it" {
+    let backoff = PollBackoff.new()
+    assert backoff.interval() == POLL_INTERVAL
+    assert backoff.failed() == std.time.millis(60000)
+    assert backoff.failed() == MAX_POLL_INTERVAL
+    assert backoff.failed() == MAX_POLL_INTERVAL
+    assert backoff.succeeded() == POLL_INTERVAL
+    assert backoff.interval() == POLL_INTERVAL
+}

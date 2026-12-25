@@ -1,0 +1,66 @@
+namespace core.palette
+
+priv const COMMANDS: [(str, str); 5] = [
+    ("Switch to board layout", "view layout v"),
+    ("Show everyone (all)", "filter people me team m"),
+    ("Change state…", "status s"),
+    ("Change sprint…", "iteration"),
+    ("Wrap titles", "truncate lines w"),
+]
+
+priv fn labels(query: str) -> Vec<str> {
+    filter_commands(COMMANDS, query, { command => (command.0.clone(), command.1.clone()) })
+        .map({ i => COMMANDS[i].0.clone() })
+}
+
+priv fn run(text: str, hit: bool) -> Run {
+    Run { text: text.clone(), hit }
+}
+
+test "a label word prefix beats a keyword match" {
+    assert labels("board")[0] == "Switch to board layout"
+    let change: Vec<str> = ["Change state…", "Change sprint…"]
+    assert labels("change") == change
+    let iteration: Vec<str> = ["Change sprint…"]
+    assert labels("iter") == iteration
+}
+
+test "command score keeps match precedence and weights" {
+    assert command_score("Board view", "board-keyword", "boa") == 10
+    assert command_score("Switch board", "switch-keyword", "boa") == 8
+    assert command_score("Switch view", "board-keyword", "boa") == 5
+    assert command_score("Dashboard", "", "boa") == 3
+}
+
+test "every word must match and a subsequence is the fallback" {
+    let sprint: Vec<str> = ["Change sprint…"]
+    assert labels("change sp") == sprint
+    let state: Vec<str> = ["Change state…"]
+    assert labels("chsta") == state
+    assert command_score("Reload", "", "xyz") == 0
+    assert labels("").len() == COMMANDS.len()
+}
+
+test "highlight marks word prefixes that match the query" {
+    let plan: Vec<Run> = [
+        run("Plan ", false),
+        run("crew", true),
+        run(" ", false),
+        run("onbo", true),
+        run("arding", false),
+    ]
+    assert highlight_runs("Plan crew onboarding", "onbo crew") == plan
+    let plain: Vec<Run> = [run("plain", false)]
+    assert highlight_runs("plain", "") == plain
+    let cafe: Vec<Run> = [run("Café", true), run(" crème", false)]
+    assert highlight_runs("Café crème", "cafe") == cafe
+}
+
+test "recent items are newest first unique and capped" {
+    let older: Vec<u64> = [3, 2, 1]
+    let moved: Vec<u64> = [2, 3, 1]
+    assert push_recent(older, 2, 8) == moved
+    let full: Vec<u64> = [1, 2, 3]
+    let capped: Vec<u64> = [4, 1, 2]
+    assert push_recent(full, 4, 3) == capped
+}

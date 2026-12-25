@@ -1,0 +1,43 @@
+namespace core.features
+
+test "acp chat is an opt in experiment" {
+    assert valid_id(ACP_CHAT.id)
+    assert ACP_CHAT.stage == .Experimental
+    assert !ACP_CHAT.default_enabled
+    assert ACP_CHAT.toggleable
+    assert ACP_CHAT.description.contains("permission requests")
+}
+
+test "feature ids are namespaced ascii segments" {
+    assert valid_id("app.pi-chat")
+    assert valid_id("board.github.pull-requests.preview")
+    let long: str = "app."
+    long.push(std.text.repeat("x", 125))
+    for invalid in [
+        "",
+        "pi-chat",
+        "app",
+        "app.two.parts",
+        "board.github",
+        "board..preview",
+        "board.git_hub.preview",
+        "board.github.white space",
+        "board.github.é",
+        long.clone(),
+    ] {
+        assert !valid_id(invalid)
+    }
+    assert !valid_id(long)
+}
+
+test "pi chat declares the initial adapter constraints" {
+    assert PI_CHAT.id == "app.pi-chat"
+    assert PI_CHAT.title == "Pi chat"
+    assert PI_CHAT.stage == .Experimental
+    assert !PI_CHAT.default_enabled
+    assert PI_CHAT.toggleable
+    assert PI_CHAT.description.contains("Pi 1.0.4")
+    assert PI_CHAT.description.contains("without Copilot's sandbox")
+    let copied: FeatureSpec = PI_CHAT
+    assert copied == PI_CHAT
+}
