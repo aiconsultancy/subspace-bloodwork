@@ -1,0 +1,75 @@
+/// `port-check`: checks what this repository says about the port.
+///
+/// `port-check parity` exits 1 when `parity.json` makes a claim the packages do not support.
+namespace port_check
+
+const VERSION: str = "0.1.0"
+
+@derive(cli.Command)
+priv enum Command {
+    @cli.Command(help: "Check parity.json against the packages in this repository")
+    Parity {
+        @cli.Command(value_name: "DIR", help: "Also check the numbers against a subspace-framework checkout, and list the tests to port")
+        source: Option<str>
+    }
+}
+
+@derive(cli.Command)
+priv struct Cli {
+    @cli.Command(value_name: "DIR", help: "The repository to check (default: the current folder)")
+    root: Option<str>
+    command: Command
+}
+
+/// `parity.json` does not have the form this tool reads.
+priv struct BadParity { message: str }
+
+priv fn read_parity(root: str) -> Parity needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, BadParity } {
+    let text = std.sys.Fs.read_text(std.path.join(root, "parity.json"))?
+    try { std.json.decode<Parity>(text)? } catch { bad => fail BadParity { message: bad.format_in(text) } }
+}
+
+/// Checks parity and returns the report and whether it passed.
+priv fn check_parity(root: str, source: Option<str>) -> (str, bool)
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed, BadParity, PackageError }
+{
+    let parity = read_parity(root)?
+    let packages = read_packages(root)?
+    let problems = parity.problems(packages)
+    let report = ""
+    if source is .Some(rust) {
+        let crates: Vec<Crate> = []
+        for folder in crate_folders(rust)? { crates.push(read_crate(rust, folder)?) }
+        for problem in parity.source_problems(crates, packages) { problems.push(problem.clone()) }
+        for found in crates {
+            for package in packages {
+                if package.folder != found.folder { continue }
+                for name in unmatched_tests(found.tests, package.tests) { report.push("to port: ${found.folder}: $name\n") }
+            }
+        }
+    }
+    for problem in problems { report.push("parity: $problem\n") }
+    report.push("parity: ${parity.summary()}\n")
+    (report, problems.is_empty())
+}
+
+priv fn run(options: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let root = options.root ?? "."
+    let message = try {
+        let (report, passed) = match options.command { .Parity(source) => check_parity(root, source)? }
+        std.sys.Stdio.write_out(report)?
+        return if passed { 0 } else { 1 }
+    } catch {
+        std.sys.IoError { path, kind } => "$path: $kind",
+        std.Malformed { at } => "a file is not UTF-8 at byte $at",
+        BadParity { message } => "parity.json: $message",
+        PackageError { path, error } => "$path: $error",
+    }
+    std.sys.Stdio.eprintln("port-check: $message")
+    2
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } { cli.run_as<Cli>("port-check", VERSION) { options => run(options) } }
+}

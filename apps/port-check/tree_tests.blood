@@ -1,0 +1,58 @@
+namespace port_check
+
+test "only Blood tests that run are counted" {
+    let titles: Vec<str> = []
+    add_blood_tests("""
+        test "one" { assert true }
+        // test "in a comment" {}
+        @skip("not yet")
+        test "skipped" { assert true }
+        @timeout(ms: 500)
+        test "two" (seed: u64) { assert true }
+        @skip("not yet")
+
+        // why
+        test "also skipped" { assert true }
+        fn test_helper() {}
+        """, mut titles)
+    assert titles == ["one", "two"]
+}
+
+test "Rust test names come from each test attribute" {
+    let names: Vec<str> = []
+    add_rust_tests("""
+        #[cfg(test)]
+        mod tests {
+            fn helper() {}
+            #[test]
+            fn plain() {}
+            /// A doc comment after nothing.
+            #[tokio::test(flavor = "current_thread")]
+            async fn with_runtime() {}
+            #[gpui::test]
+            // A note.
+            #[should_panic]
+            fn drawn(cx: &mut TestAppContext) {}
+            #[gpui_kit::test]
+            pub async fn kit<T>() {}
+        }
+        """, mut names)
+    assert names == ["plain", "with_runtime", "drawn", "kit"]
+}
+
+test "packages are read one level below each layer" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("repo/services/web/inner")?
+        std.sys.Fs.make_dir_all("repo/services/web/nested")?
+        std.sys.Fs.make_dir_all("repo/services/notes")?
+        std.sys.Fs.make_dir_all("repo/apps/tool")?
+        std.sys.write_text("repo/services/web/package.blood", "Package { name: \"web\" }")?
+        std.sys.write_text("repo/services/web/a_tests.blood", "test \"one\" {}\n")?
+        std.sys.write_text("repo/services/web/inner/b_tests.blood", "test \"two\" {}\n")?
+        std.sys.write_text("repo/services/web/nested/package.blood", "Package { name: \"web.nested\" }")?
+        std.sys.write_text("repo/services/web/nested/c_tests.blood", "test \"three\" {}\n")?
+        std.sys.write_text("repo/apps/tool/package.blood", "Package { name: \"tool\" }")?
+        let packages = read_packages("repo")?
+        assert packages == [Package { folder: "services/web", manifest: Manifest { name: "web", deps: [] }, tests: ["one", "two"] }]
+    }
+}

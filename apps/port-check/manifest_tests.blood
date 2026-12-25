@@ -1,0 +1,42 @@
+namespace port_check
+
+test "a manifest gives its name and each kind of dependency" {
+    let manifest = Manifest.parse("""
+        /// A package. "name" in a comment is ignored.
+        Package {
+            name: "agent_tools" // the name
+            caps: [.Fs, .Net]
+            deps: [
+                Dep { name: "product" }
+                Dep { name: "semver", source: .Blood, caps: [] }
+                Dep { name: "shared", source: .Path { path: "../shared" } },
+            ]
+            test_deps: [Dep { name: "verify", source: .Git { url: "https://example.com/v", rev: "abc" } }]
+        }
+        """)?
+    assert manifest == Manifest {
+        name: "agent_tools",
+        deps: [
+            Dependency { name: "product", source: .Member, is_test: false },
+            Dependency { name: "semver", source: .External, is_test: false },
+            Dependency { name: "shared", source: .Path("../shared"), is_test: false },
+            Dependency { name: "verify", source: .External, is_test: true },
+        ],
+    }
+}
+
+test "a manifest this tool cannot read is refused with its line" {
+    let cases: [(str, str); 7] = [
+        ("Package {\n  name: \"a\n}", "line 2: text has no closing quote"),
+        ("Package {\n  name = \"a\"\n}", "line 2: unexpected byte 61"),
+        ("Package {\n  name: \"a\"", "line 2: expected a name, found the end of the file"),
+        ("Workspace { members: [] }", "line 1: expected `Package { .. }`"),
+        ("Package { caps: [] }", "line 1: the package has no `name` text"),
+        ("Package { name: \"a\" } Package", "line 1: expected the end of the file, found Package"),
+        ("Package { name: \"a\", deps: [Dep { source: .Blood }] }", "line 1: an entry in `deps` has no `name` text"),
+    ]
+    for case in cases {
+        let .Some(error) = (try Manifest.parse(case.0)).err() else { fail NotFound {} }
+        assert "$error" == case.1
+    }
+}
