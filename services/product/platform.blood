@@ -1,0 +1,56 @@
+/// Injectable platform and environment inputs. Tests construct [[PlatformEnv]] and never read the
+/// process's config or state directories.
+namespace product
+
+/// Host family used for path selection. Independent of the compile target so tests can cover
+/// Linux, macOS and Windows on any machine.
+@derive(Copy, Eq, Show)
+pub enum OsKind {
+    Linux
+    Macos
+    Windows
+}
+
+/// The family of the target this build runs on.
+pub fn OsKind.host() -> OsKind {
+    match std.os.target() {
+        .Windows => .Windows,
+        .MacOs => .Macos,
+        .Linux | .Wasm => .Linux,
+    }
+}
+
+/// Directory and override inputs for path calculation.
+@derive(Eq, Show)
+pub struct PlatformEnv {
+    pub os: OsKind
+    pub home: std.path.OsPath
+    pub xdg_config_home: Option<std.path.OsPath> = .None
+    pub xdg_state_home: Option<std.path.OsPath> = .None
+    pub app_data: Option<std.path.OsPath> = .None
+    pub local_app_data: Option<std.path.OsPath> = .None
+}
+
+/// Reads the process environment. Tests construct [[PlatformEnv]] with synthetic roots instead.
+///
+/// greybeard: the home directory is `HOME`, or `USERPROFILE` on Windows. The Rust crate also asks
+/// the password database (`getpwuid_r`) or the Windows known folders when the variable is unset;
+/// add that behind a service if a host starts without the variable.
+pub fn PlatformEnv.from_process() -> PlatformEnv needs { std.sys.Env } fails { Error } {
+    let home_variable = if std.os.target() is .Windows { "USERPROFILE" } else { "HOME" }
+    let .Some(home) = path_variable(home_variable) else { fail .MissingHome("HOME") }
+    PlatformEnv {
+        os: OsKind.host(),
+        home,
+        xdg_config_home: path_variable("XDG_CONFIG_HOME"),
+        xdg_state_home: path_variable("XDG_STATE_HOME"),
+        app_data: path_variable("APPDATA"),
+        local_app_data: path_variable("LOCALAPPDATA"),
+    }
+}
+
+/// The path in environment variable `name`, byte for byte; `.None` when it is unset or empty.
+priv fn path_variable(name: str) -> Option<std.path.OsPath> needs { std.sys.Env } {
+    let .Some(raw) = std.sys.Env.var_bytes(name) else { return .None }
+    if raw.is_empty() { .None } else { .Some(std.path.OsPath.from_owned_bytes(move raw)) }
+}

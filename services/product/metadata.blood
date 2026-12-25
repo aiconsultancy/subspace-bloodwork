@@ -1,0 +1,45 @@
+/// Validated product metadata for packaging and headless binary inspection.
+namespace product
+
+/// The product as packaging sees it. `channel` is this build's channel and `asset_stem` names the
+/// macOS app archive; the bundle directory inside it is `<display_name>.app`. `version` is the
+/// app's; `subspace_version` is this Framework's. The field names are the JSON keys packaging
+/// reads.
+@derive(Eq, Show, std.Json)
+pub struct Metadata {
+    pub asset_stem: str
+    pub binary_name: str
+    pub boards: Vec<str>
+    pub bundle_id: str
+    pub channel: str
+    pub credits: Vec<str>
+    pub default_theme: str
+    pub display_name: str
+    pub icon_paths: Vec<str>
+    pub id: str
+    pub release_repository: str
+    pub subspace_version: str
+    pub themes: Vec<str>
+    pub version: str
+}
+
+/// The metadata of `descriptor`, validated, for the app version `version`.
+pub fn Descriptor.metadata(descriptor: Descriptor, version: str) -> Metadata needs { Naming } fails { Error } {
+    let product = descriptor.validate()?
+    Metadata {
+        asset_stem: asset_stem(product.display_name),
+        binary_name: product.binary_name.as_str().to_owned(),
+        boards: [board.id.as_str().to_owned() for board in product.boards],
+        bundle_id: product.bundle_id.clone(),
+        channel: Naming.channel().as_str(),
+        credits: product.credits.clone(),
+        default_theme: product.default_theme.clone(),
+        display_name: product.display_name.clone(),
+        icon_paths: product.icon_paths.clone(),
+        id: product.id.as_str().to_owned(),
+        release_repository: product.release_repository.clone(),
+        subspace_version: SUBSPACE_VERSION,
+        themes: [theme.as_str().to_owned() for theme in product.themes],
+        version: version.clone(),
+    }
+}

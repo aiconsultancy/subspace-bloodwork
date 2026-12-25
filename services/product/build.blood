@@ -1,0 +1,72 @@
+/// How a product binary was built. The product's own build stamps these values; the Framework
+/// never reads a checkout.
+namespace product
+
+/// What a build is for. Every kind but `Release` marks the shown version.
+@derive(Copy, Eq, Show)
+pub enum BuildKind {
+    Release
+    /// A local build.
+    Dev
+    /// A capture build or a test.
+    Test
+}
+
+/// `release`, `dev` or `test`, as build scripts stamp it. Anything else is a local build.
+pub fn BuildKind.parse(value: str) -> BuildKind {
+    match value {
+        "release" => .Release,
+        "test" => .Test,
+        _ => .Dev,
+    }
+}
+
+pub fn BuildKind.as_str(kind: BuildKind) -> str {
+    match kind {
+        .Release => "release",
+        .Dev => "dev",
+        .Test => "test",
+    }
+}
+
+/// The build a product binary reports in About, `--version` and diagnostics.
+@derive(Eq, Show)
+pub struct BuildInfo {
+    /// The source repository About names; `.None` shows no repository line.
+    pub repository: Option<str>
+    /// The short commit hash, or `unknown`.
+    pub commit: str
+    /// Whether the checkout had uncommitted changes.
+    pub dirty: bool
+    pub branch: str
+    /// The UTC build time, such as `2026-11-17T09:30:00Z`.
+    pub timestamp: str
+    /// The build time in seconds since the Unix epoch.
+    pub unix_time: u64
+    /// The target triple.
+    pub target: str
+    /// The build profile, such as `release` or `debug`.
+    pub profile: str
+    pub kind: BuildKind
+    /// A semver-safe name for the build machine; `capture` for capture builds.
+    pub host: str
+}
+
+/// A build nothing stamped, as tests and fixtures see it.
+pub const BuildInfo.UNSTAMPED: BuildInfo = BuildInfo {
+    repository: .None,
+    commit: "unknown",
+    dirty: false,
+    branch: "unknown",
+    timestamp: "unknown",
+    unix_time: 0,
+    target: "unknown",
+    profile: "unknown",
+    kind: .Test,
+    host: "unknown",
+}
+
+/// The commit as reports and About show it: `abc1234` or `abc1234-dirty`.
+pub fn BuildInfo.commit_label(info: BuildInfo) -> str {
+    if info.dirty { "${info.commit}-dirty" } else { info.commit.clone() }
+}

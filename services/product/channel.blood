@@ -1,0 +1,79 @@
+/// The release channel a build belongs to: stable, or one pre-release type. Each pre-release type
+/// has its own display name, bundle id and data locations, so it can run beside stable. The
+/// channel of the running process comes from [[Naming]].
+namespace product
+
+/// Stable, or a pre-release type.
+@derive(Copy, Eq, Hash, Show)
+pub enum Channel {
+    Stable
+    Nightly
+    Alpha
+    Beta
+}
+
+/// Every channel, stable first.
+pub const Channel.ALL: [Channel; 4] = [.Stable, .Nightly, .Alpha, .Beta]
+
+/// The channel a build's release-channel value selects, or `.None` when the value is not a
+/// channel. An unset or empty value is stable; an app must refuse to start on `.None`, so a
+/// mistyped channel never runs as stable.
+pub fn Channel.parse(value: Option<str>) -> Option<Channel> {
+    let .Some(text) = value else { return .Some(.Stable) }
+    match text {
+        "" | "stable" => .Some(.Stable),
+        "nightly" => .Some(.Nightly),
+        "alpha" => .Some(.Alpha),
+        "beta" => .Some(.Beta),
+        _ => .None,
+    }
+}
+
+/// `stable`, `nightly`, `alpha` or `beta`.
+pub fn Channel.as_str(channel: Channel) -> str {
+    match channel {
+        .Stable => "stable",
+        .Nightly => "nightly",
+        .Alpha => "alpha",
+        .Beta => "beta",
+    }
+}
+
+/// True for a pre-release type.
+pub fn Channel.is_prerelease(channel: Channel) -> bool { channel != .Stable }
+
+/// A per-channel file or directory name: `stable` unchanged, otherwise `<stable>-<type>`, such as
+/// `subspace-nightly`.
+pub fn Channel.name(channel: Channel, stable: str) -> str {
+    if channel.is_prerelease() { "$stable-${channel.as_str()}" } else { stable.clone() }
+}
+
+/// `Subspace` for stable, `Subspace (Nightly)` for a type: the type in title case.
+pub fn Channel.display_name(channel: Channel, stable: str) -> str {
+    match channel {
+        .Stable => stable.clone(),
+        .Nightly => "$stable (Nightly)",
+        .Alpha => "$stable (Alpha)",
+        .Beta => "$stable (Beta)",
+    }
+}
+
+/// `com.example.subspace` for stable, `com.example.subspace.nightly` for a type.
+pub fn Channel.bundle_id(channel: Channel, stable: str) -> str {
+    if channel.is_prerelease() { "$stable.${channel.as_str()}" } else { stable.clone() }
+}
+
+/// Release asset stem for a macOS app archive: the words of the display name joined with `-`,
+/// such as `Subspace` or `Subspace-Nightly` for `Subspace (Nightly)`. It has no spaces or
+/// parentheses.
+pub fn asset_stem(display_name: str) -> str {
+    let bytes: [u8] = display_name
+    let words: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..=bytes.len() {
+        if i < bytes.len() && std.text.is_ascii_alnum(bytes[i]) { continue }
+        if i > start { words.push(display_name[start..i].clone()) }
+        start = i + 1
+    }
+    std.text.join(words, "-")
+}

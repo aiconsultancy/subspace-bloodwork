@@ -1,0 +1,30 @@
+namespace product
+
+test "product manifests match their validated descriptors" {
+    provide { Naming.Live(.Stable) } {
+        let descriptor = product.fixture.descriptor(.Stable)
+        let text = std.json.encode(descriptor.metadata("1.1.0")?)
+        let metadata = std.json.Value.parse(text)?
+        assert metadata.get("binary_name")?.as_str() == .Some(descriptor.binary_name.clone())
+        assert metadata.get("display_name")?.as_str() == .Some(descriptor.display_name.clone())
+        assert metadata.get("boards")?.len() == descriptor.boards.len()
+        assert metadata.get("default_theme")?.as_str() == descriptor.default_theme
+        assert metadata.get("version")?.as_str() == .Some("1.1.0")
+        assert metadata.get("subspace_version")?.as_str() == .Some(SUBSPACE_VERSION)
+        assert metadata.get("channel")?.as_str() == .Some("stable")
+        assert metadata.get("asset_stem")?.as_str() == .Some("Subspace")
+    }
+}
+
+test "a type build names its bundle and archive after the type" {
+    let cases: [(Channel, str); 2] = [(.Nightly, "Subspace-Nightly"), (.Beta, "Subspace-Beta")]
+    for case in cases {
+        provide { Naming.Live(case.0) } {
+            let descriptor = product.fixture.descriptor(case.0)
+            let metadata = descriptor.metadata("1.0.0")?
+            assert metadata.asset_stem == case.1
+            assert metadata.display_name == descriptor.display_name
+            assert metadata.bundle_id == descriptor.bundle_id
+        }
+    }
+}

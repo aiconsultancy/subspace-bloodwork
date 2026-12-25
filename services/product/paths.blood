@@ -1,0 +1,46 @@
+/// Product and board configuration path calculation. These functions create no directories.
+namespace product
+
+/// Cross-platform and native product configuration roots.
+@derive(Eq, Show)
+pub struct ConfigRoots {
+    pub cross_platform: std.path.OsPath
+    pub native: Option<std.path.OsPath>
+}
+
+/// Product roots in discovery order, skipping a native root that matches the cross-platform root.
+pub fn ConfigRoots.in_order(roots: ConfigRoots) -> Vec<std.path.OsPath> {
+    let paths: Vec<std.path.OsPath> = [roots.cross_platform.clone()]
+    if roots.native is .Some(native) && native != roots.cross_platform { paths.push(native.clone()) }
+    paths
+}
+
+/// Product configuration roots for `binary` on `env`. Searching does not create these directories.
+pub fn PlatformEnv.config_roots(env: PlatformEnv, binary: str) -> ConfigRoots {
+    let home_config = env.home.join_str(".config").join_str(binary)
+    match env.os {
+        .Linux => ConfigRoots {
+            cross_platform: match env.xdg_config_home {
+                .Some(dir) => dir.join_str(binary),
+                .None => home_config,
+            },
+            native: .None,
+        },
+        .Macos => ConfigRoots {
+            cross_platform: home_config,
+            native: .Some(env.home.join_str("Library").join_str("Application Support").join_str(binary)),
+        },
+        .Windows => ConfigRoots {
+            cross_platform: home_config,
+            native: match env.app_data {
+                .Some(dir) => .Some(dir.join_str(binary)),
+                .None => .None,
+            },
+        },
+    }
+}
+
+/// `<product-root>/<board-id>/` for a generic board directory.
+pub fn board_root(product_root: std.path.OsPath, board_id: str) -> std.path.OsPath {
+    product_root.join_str(board_id)
+}

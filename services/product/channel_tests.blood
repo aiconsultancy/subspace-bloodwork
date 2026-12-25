@@ -1,0 +1,60 @@
+namespace product
+
+test "build values parse to channels and anything else is rejected" {
+    assert Channel.parse(.None) == .Some(.Stable)
+    assert Channel.parse(.Some("")) == .Some(.Stable)
+    assert Channel.parse(.Some("stable")) == .Some(.Stable)
+    assert Channel.parse(.Some("nightly")) == .Some(.Nightly)
+    assert Channel.parse(.Some("alpha")) == .Some(.Alpha)
+    assert Channel.parse(.Some("beta")) == .Some(.Beta)
+    let invalid: [str; 5] = ["Nightly", "rc", " beta", "stable ", "dev"]
+    for value in invalid { assert Channel.parse(.Some(value.clone())) == .None }
+}
+
+test "every channel round trips through its name" {
+    for channel in Channel.ALL {
+        assert Channel.parse(.Some(channel.as_str())) == .Some(channel)
+        assert channel.is_prerelease() == (channel != .Stable)
+    }
+}
+
+test "stable names are unchanged" {
+    let stable = Channel.Stable
+    assert stable.name("subspace") == "subspace"
+    assert stable.display_name("Subspace") == "Subspace"
+    assert stable.bundle_id("com.example.subspace") == "com.example.subspace"
+    assert asset_stem(stable.display_name("Subspace")) == "Subspace"
+}
+
+test "each type names follow the channel contract" {
+    let cases: [(Channel, str); 3] = [(.Nightly, "Nightly"), (.Alpha, "Alpha"), (.Beta, "Beta")]
+    for case in cases {
+        let channel = case.0
+        let title = case.1
+        let kind = channel.as_str()
+        assert channel.name("subspace") == "subspace-$kind"
+        assert channel.display_name("Subspace") == "Subspace ($title)"
+        assert channel.bundle_id("com.example.subspace") == "com.example.subspace.$kind"
+        assert asset_stem(channel.display_name("Subspace")) == "Subspace-$title"
+    }
+}
+
+test "the current channel is the build value" {
+    for channel in Channel.ALL {
+        provide { Naming.Live(channel) } { assert Naming.channel() == channel }
+    }
+}
+
+test "the first channel stays, whether a call or a read fixed it" {
+    provide { Naming.Live(.Stable) } {
+        assert Naming.configure_channel(.Beta)
+        assert Naming.channel() == .Beta
+        assert !Naming.configure_channel(.Alpha)
+        assert Naming.configure_channel(.Beta)
+    }
+    provide { Naming.Live(.Stable) } {
+        assert Naming.channel() == .Stable
+        assert !Naming.configure_channel(.Beta)
+        assert Naming.channel() == .Stable
+    }
+}

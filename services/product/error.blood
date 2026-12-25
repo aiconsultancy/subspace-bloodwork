@@ -1,0 +1,60 @@
+/// Validation errors. Messages never include credentials or file contents.
+namespace product
+
+/// A product, board or alias failure. `name` is the identity that failed.
+@derive(Eq)
+pub enum Error {
+    UnsafeIdentity { name: str }
+    UnsafeBundleId { name: str }
+    UnsafeDisplayName { name: str }
+    UnsafeReleaseRepository { name: str }
+    UnsafeUpdateSource { name: str }
+    UpdateRepositoryMismatch { repository: str, release_repository: str }
+    UnsafeAssetPath { name: str }
+    DuplicateIdentity { name: str }
+    DuplicateAlias { name: str }
+    ReservedCommand { name: str }
+    FormerIdInUse { name: str }
+    DuplicateFormerId { name: str }
+    ReservedFormerId { name: str }
+    ReservedRenameTarget { name: str }
+    RootMountConflict
+    DuplicateBinary { name: str }
+    DuplicateBundle { name: str }
+    UnknownBoard { name: str }
+    UnknownTheme { name: str }
+    MissingHome { name: str }
+}
+
+impl std.Show for Error {
+    fn show(e: Self, mut s: str) {
+        match e {
+            .UnsafeIdentity(name) => s.push("unsafe identity '$name'"),
+            .UnsafeBundleId(name) => s.push("unsafe bundle identity '$name'"),
+            .UnsafeDisplayName(name) => s.push("unsafe display name '$name'"),
+            .UnsafeReleaseRepository(name) => s.push("unsafe release repository '$name'"),
+            .UnsafeUpdateSource(name) => s.push("unsafe update source value '$name'"),
+            .UpdateRepositoryMismatch { repository, release_repository } => {
+                s.push("update repository '$repository' does not match release repository '$release_repository'")
+            },
+            .UnsafeAssetPath(name) => s.push("unsafe asset path '$name'"),
+            .DuplicateIdentity(name) => s.push("duplicate identity '$name'"),
+            .DuplicateAlias(name) => s.push("duplicate command name '$name'"),
+            .ReservedCommand(name) => s.push("command name '$name' is reserved for the product"),
+            .FormerIdInUse(name) => s.push("former Space id '$name' is the id of a Space"),
+            .DuplicateFormerId(name) => s.push("duplicate former Space id '$name'"),
+            .ReservedFormerId(name) => {
+                s.push("former Space id '$name' is a name the Framework saves its own data under")
+            },
+            .ReservedRenameTarget(name) => {
+                s.push("Space '$name' cannot have former ids: the Framework saves its own data under that name")
+            },
+            .RootMountConflict => s.push("root command mount requires exactly one Space"),
+            .DuplicateBinary(name) => s.push("duplicate binary name '$name'"),
+            .DuplicateBundle(name) => s.push("duplicate bundle identity '$name'"),
+            .UnknownBoard(name) => s.push("unknown board '$name'"),
+            .UnknownTheme(name) => s.push("unknown theme '$name'"),
+            .MissingHome(name) => s.push("missing $name for the product directories"),
+        }
+    }
+}

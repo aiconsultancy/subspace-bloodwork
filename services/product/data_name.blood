@@ -1,0 +1,120 @@
+/// The app's data directory name: one per process, so every config, state, cache and log path
+/// uses the same directory name, as do the Keychain service `<data name>.github` and any service
+/// an app derives from it.
+namespace product
+
+/// The data directory name of a process that reads a path before naming one.
+pub const DEFAULT_DATA_NAME: str = "subspace"
+
+/// Why [[Naming.configure_data_name]] did not set the name.
+@derive(Eq)
+pub enum DataNameError {
+    /// The name is not an identity: ASCII letters, digits, `-` and `_`, starting with a letter or
+    /// digit.
+    Invalid { error: Error }
+    /// An earlier call chose another name, which stays.
+    Configured { name: str }
+    /// A data path was read before the app named its data directory, so the process already uses
+    /// the default name.
+    Resolved { name: str }
+}
+
+impl std.Show for DataNameError {
+    fn show(e: Self, mut s: str) {
+        match e {
+            .Invalid(error) => s.push("the data directory name is not valid: $error"),
+            .Configured(name) => s.push("the data directory is already named '$name'"),
+            .Resolved(name) => {
+                s.push("a data path was read under '$name' before the app named its data directory; ")
+                s.push("call configure_data_name before anything reads a path")
+            },
+        }
+    }
+}
+
+/// The name in use, and whether the app chose it. `configured` is false while only a read has
+/// fixed [[DEFAULT_DATA_NAME]]; naming that same name sets it.
+priv struct DataName {
+    name: str
+    configured: bool
+}
+
+priv fn DataName.settle(mut current: DataName, requested: str) fails { DataNameError } {
+    if current.name == requested {
+        current.configured = true
+    } else if current.configured {
+        fail .Configured(current.name.clone())
+    } else {
+        fail .Resolved(current.name.clone())
+    }
+}
+
+/// The two names a process fixes once. The first write or read of each decides it.
+priv struct Names {
+    build: Channel
+    channel: Option<Channel> = .None
+    data: Option<DataName> = .None
+}
+
+priv fn Names.start(build: Channel) -> Shared<Mutex<Names>> { Shared.new_mutex<Names>(Names { build }) }
+
+priv fn Names.fix_channel(mut names: Names, wanted: Channel) -> Channel {
+    let current = names.channel ?? wanted
+    names.channel = .Some(current)
+    current
+}
+
+/// The release channel and data directory name of this process. Provide [[Naming.Live]] once, in
+/// `main`; a test provides its own, so tests never share these choices.
+pub shareable service Naming {
+    /// The channel the app configured, else the one this binary was built for. The first read
+    /// fixes it for the rest of the process.
+    fn channel() -> Channel
+    /// Sets the channel [[Naming.channel]] returns. Call it before anything reads the channel or
+    /// a data path. Returns whether the channel is now `channel`: false when an earlier call or
+    /// an earlier read fixed another one, which stays.
+    fn configure_channel(channel: Channel) -> bool
+    /// The stable data directory name. The first read without a configured name fixes
+    /// [[DEFAULT_DATA_NAME]] for the rest of the process.
+    fn data_name() -> str
+    /// Names the stable data directory, such as `example-app`; a pre-release channel adds its
+    /// type. Call it before anything reads a data path. The first name stays: naming the name
+    /// already in use succeeds, even after a read fixed [[DEFAULT_DATA_NAME]], and counts as the
+    /// app's choice from then on; naming another is an error that changes nothing.
+    fn configure_data_name(name: str) fails { DataNameError }
+}
+
+/// The process's names, starting from the channel the binary was built for.
+pub layer Naming.Live(build: Channel): Naming {
+    let names: Shared<Mutex<Names>> = Names.start(build)
+
+    fn channel() -> Channel {
+        names.with_mutex { mut n => n.fix_channel(n.build) }
+    }
+    fn configure_channel(channel: Channel) -> bool {
+        names.with_mutex { mut n => n.fix_channel(channel) == channel }
+    }
+    fn data_name() -> str {
+        names.with_mutex { mut n =>
+            if n.data is .None { n.data = .Some(DataName { name: DEFAULT_DATA_NAME, configured: false }) }
+            match n.data { .Some(data) => data.name.clone(), .None => DEFAULT_DATA_NAME }
+        }
+    }
+    fn configure_data_name(name: str) fails { DataNameError } {
+        let id = try { Identity.parse(name)? } catch { e => fail .Invalid(e) }
+        names.with_mutex { mut n =>
+            let data = std.mem.take(mut n.data) ?? DataName { name: id.as_str().to_owned(), configured: true }
+            let settled = try data.settle(id.as_str())
+            n.data = .Some(data)
+            settled?
+        }
+    }
+}
+
+/// The data directory name of this process's channel: the app's [[Naming.data_name]] on stable,
+/// `<name>-<type>` for a pre-release type. Every config, state, cache and log path uses it as its
+/// directory name in the platform's config or state directory, and the Keychain service
+/// `<data name>.github`, and any an app derives from it, are named after it.
+pub fn data_directory_name() -> str needs { Naming } {
+    Naming.channel().name(Naming.data_name())
+}
