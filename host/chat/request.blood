@@ -25,8 +25,9 @@ pub enum LineKind {
 pub enum Piece {
     /// `label` and `note` are words of the app. `about` is text of the agent, such as a path.
     Head { label: str, about: str, note: str }
-    /// One value. `note` says in the words of the app what the text does not show.
-    Value { depth: u64, name: str, note: str, text: str }
+    /// One value. `note` says in the words of the app what the text does not show. An argument has a name; a later piece
+    /// of it has an empty one, so that its text stays in the column of the values.
+    Value { depth: u64, name: Option<str>, note: str, text: str }
     /// Lines of a file, before or after the change.
     Lines { kind: LineKind, note: str, text: str }
     /// Unchanged lines that show after a press. `at` tells them apart from the others of the request.
@@ -36,7 +37,7 @@ pub enum Piece {
 /// Every text of `request`, in the order in which the engine sent it.
 pub fn request_pieces(request: agent.ApprovalRequest) -> Vec<Piece> {
     let out: Vec<Piece> = []
-    push_text(mut out, 0, "", "", request.summary)
+    push_text(mut out, 0, .None, "", request.summary)
     for part in request.parts {
         match part {
             .Arguments { json } => {
@@ -46,11 +47,11 @@ pub fn request_pieces(request: agent.ApprovalRequest) -> Vec<Piece> {
             .Change { path, before, after } => push_change(mut out, path, before, after, request.is_masked)
             .Text { text } => {
                 out.push(head("Text"))
-                push_text(mut out, 0, "", "", text)
+                push_text(mut out, 0, .None, "", text)
             }
             .Places { paths } => {
                 out.push(head("Files and places"))
-                for path in paths { push_text(mut out, 0, "", "", path) }
+                for path in paths { push_text(mut out, 0, .None, "", path) }
             }
             .Other { json } => {
                 out.push(head("Other content"))
@@ -61,7 +62,7 @@ pub fn request_pieces(request: agent.ApprovalRequest) -> Vec<Piece> {
     for option in request.options {
         if short_name(option.name) is .None {
             out.push(head("An answer that the agent offers"))
-            push_text(mut out, 0, "", "", option.name)
+            push_text(mut out, 0, .None, "", option.name)
         }
     }
     out
@@ -87,23 +88,23 @@ priv fn exact_line(line: str) -> str {
 priv fn push_json(mut out: Vec<Piece>, json: str) {
     let parsed: Option<std.json.Value> = try std.json.Value.parse(json)
     // Text that this does not read back in the same form shows as it came. A cut text is such a text.
-    if parsed is .Some(value) && value.encode() == json { push_value(mut out, 0, "", value) } else { push_text(mut out, 0, "", "", json) }
+    if parsed is .Some(value) && value.encode() == json { push_value(mut out, 0, .None, value) } else { push_text(mut out, 0, .None, "", json) }
 }
 
 /// The outermost object or list needs no line of its own.
-priv fn push_value(mut out: Vec<Piece>, depth: u64, name: str, value: std.json.Value) {
-    let is_root = depth == 0 && name == ""
+priv fn push_value(mut out: Vec<Piece>, depth: u64, name: Option<str>, value: std.json.Value) {
+    let is_root = name is .None
     let inner = if is_root { 0 } else { depth + 1 }
     match value {
         .Object { keys, values } => {
             let count = keys.len()
             if !is_root || count == 0 { out.push(.Value { depth, name: name.clone(), note: counted(count, "field", "no fields"), text: "" }) }
-            for i in 0..count { push_value(mut out, inner, shown_key(keys.get(i)), values.get(i)) }
+            for i in 0..count { push_value(mut out, inner, .Some(shown_key(keys.get(i))), values.get(i)) }
         }
         .List { items } => {
             let count = items.len()
             if !is_root || count == 0 { out.push(.Value { depth, name: name.clone(), note: "list, ${counted(count, "item", "empty")}", text: "" }) }
-            for i in 0..count { push_value(mut out, inner, "${i + 1}.", items.get(i)) }
+            for i in 0..count { push_value(mut out, inner, .Some("${i + 1}."), items.get(i)) }
         }
         .Str { value: text } => push_text(mut out, depth, name, text_note(text), text)
         .Null | .Bool { .. } | .Number { .. } => out.push(.Value { depth, name: name.clone(), note: "", text: value.encode() })
@@ -125,11 +126,12 @@ priv fn text_note(text: str) -> str {
 }
 
 /// `text` in pieces, so that the window draws only those near it.
-priv fn push_text(mut out: Vec<Piece>, depth: u64, name: str, note: str, text: str) {
+priv fn push_text(mut out: Vec<Piece>, depth: u64, name: Option<str>, note: str, text: str) {
+    let later: Option<str> = if name is .Some(_) { .Some("") } else { .None }
     let first = true
     for (shown, joins) in split_text(text) {
         let said = if first { note.clone() } else if joins { "the same line" } else { "" }
-        out.push(.Value { depth, name: if first { name.clone() } else { "" }, note: said, text: shown.clone() })
+        out.push(.Value { depth, name: if first { name.clone() } else { later.clone() }, note: said, text: shown.clone() })
         first = false
     }
 }

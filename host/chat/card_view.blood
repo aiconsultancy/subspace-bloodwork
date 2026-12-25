@@ -82,7 +82,7 @@ priv fn piece_view(p: Panel, card: Card, piece: Piece, t: dashboard.Tokens, mut 
             if about != "" { mono(mut v, "about", about, t.fg_strong, t) }
         }
         .Value { depth, name, note, text } => v.row("value", ui.Box { gap: 8.0 }) { mut v =>
-            if name != "" || depth > 0 {
+            if name is .Some(name) {
                 v.col("name", ui.Box { w: .Fixed { pt: NAME_W }, pad: ui.Insets { left: std.num.min(depth, DEEP).to_f32() * INDENT, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v => if name != "" { mono(mut v, "text", name, t.muted, t) } }
             }
             v.col("said", ui.Box { gap: 2.0 }) { mut v =>

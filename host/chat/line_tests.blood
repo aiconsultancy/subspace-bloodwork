@@ -116,12 +116,15 @@ priv fn install(home: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.set_file_mode(fd, 0o700)?
 }
 
-/// Whether the window hears of something within ten seconds.
-priv fn hears(line: Line) -> bool needs { std.sys.Poll } fails { std.sys.IoError } {
+priv const SOON: u64 = 10_000_000_000
+priv const QUIET: u64 = 100_000_000
+
+/// Whether the window hears of something in this time.
+priv fn hears(line: Line, timeout_ns: u64) -> bool needs { std.sys.Poll } fails { std.sys.IoError } {
     let poller = std.sys.Poll.open()?
     std.sys.Poll.register(mut poller, line.news(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
     let events: Vec<std.sys.PollEvent> = []
-    let count = std.sys.Poll.wait(mut poller, mut events, .Some(10_000_000_000))?
+    let count = std.sys.Poll.wait(mut poller, mut events, .Some(timeout_ns))?
     std.sys.Poll.close(mut poller)?
     count > 0
 }
@@ -135,7 +138,7 @@ priv fn until(line: Line, mut p: Panel, done: Panel -> bool) -> bool needs { std
         for m in msgs { p.tell(m.clone()) }
         if done(p) { return true }
         if !msgs.is_empty() || !p.requests.is_empty() { continue }
-        let heard: Option<bool> = try hears(line)
+        let heard: Option<bool> = try hears(line, SOON)
         if heard != .Some(true) { return false }
     }
 }
@@ -179,6 +182,27 @@ test "a window that closes with an open request does not allow it, and ends the 
         }?
         assert TestAgent.live() == 0
         for answer in TestAgent.answers() { assert !answer.contains("\"yes\"") }
+    }
+}
+
+test "the bell is quiet when the panel has all events" {
+    provide { TestHost, product.Naming.Live(.Stable), std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        install(dir.path())?
+        let setup = test_setup(dir.path())
+        with_line(setup) { line =>
+            // An open request: the agent waits, so no event comes.
+            let p = asked(line, setup.config)
+            let scene = ui.Scene.open<Msg>(16, 100.0, 100.0)
+            let heard: Option<bool> = .Some(true)
+            for _ in 0..50 {
+                if heard != .Some(true) { break }
+                for m in line.attend(mut p, scene) { p.tell(m.clone()) }
+                heard = try hears(line, QUIET)
+            }
+            assert heard == .Some(false)
+        }?
     }
 }
 
