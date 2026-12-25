@@ -1,0 +1,86 @@
+namespace web
+
+priv fn assert_blocked(addresses: [str]) needs { std.test.Asserts } fails { std.Malformed } {
+    for address in addresses {
+        std.test.assert_eq(address, is_blocked(std.sys.IpAddr.parse(address)?), true)
+    }
+}
+
+priv fn assert_public(addresses: [str]) needs { std.test.Asserts } fails { std.Malformed } {
+    for address in addresses {
+        std.test.assert_eq(address, is_blocked(std.sys.IpAddr.parse(address)?), false)
+    }
+}
+
+test "this network and broadcast addresses are refused" {
+    assert_blocked(["0.0.0.0", "0.255.255.255", "255.255.255.255", "240.0.0.1"])?
+}
+
+test "private and loopback ipv4 ranges are refused" {
+    assert_blocked(["10.255.255.255", "127.255.255.254", "172.31.255.255", "192.168.255.255"])?
+    assert_public(["9.255.255.255", "11.0.0.0", "172.15.255.255", "172.32.0.0"])?
+}
+
+test "carrier grade nat addresses are refused" {
+    assert_blocked(["100.64.0.0", "100.127.255.255"])?
+    assert_public(["100.63.255.255", "100.128.0.0"])?
+}
+
+test "link local addresses are refused" {
+    assert_blocked(["169.254.169.254", "fe80::1", "febf:ffff::1", "fec0::1"])?
+}
+
+test "multicast addresses are refused" {
+    assert_blocked(["224.0.0.1", "239.255.255.255", "ff00::1", "ff0e::1"])?
+}
+
+test "documentation benchmarking and protocol ranges are refused" {
+    assert_blocked([
+        "192.0.0.8", "192.0.2.1", "192.88.99.1", "198.18.0.1", "198.19.255.255", "198.51.100.1",
+        "203.0.113.1", "2001:db8::1", "3fff::1", "2001:2::1", "2001:20::1", "100::1", "5f00::1",
+    ])?
+}
+
+test "ipv4 mapped addresses are refused even when the ipv4 address is public" {
+    assert_blocked(["::ffff:127.0.0.1", "::ffff:169.254.169.254", "::ffff:93.184.216.34", "::ffff:0:10.0.0.1"])?
+}
+
+test "ipv4 compatible addresses are refused" {
+    assert_blocked(["::127.0.0.1", "::10.0.0.1", "::93.184.216.34"])?
+}
+
+test "nat64 addresses are refused" {
+    assert_blocked(["64:ff9b::127.0.0.1", "64:ff9b::93.184.216.34", "64:ff9b:1::1"])?
+}
+
+test "six to four addresses are refused" {
+    assert_blocked(["2002:7f00:1::1", "2002:a9fe:a9fe::1", "2002:5db8:d822::1"])?
+}
+
+test "teredo addresses are refused" {
+    assert_blocked(["2001::1", "2001:0:4136:e378:8000:63bf:3fff:fdd2"])?
+}
+
+test "unique local addresses are refused" {
+    assert_blocked(["fc00::1", "fd00:ec2::254", "fdff:ffff::1"])?
+}
+
+test "global unicast addresses pass" {
+    assert_public(["93.184.216.34", "8.8.8.8", "2606:2800:220:1:248:1893:25c8:1946", "2001:4860:4860::8888", "2001:200::1"])?
+}
+
+test "an empty answer is not public" {
+    let none: Vec<std.sys.IpAddr> = []
+    assert !addresses_are_public(none.view_of())
+}
+
+test "numeric spellings of loopback are refused as urls" {
+    let allowed: Vec<str> = ["127.0.0.1", "[::1]", "[::ffff:7f00:1]"]
+    let spellings: Vec<str> = [
+        "https://127.0.0.1/", "https://2130706433/", "https://0x7f.1/", "https://0177.0.0.1/",
+        "https://127.0.0.%31/", "https://[::1]/", "https://[0:0::ffff:127.0.0.1]/",
+    ]
+    for url in spellings {
+        std.test.assert_eq(url, try validate_url(url, allowed.view_of()), .Err(Error.NonPublicAddress))
+    }
+}

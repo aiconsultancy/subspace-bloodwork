@@ -1,0 +1,137 @@
+namespace web
+
+/// Which hosts may be read, and which may be read without asking. An entry is a host name, or
+/// `*.base` for exactly one label in front of `base`. An empty list allows nothing.
+@derive(std.Eq, std.Show)
+pub struct Policy {
+    pub allowed_hosts: Vec<str> = [],
+    pub silent_hosts: Vec<str> = [],
+}
+
+pub fn Policy.allows_silently(policy: Policy, url: str) -> bool {
+    try {
+        let parsed = std.url.parse(url)?
+        parsed.host != "" && host_allowed(parsed.host, policy.silent_hosts)
+    } catch {
+        std.Malformed { .. } => false,
+    }
+}
+
+pub fn host_allowed(host: str, entries: [str]) -> bool {
+    let wanted = std.text.ascii_lower_str(host)
+    for entry in entries {
+        let pattern = std.text.ascii_lower_str(entry)
+        if pattern.starts_with("*.") {
+            let suffix = pattern[1..pattern.len()].clone()
+            if wanted.ends_with(suffix) {
+                let label = wanted[0..wanted.len() - suffix.len()].clone()
+                if label != "" && !label.contains(".") { return true }
+            }
+        } else if wanted == pattern {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether `ip` must not be reached. IPv4 refuses the special-purpose ranges of RFC 6890. IPv6 is
+/// an allow list: only global unicast (`2000::/3`) passes, so loopback, unique local, link and site
+/// local, multicast, IPv4-mapped, IPv4-compatible and NAT64 addresses are all refused by default.
+/// Inside `2000::/3`, IETF assignments (`2001::/23`, which holds Teredo), documentation
+/// (`2001:db8::/32`, `3fff::/20`) and 6to4 (`2002::/16`) are refused too.
+pub fn is_blocked(ip: std.sys.IpAddr) -> bool {
+    match ip {
+        .V4(v4) => blocked_v4(v4.octets()),
+        .V6(v6) => blocked_v6(v6.hi),
+    }
+}
+
+/// False for an empty list.
+pub fn addresses_are_public(addresses: [std.sys.IpAddr]) -> bool {
+    !addresses.is_empty() && addresses.all { a => !is_blocked(a) }
+}
+
+priv fn blocked_v4(o: [u8; 4]) -> bool {
+    o[0] == 0
+        || o[0] == 10
+        || (o[0] == 100 && o[1] >= 64 && o[1] <= 127)
+        || o[0] == 127
+        || (o[0] == 169 && o[1] == 254)
+        || (o[0] == 172 && o[1] >= 16 && o[1] <= 31)
+        || (o[0] == 192 && o[1] == 0 && (o[2] == 0 || o[2] == 2))
+        || (o[0] == 192 && o[1] == 88 && o[2] == 99)
+        || (o[0] == 192 && o[1] == 168)
+        || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
+        || (o[0] == 198 && o[1] == 51 && o[2] == 100)
+        || (o[0] == 203 && o[1] == 0 && o[2] == 113)
+        || o[0] >= 224
+}
+
+priv fn blocked_v6(hi: u64) -> bool {
+    (hi >> 61) != 1
+        || (hi >> 41) == 0x10_0080
+        || (hi >> 32) == 0x2001_0db8
+        || (hi >> 48) == 0x2002
+        || (hi >> 44) == 0x3fff0
+}
+
+/// Parses `value` and applies every rule that needs no DNS. Fails closed.
+pub fn validate_url(value: str, allowed_hosts: [str]) -> std.url.Url fails { Error } {
+    let url = try { std.url.parse(value)? } catch {
+        std.Malformed { .. } => fail Error.InvalidUrl,
+    }
+    if url.scheme != "https" { fail Error.NotHttps }
+    if url.userinfo != "" { fail Error.UserInfo }
+    if url.host == "" { fail Error.NoHost }
+    if !host_allowed(url.host, allowed_hosts) {
+        fail Error.HostNotAllowed { host: url.host.clone() }
+    }
+    if literal_address(url.host) is .Some(ip) && is_blocked(ip) {
+        fail Error.NonPublicAddress
+    }
+    url
+}
+
+priv fn unbracket(host: str) -> str {
+    if host.len() > 2 && host.starts_with("[") && host.ends_with("]") {
+        host[1..host.len() - 1].clone()
+    } else {
+        host.clone()
+    }
+}
+
+priv fn literal_address(host: str) -> Option<std.sys.IpAddr> {
+    try { .Some(std.sys.IpAddr.parse(unbracket(host))?) } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+/// The only resolver the transport sees. It resolves once, refuses the whole answer when any
+/// address is not public, and the transport dials exactly the addresses returned here, so a second
+/// DNS answer cannot redirect a connection. It checks the allow list again, on the host the
+/// transport itself parsed.
+pub layer PublicLookup(allowed_hosts: Vec<str>): http.HostLookup needs { std.sys.Dns } {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        if !host_allowed(host, allowed_hosts) {
+            fail http.FetchError.NoAddress { host: host.clone() }
+        }
+        let addresses: Vec<str> = if literal_address(host) is .Some(_) {
+            let literal: Vec<str> = [unbracket(host)]
+            literal
+        } else {
+            try { std.sys.Dns.resolve(host)? } catch {
+                _ => fail http.FetchError.NoAddress { host: host.clone() },
+            }
+        }
+        if addresses.is_empty() { fail http.FetchError.NoAddress { host: host.clone() } }
+        for address in addresses {
+            let public = try { !is_blocked(std.sys.IpAddr.parse(address)?) } catch {
+                std.Malformed { .. } => false,
+            }
+            if !public {
+                fail http.FetchError.PrivateAddress { host: host.clone(), addr: address.clone() }
+            }
+        }
+        addresses
+    }
+}

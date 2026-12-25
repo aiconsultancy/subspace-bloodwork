@@ -1,0 +1,21 @@
+namespace web
+
+/// A token bucket of 10 reads that refills one read every 6 seconds. Blood has no process global,
+/// so the caller makes one per process and passes it to every [[Client.read]]; each
+/// [[Client]] holds a second one of its own.
+// greybeard: nothing forces one `Limit` per process, and a threaded caller must lock it.
+pub struct Limit {
+    priv limiter: ratelimit.Limiter,
+}
+
+pub fn Limit.new() -> Limit {
+    Limit {
+        limiter: ratelimit.Limiter.new(ratelimit.Config { rate: ratelimit.Rate.per_minute(10), burst: 10 }),
+    }
+}
+
+priv fn take_read(mut process: Limit, mut session: Limit, now_ns: u64) fails { Error } {
+    if !process.limiter.allow(now_ns) || !session.limiter.allow(now_ns) {
+        fail Error.RateLimited
+    }
+}
