@@ -43,18 +43,26 @@ priv layer FixtureTools: agent_tools.Tools needs { agent_tools.Tools, agent_tool
     }
 }
 
+/// Takes the words that follow `mcp` in an app. `MCP_FIXTURE_LIMIT` replaces the limit of HTTP requests in a
+/// minute, for a load test.
 pub fn main() -> u8 {
     provide {
         std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp_server.CallWatch.Live, agent_tools.Approval.Unattended,
         agent_tools.WebReader.Denied, mcp_server.SearchTools.None, agent_tools.Tools.None, FixtureTools,
     } {
-        let boards: [mcp_server.Board; 1] = [mcp_server.Board { id: "fixture", title: "Fixture", description: "Made-up notes", help: "# Fixture" }]
-        let catalog = mcp_server.GroupedCatalog.build(boards, [], core.config.McpSettings.new()) catch { error => return failed("$error") }
-        let identity = mcp_server.Identity { name: "fixture", title: "Fixture", version: "1.0.0" }
-        let server = mcp_server.ToolServer.new(catalog.served_catalog(), identity)
-        defer server.close()
-        mcp_server.serve_stdio(server) catch { error => return failed("$error") }
-        0
+        let app = product.fixture.product(.Stable) catch { error => return failed("$error") }
+        let command = mcp_server.McpCommand {
+            app,
+            version: "1.0.0",
+            boards: [mcp_server.Board { id: "fixture", title: "Fixture", description: "Made-up notes", help: "# Fixture" }],
+            settings: core.config.McpSettings.new(),
+            config_dir: "/missing",
+        }
+        let limit: Option<u64> = try std.num.parse_u64(std.sys.Env.var("MCP_FIXTURE_LIMIT") ?? "")
+        if limit is .Some(raised) { command.request_limit = raised }
+        let args: Vec<str> = []
+        while std.sys.Env.arg(args.len()) is .Some(word) { args.push(word) }
+        mcp_server.run_command(command, args.view_of())
     }
 }
 

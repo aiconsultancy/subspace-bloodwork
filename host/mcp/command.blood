@@ -1,0 +1,70 @@
+/// The command `<binary> mcp [options]`. It runs before the user interface and needs no sign-in.
+namespace mcp_server
+
+/// What the app gives to [[run_command]].
+pub struct McpCommand {
+    pub app: product.Product
+    /// The version of the app.
+    pub version: str
+    pub boards: Vec<Board>
+    pub settings: core.config.McpSettings
+    /// The folder of the config file, which also holds the token of Settings.
+    pub config_dir: str
+    /// The most HTTP requests in a minute. Only a load test needs another value.
+    pub request_limit: u64 = RATE_LIMIT
+}
+
+/// Runs the command with the words after `mcp`, and answers with the exit code: 2 for wrong options, 1 for a
+/// failure while it serves.
+pub fn run_command(command: McpCommand, args: [str]) -> u8
+    needs { ServerHost, HttpHost, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Signals } {
+    let binary = command.app.binary_name.as_str().to_owned()
+    let token = std.sys.Env.var(core.mcp_token.TOKEN_VARIABLE)
+    let parsed = parse_options(binary, args, token, command.settings, core.mcp_token.path(command.config_dir)) catch {
+        error => return failed("$error", 2),
+    }
+    let options = match parsed {
+        .Help { page } => {
+            std.sys.Stdio.write_out(page) catch { error => return failed("Cannot print the help: ${error.kind.message()}", 1) }
+            return 0
+        },
+        .Serve { options } => options.clone(),
+    }
+    if options.transport is .Attach { attach } {
+        serve_attached(attach) catch { error => return failed("$error", 1) }
+        return 0
+    }
+    let catalog = GroupedCatalog.build(command.boards.view_of(), options.boards.view_of(), command.settings) catch { error => return failed("$error", 2) }
+    let server = ToolServer.new(catalog.served_catalog(), Identity.of(command.app, command.version))
+    defer server.close()
+    match options.transport {
+        .Http { options: listen } => serve_until_interrupt(server, HttpOptions { request_limit: command.request_limit, ..listen.clone() }),
+        _ => {
+            serve_stdio(server) catch { error => return failed("$error", 1) }
+            0
+        },
+    }
+}
+
+/// Until Ctrl+C. Standard output stays empty, as in the other modes.
+priv fn serve_until_interrupt(server: ToolServer, options: HttpOptions) -> u8
+    needs { ServerHost, HttpHost, std.sys.Stdio, std.sys.Signals } {
+    let signals = std.sys.Signals.open([.Int, .Term]) catch { error => return failed("Cannot watch for Ctrl+C: ${error.kind.message()}", 1) }
+    let code = match try HttpServer.bind(options) {
+        .Ok(listening) => {
+            let authentication = if options.token is .Some(_) { "bearer token required" } else { "no authentication" }
+            std.sys.Stdio.eprintln("Serving MCP on http://${listening.address().text()}$ENDPOINT ($authentication). Press Ctrl+C to stop.")
+            let failure = serve_http_on_signals(server, listening, signals)
+            listening.close()
+            match failure { .Some(reason) => failed("MCP over HTTP failed: $reason", 1), .None => 0 }
+        },
+        .Err(error) => failed("$error", 1),
+    }
+    std.sys.Signals.close(move signals) catch { error => return failed("Cannot stop watching for Ctrl+C: ${error.kind.message()}", 1) }
+    code
+}
+
+priv fn failed(message: str, code: u8) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(message)
+    code
+}

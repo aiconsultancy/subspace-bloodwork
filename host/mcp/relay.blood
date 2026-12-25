@@ -1,0 +1,302 @@
+/// `mcp --attach <URL>`: MCP over standard input and output for an agent that cannot speak HTTP, relayed to
+/// the endpoint of one chat in the running app. Every tool runs, and asks, in the app.
+///
+/// Each message goes to the app as it is, so the agent sees the app's own answers and progress.
+namespace mcp_server
+
+/// The most requests that wait for the app at the same time.
+priv const MAX_RELAYED: u64 = 64
+/// The app sends a comment every 15 seconds while a tool runs.
+priv const RELAY_TIMEOUT: http.ClientTimeout = http.ClientTimeout { connect_ms: 5_000, headers_ms: 30_000, total_ms: 0, idle_ms: 60_000 }
+
+/// Why the relay cannot run. It does not show the token.
+@derive(Eq)
+pub struct RelayError {
+    pub message: str
+}
+
+impl std.Show for RelayError {
+    fn show(e: Self, mut out: str) { out.push(e.message) }
+}
+
+/// Where `url` leads, when it is an endpoint on this computer. The token must not leave it, so a name in front
+/// of an `@`, another host and a missing port are refused.
+priv fn endpoint_address(url: str) -> Option<std.sys.SocketAddr> {
+    let scheme = "http://"
+    if !url.starts_with(scheme) { return .None }
+    let rest = url[scheme.len()..].clone()
+    let slash = rest.find("/") ?? return .None
+    let path: [u8] = rest[slash..]
+    if !path.all({ b => b > ' ' && b < 127 }) { return .None }
+    let authority = parse_authority(rest[0..slash]) ?? return .None
+    let port = authority.port ?? return .None
+    match authority.host {
+        "127.0.0.1" | "localhost" => .Some(std.sys.SocketAddr.localhost(port)),
+        "::1" => .Some(std.sys.SocketAddr.localhost_v6(port)),
+        _ => .None,
+    }
+}
+
+/// A request that waits for the app.
+priv struct Relayed {
+    id: std.json.Value
+    cancel: std.tasks.CancelSource
+}
+
+/// What the workers of a relay share.
+priv struct RelayState {
+    attach: Attach
+    address: std.sys.SocketAddr
+    waiting: std.sync.Mutex<Vec<Relayed>>
+    /// The revision that a legacy client agreed on.
+    revision: std.sync.Mutex<Option<str>>
+    /// Held for each line, so that two answers do not mix.
+    output: std.sync.Mutex<bool>
+}
+
+priv fn close_relay(move state: RelayState) {
+    let RelayState { waiting, revision, output, .. } = move state
+    Vec.drain_with(std.sync.Mutex.into_inner(move waiting)) { move left => close_relayed(move left) }
+    let _ = std.sync.Mutex.into_inner(move revision)
+    let _ = std.sync.Mutex.into_inner(move output)
+}
+
+priv fn close_relayed(move relayed: Relayed) {
+    let Relayed { cancel, .. } = move relayed
+    std.tasks.CancelSource.close(move cancel)
+}
+
+priv bundle RelayHost = { HttpHost, std.tasks.Tasks }
+
+/// Relays until standard input closes.
+pub fn serve_attached(attach: Attach) needs { RelayHost, std.sys.Stdio } fails { RelayError } {
+    let steps = std.sync.Channel.new<Step>(STEP_LIMIT)
+    let outcome = provide { StdioOutput } {
+        match endpoint_address(attach.url) {
+            .Some(address) => if probe(attach, address) is .Some(reason) {
+                Result<(), str>.Err(reason)
+            } else {
+                scope {
+                    let reader = fork { read_lines(steps) }
+                    relay_steps(attach, address, steps)
+                    reader.join_ok()
+                }
+                Result<(), str>.Ok(())
+            },
+            .None => Result<(), str>.Err("the address is not on this computer"),
+        }
+    }
+    std.sync.Channel.release(move steps)
+    if outcome is .Err(reason) { fail RelayError { message: "Cannot reach the app's chat tools at ${attach.url}: $reason" } }
+}
+
+/// Asks the app what it offers. Answers with the reason when it cannot be used.
+priv fn probe(attach: Attach, address: std.sys.SocketAddr) -> Option<str> needs { RelayHost } {
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"server/discover\",\"params\":{\"_meta\":{\"$VERSION_KEY\":\"$HEADER_REVISION\",\"$CAPABILITIES_KEY\":{}}}}"
+    let cancel = std.tasks.CancelSource.new()
+    let answer = exchange(attach, address, json_or_null(body), body, .None, cancel, { _message => () })
+    cancel.close()
+    match answer {
+        .Complete => .None,
+        .Refused { status, text } => .Some("HTTP $status: $text"),
+        .Lost { reason } => .Some(reason),
+    }
+}
+
+/// How the app answered one message.
+@derive(Eq)
+priv enum RelayAnswer {
+    /// Its messages went out, or there is nothing to say.
+    Complete
+    Refused { status: u16, text: str }
+    Lost { reason: str }
+}
+
+priv fn json_or_null(text: str) -> std.json.Value { std.json.Value.parse(text) ?? std.json.Value.Null }
+
+/// The headers that say the same as `message`.
+priv fn relay_headers(message: std.json.Value, revision: Option<str>) -> Vec<(str, str)> {
+    let method = member(message, "method").as_str() ?? ""
+    let params = member(message, "params")
+    let own = member(member(params, "_meta"), VERSION_KEY).as_str()
+    let version: Option<str> = if own is .Some(_) { own } else if method == "initialize" { .None } else { revision.clone() }
+    let out: Vec<(str, str)> = [("Accept", "application/json, text/event-stream")]
+    let .Some(declared) = version else { return out }
+    out.push(("MCP-Protocol-Version", declared.clone()))
+    if declared < HEADER_REVISION { return out }
+    out.push(("Mcp-Method", method.clone()))
+    if named_target(method, params) is .Some(name) { out.push(("Mcp-Name", header_value(name))) }
+    out
+}
+
+/// `name` as a header can hold it.
+priv fn header_value(name: str) -> str {
+    let bytes: [u8] = name
+    let is_plain = !bytes.is_empty() && bytes.all({ b => b >= ' ' && b < 127 }) && bytes[0] != ' ' && bytes[bytes.len() - 1] != ' ' &&
+        !name.starts_with("=?base64?")
+    if is_plain { name.clone() } else { "=?base64?${std.enc.base64_str(bytes, .Standard)}?=" }
+}
+
+/// Sends one message to the app, and gives each message of the answer to `write`.
+priv fn exchange(
+    attach: Attach,
+    address: std.sys.SocketAddr,
+    message: std.json.Value,
+    body: str,
+    revision: Option<str>,
+    cancel: std.tasks.CancelSource,
+    write: str -> () from { write },
+) -> RelayAnswer needs { RelayHost } {
+    let request = http.ClientRequest.post(attach.url).with_json_body(body).with_timeout(RELAY_TIMEOUT)
+    let prepared = try {
+        for header in relay_headers(message, revision) { request = request.with_header(header.0, header.1)? }
+        request.with_bearer(attach.token.expose())?
+    } catch {
+        error => return .Lost { reason: "the request cannot be sent: $error" },
+    }
+    let dialed: Option<std.os.Fd> = try std.sys.Net.connect(address, .Some(std.os.Timespec { sec: 5, nsec: 0 }))
+    let .Some(socket) = move dialed else { return .Lost { reason: "nothing answers there" } }
+    provide { http.TlsNone } {
+        let config = http.StreamConfig { allow_http: true, allow_private_ips: true }
+        let token = cancel.token()
+        match try http.HttpStream.open_fd_with_cancel(move socket, prepared, config, token) {
+            .Ok(stream) => {
+                let answer = read_answer(mut stream, token, write)
+                http.HttpStream.close(move stream)
+                answer
+            },
+            .Err(_) => .Lost { reason: "the app ended the request" },
+        }
+    }
+}
+
+priv fn read_answer(mut stream: http.HttpStream, token: std.tasks.CancelToken, write: str -> () from { write }) -> RelayAnswer
+    needs { http.Tls, HttpHost, std.tasks.Tasks } {
+    if stream.status() == 202 { return .Complete }
+    let is_stream = (stream.header("content-type") ?? "").starts_with(EVENT_STREAM)
+    if stream.status() != 200 || !is_stream {
+        let text = (try stream.read_all_text_with_cancel(token)).ok() ?? ""
+        return .Refused { status: stream.status(), text }
+    }
+    let parser = http.SseParser.new()
+    loop {
+        match try stream.next_sse_with_cancel(mut parser, token) {
+            .Ok(.Some(event)) => if !event.data.is_empty() { write(event.data) },
+            .Ok(.None) => return .Complete,
+            .Err(_) => return .Lost { reason: "the app ended the request" },
+        }
+    }
+}
+
+/// One line of the agent for a worker.
+@derive(Eq)
+priv struct RelayJob {
+    text: str
+    message: std.json.Value
+}
+
+/// Relays each line until [[Step.End]], and then cancels what still runs.
+priv fn relay_steps(attach: Attach, address: std.sys.SocketAddr, steps: std.sync.Channel<Step>) needs { RelayHost, ClientOutput } {
+    let state = RelayState {
+        attach: attach.clone(),
+        address,
+        waiting: std.sync.Mutex.new(Vec.new_linear<Relayed>()),
+        revision: std.sync.Mutex.new(Option<str>.None),
+        output: std.sync.Mutex.new(false),
+    }
+    let jobs = std.sync.Channel.new<RelayJob>(0)
+    scope {
+        let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        loop {
+            match try steps.recv() {
+                .Ok(.Line { bytes }) => {
+                    let text = std.text.from_utf8_lossy(bytes.view_of())
+                    let message = json_or_null(text)
+                    if !message.is_object() {
+                        write_message(state, error_text(.Null, jsonrpc.ERR_PARSE_ERROR, "Parse error"))
+                    } else if member(message, "method").as_str() == .Some("notifications/cancelled") {
+                        cancel_relayed(state, member(member(message, "params"), "requestId"))
+                    } else if state.waiting.with({ mut all => all.len() }) >= MAX_RELAYED {
+                        write_message(state, error_text(member(message, "id"), jsonrpc.ERR_INTERNAL_ERROR, "too many in-flight requests"))
+                    } else {
+                        // Before the worker starts, so that a cancel that follows at once finds it.
+                        let count = state.waiting.with { mut all =>
+                            all.push_linear(Relayed { id: member(message, "id"), cancel: std.tasks.CancelSource.new() })
+                            all.len()
+                        }
+                        if count > workers.len() { workers.push_linear(fork { relay_work(state, jobs) }) }
+                        let _ = jobs.send(RelayJob { text, message })
+                    }
+                },
+                .Ok(.TooLong) => write_message(state, error_text(.Null, jsonrpc.ERR_INVALID_REQUEST, "message exceeds max_message_bytes")),
+                .Ok(.End { .. }) | .Err(_) => break,
+                // These come only from a server.
+                .Ok(_) => (),
+            }
+        }
+        state.waiting.with { mut all => for relayed in all { relayed.cancel.cancel() } }
+        jobs.close()
+        Vec.drain_with(move workers) { move worker => worker.join_ok() }
+    }
+    std.sync.Channel.release(move jobs)
+    close_relay(move state)
+}
+
+priv fn cancel_relayed(state: RelayState, id: std.json.Value) {
+    if id.is_null() { return }
+    state.waiting.with { mut all => for relayed in all { if relayed.id == id { relayed.cancel.cancel() } } }
+}
+
+priv fn error_text(id: std.json.Value, code: i32, message: str) -> str { error_answer(id, code, message).body }
+
+priv fn write_message(state: RelayState, text: str) needs { ClientOutput } {
+    state.output.with { mut _held => { let _ = ClientOutput.write(text) } }
+}
+
+priv fn relay_work(state: RelayState, jobs: std.sync.Channel<RelayJob>) needs { RelayHost, ClientOutput } {
+    while (try jobs.recv()) is .Ok(job) { relay_one(state, job) }
+}
+
+priv fn relay_one(state: RelayState, job: RelayJob) needs { RelayHost, ClientOutput } {
+    let id = member(job.message, "id")
+    let cancel = state.waiting.with { mut all =>
+        match all.find_index({ relayed => relayed.id == id }) {
+            .Some(at) => all[at].cancel.share(),
+            .None => std.tasks.CancelSource.new(),
+        }
+    }
+    let is_initialize = member(job.message, "method").as_str() == .Some("initialize")
+    let revision = state.revision.with { mut known => known.clone() }
+    let answered = std.sync.Atomic.new<bool>(id.is_null())
+    let answer = exchange(state.attach, state.address, job.message, job.text, revision, cancel, { text =>
+        let message = json_or_null(text)
+        if member(message, "id") == id { answered.store(true, .Relaxed) }
+        if is_initialize && member(member(message, "result"), "protocolVersion").as_str() is .Some(version) {
+            state.revision.with { mut known => known = .Some(version.clone()) }
+        }
+        write_message(state, text)
+    })
+    let is_cancelled = cancel.is_cancelled()
+    cancel.close()
+    if !answered.load(.Relaxed) && !is_cancelled { write_message(state, failure_text(id, answer)) }
+    let done = state.waiting.with { mut all => take_relayed(mut all, id) }
+    match move done { .Some(relayed) => close_relayed(move relayed), .None => () }
+}
+
+/// An answer for a request that the app did not answer. An error of the protocol goes on as it is.
+priv fn failure_text(id: std.json.Value, answer: RelayAnswer) -> str {
+    match answer {
+        .Refused { status, text } => if member(json_or_null(text), "error").is_object() {
+            json_or_null(text).encode()
+        } else {
+            error_text(id, jsonrpc.ERR_INTERNAL_ERROR, "The app refused the request with HTTP $status: $text")
+        },
+        .Lost { reason } => error_text(id, jsonrpc.ERR_INTERNAL_ERROR, "The app did not answer: $reason"),
+        .Complete => error_text(id, jsonrpc.ERR_INTERNAL_ERROR, "The app did not answer: the chat is closed"),
+    }
+}
+
+priv fn take_relayed(mut all: Vec<Relayed>, id: std.json.Value) -> Option<Relayed> {
+    let at = all.find_index({ relayed => relayed.id == id }) ?? return .None
+    match try all.remove(at) { .Ok(relayed) => .Some(move relayed), .Err(_) => .None }
+}

@@ -1,0 +1,167 @@
+namespace mcp_server
+
+/// Relays the messages of one agent to `endpoint` while `body` plays it, and answers with what `body` kept.
+priv fn with_relay(endpoint: agent_tools.ChatToolEndpoint, body: |Pipe| -> Vec<std.json.Value> from { body }) -> Vec<std.json.Value>
+    needs { HttpHost, std.tasks.Tasks, ClientOutput } {
+    let attach = Attach { url: endpoint.url.clone(), token: endpoint.token.clone() }
+    let address = endpoint_address(attach.url) ?? std.sys.SocketAddr.localhost(1)
+    let pipe = Pipe.new()
+    let kept = scope {
+        let relaying = fork { relay_steps(attach, address, pipe.steps) }
+        let kept = body(pipe)
+        let _ = pipe.steps.send(.End { failure: .None })
+        relaying.join_ok()
+        kept
+    }
+    pipe.close()
+    kept
+}
+
+/// Runs the endpoint for chats and a relay to it for chat 41.
+priv fn relay_to_chat(server: ToolServer, body: |Pipe| -> Vec<std.json.Value> from { body }) -> Vec<std.json.Value>
+    needs { ServerHost, HttpHost, ChatLeases, Gatekeeper, agent_tools.ChatToolServer, ClientOutput } {
+    scope {
+        let serving = fork { serve_chat_tools(server) }
+        let kept = with_relay(open_chat(41), body)
+        ChatLeases.stop()
+        serving.join_ok()
+        kept
+    }
+}
+
+test "the relay reaches the chat endpoint and its writes ask the chat" {
+    provide { ChatHost, PipeOutput, agent_tools.fixture.Recorder.Memory, agent_tools.fixture.RecordingApproval(true) } {
+        provide { OpenGate(true), FixtureTools } {
+            let server = grouped_server(core.config.McpSettings.new())?
+            defer server.close()
+            let got = relay_to_chat(server, { pipe =>
+                pipe.send(initialize(1))
+                let initialized = pipe.last(1)
+                pipe.send(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+                let listed = pipe.call(2, "tools/list", "")
+                pipe.send(request(3, "tools/call", "\"_meta\":{\"progressToken\":\"r-1\"},$TWO_NOTES"))
+                let kept: Vec<std.json.Value> = [initialized, listed]
+                kept.append_move(pipe.until_response(3))
+                kept.push(pipe.call(4, "tools/call", "\"name\":\"missing\""))
+                kept
+            })
+            assert text_at(got[0], "result/protocolVersion") == LEGACY
+            assert text_at(got[0], "result/instructions").contains("- Test board (test): Fixture notes.")
+            assert at(got[1], "result/tools").len() == 4
+            assert text_at(got[2], "method") == "notifications/progress" && text_at(got[2], "params/progressToken") == "r-1"
+            assert at(got[4], "result/structuredContent/approved").encode() == "true"
+            assert number_at(got[5], "error/code") == -32602.0
+            assert agent_tools.fixture.Recorder.summaries().len() == 1
+            assert agent_tools.fixture.Recorder.summaries()[0].contains("second")
+        }
+    }
+}
+
+test "a modern agent works through the relay" {
+    provide { ChatHost, PipeOutput, agent_tools.Approval.Unattended } { provide { OpenGate(true), FixtureTools } {
+        let server = fixture_server()?
+        defer server.close()
+        let got = relay_to_chat(server, { pipe =>
+            let kept: Vec<std.json.Value> = [
+                pipe.call(1, "server/discover", meta()), pipe.call(2, "tools/call", echo_call("hi")), pipe.call(3, "tools/unknown", meta()),
+            ]
+            pipe.send("not json")
+            pipe.send(request(4, "tools/list", meta()))
+            kept.append_move(pipe.until_response(4))
+            kept
+        })
+        assert at(got[0], "result/supportedVersions").encode().contains(MODERN)
+        assert text_at(got[1], "result/structuredContent/text") == "hi"
+        // The app's own error, although it comes with another HTTP status.
+        assert number_at(got[2], "id") == 3.0 && number_at(got[2], "error/code") == -32601.0
+        assert number_at(got[3], "error/code") == -32700.0
+    } }
+}
+
+test "an agent cancels a write through the relay" {
+    provide { ChatHost, PipeOutput, agent_tools.fixture.Recorder.Memory, agent_tools.fixture.RecordingApproval(true) } {
+        provide { OpenGate(false), FixtureTools } {
+            let server = fixture_server()?
+            defer server.close()
+            let got = relay_to_chat(server, { pipe =>
+                pipe.send(request(1, "tools/call", "${meta()},$TWO_NOTES"))
+                wait_for_operations(1)
+                pipe.send(r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}"#)
+                // Time for the relay to end its request, and for the app to see that.
+                for _ in 0..200 { nap() }
+                Gate.open()
+                for _ in 0..50 { nap() }
+                pipe.send(request(2, "tools/list", meta()))
+                pipe.until_response(2)
+            })
+            // The cancelled request gets no answer, and its second operation never starts.
+            assert got.len() == 1
+            assert Gate.arrived() == 1
+        }
+    }
+}
+
+test "a closed chat answers the agent with an error" {
+    provide { ChatHost, PipeOutput, agent_tools.Approval.Unattended } { provide { OpenGate(true), FixtureTools } {
+        let server = fixture_server()?
+        defer server.close()
+        let got = scope {
+            let serving = fork { serve_chat_tools(server) }
+            let endpoint = open_chat(41)
+            let kept = with_relay(endpoint, { pipe =>
+                agent_tools.ChatToolServer.close(endpoint.lease)
+                let refused = pipe.call(1, "tools/list", meta())
+                ChatLeases.stop()
+                for _ in 0..200 { nap() }
+                [refused, pipe.call(2, "tools/list", meta())]
+            })
+            serving.join_ok()
+            kept
+        }
+        assert text_at(got[0], "error/message").contains("HTTP 401")
+        assert text_at(got[1], "error/message").contains("did not answer")
+        assert !got[0].encode().contains("Bearer ")
+    } }
+}
+
+test "the relay needs the endpoint token" {
+    provide { ChatHost, agent_tools.Approval.Unattended } { provide { std.sys.Stdio.Capture, OpenGate(true), FixtureTools } {
+        let server = fixture_server()?
+        defer server.close()
+        let results = scope {
+            let serving = fork { serve_chat_tools(server) }
+            let endpoint = open_chat(41)
+            let results: Vec<str> = [attach_result(endpoint.url, core.Secret.new("wrong")), attach_result(endpoint.url, endpoint.token)]
+            ChatLeases.stop()
+            serving.join_ok()
+            results
+        }
+        assert results[0].contains("Cannot reach") && results[0].contains("HTTP 401") && !results[0].contains("wrong")
+        assert results[1] == "served"
+    } }
+}
+
+priv fn attach_result(url: str, token: core.Secret) -> str needs { RelayHost, std.sys.Stdio } {
+    match try serve_attached(Attach { url: url.clone(), token: token.clone() }) { .Ok(_) => "served", .Err(error) => "$error" }
+}
+
+test "only a loopback http endpoint can be attached" {
+    let allowed: Vec<str> = ["http://127.0.0.1:51234/mcp", "http://[::1]:51234/mcp", "http://localhost:51234/mcp"]
+    for url in allowed { std.test.assert_eq(url, endpoint_address(url) is .Some(_), true) }
+    let refused: Vec<str> = [
+        "https://127.0.0.1:1/mcp", "http://192.0.2.4:1/mcp", "http://127.0.0.1.example:1/mcp", "http://localhost.example/mcp",
+        // The name in front of the `@` is a user name, so this leads to another computer.
+        "http://127.0.0.1:1@evil.example/mcp", "http://127.0.0.1:1@evil.example:80/mcp", "http://[::1]:1@evil.example/mcp",
+        "http://127.0.0.1/mcp", "http://127.0.0.1:1", "http://127.0.0.1:1\\@evil.example/mcp", "http://127.0.0.1:1/mcp\r\nHost: evil.example", "",
+    ]
+    for url in refused { std.test.assert_eq(url, endpoint_address(url) is .Some(_), false) }
+}
+
+test "a name that a header cannot hold is encoded" {
+    assert header_value("echo_read") == "echo_read"
+    let names: Vec<str> = ["é", " x", "a\nb", "", "=?base64?x?="]
+    for name in names {
+        assert header_value(name).starts_with("=?base64?")
+        assert decoded_header(header_value(name)) == .Some(name.clone())
+    }
+}
