@@ -228,8 +228,8 @@ priv fn card_view(card: Card, count: u64, t: dashboard.Tokens, mut v: ui.View<Ms
             v.row("answers", ui.Box { gap: 8.0, align: .Center }) { mut v =>
                 dashboard.button(mut v, "deny", "Deny", .Neutral, t, .Answer { id: card.id.clone(), allow: false })
                 if !card.cut {
-                    dashboard.button(mut v, "allow", "Allow", .Neutral, t, .Answer { id: card.id.clone(), allow: true })
-                    if !card.armed { v.describe(ui.DISABLED, "") }
+                    if card.armed { dashboard.button(mut v, "allow", "Allow", .Neutral, t, .Answer { id: card.id.clone(), allow: true }) }
+                    else { dashboard.button_off(mut v, "allow", "Allow", t) }
                 }
             }
         }
@@ -250,10 +250,8 @@ priv fn composer(p: Panel, t: dashboard.Tokens, mut v: ui.View<Msg>) {
             dashboard.field(mut v, "message", "Message ${p.engine}", p.draft, t) { move text => .Typed { text: move text } }
             v.on_key(.Enter, ui.Mods {}, .Submit)
             if p.is_busy() || p.queued is .Some(_) { dashboard.button(mut v, "stop", "Stop", .Neutral, t, .Stop) }
-            else {
-                dashboard.button(mut v, "send", "Send", .Primary, t, .Submit)
-                if !p.can_send() { v.describe(ui.DISABLED, "") }
-            }
+            else if p.can_send() { dashboard.button(mut v, "send", "Send", .Primary, t, .Submit) }
+            else { dashboard.button_off(mut v, "send", "Send", t) }
         }
         dashboard.caption(mut v, "hint", "Enter to send", t.muted, t)
     }

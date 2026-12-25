@@ -91,15 +91,26 @@ priv fn saved_app() -> (shell.App<Spaces, SpaceMsg>, shell.Store, core.config.Co
 priv fn scripted_app() -> (shell.App<Spaces, SpaceMsg>, shell.Store, core.config.Config) needs { std.sys.Process } fails { Refused } {
     let program: Option<str> = try std.sys.Process.self_path()
     let .Some(command) = program else { fail Refused { text: "cannot find this program" } }
+    let config = scripted_config(command)
+    (chat_app(config)?, shell.Store.memory(), config)
+}
+
+/// The app without files, and the chat of `config`.
+priv fn chat_app(config: core.config.Config) -> shell.App<Spaces, SpaceMsg> fails { Refused } {
+    let app = app_with(shell.Choices {}, config)?
+    app.chat = .of(config)
+    app
+}
+
+/// A configuration whose agent is `program scripted-agent`.
+priv fn scripted_config(program: str) -> core.config.Config {
     let config = core.config.Config.new()
     config.chat.engine = .Acp
     config.features.insert(core.features.ACP_CHAT.id.clone(), true)
     config.chat.acp.agent = .Custom
-    config.chat.acp.command = .Some(command)
+    config.chat.acp.command = .Some(program.clone())
     config.chat.acp.args = .Some(["scripted-agent"])
-    let app = app_with(shell.Choices {}, config)?
-    app.chat = .of(config)
-    (move app, shell.Store.memory(), config)
+    config
 }
 
 /// What an agent sees as the version of this app.
