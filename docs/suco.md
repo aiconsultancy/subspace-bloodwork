@@ -155,8 +155,8 @@ one suco for each open project.
 | Half of an edit, which does not parse | No suco tools. The rest of OpenCode works | No effect until `opencode reload`, then no suco tools |
 
 In a project that you open after a change, 2.6.7 can show the old descriptions of the tools in
-the first step, but it runs the new code. After you correct the half edit, 2.6.7 connects again at the next call. 2.3.0 needs another
-`opencode reload`.
+the first step, but it runs the new code. After you correct the half edit, 2.6.7 connects
+again at the next call. 2.3.0 needs another `opencode reload`.
 
 Nothing tells you that a project still has the old version. The compiled copy in
 `node_modules/.suco` was never old: its name is a hash of the sources, the lock file and the
