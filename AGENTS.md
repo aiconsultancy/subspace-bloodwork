@@ -4,6 +4,10 @@ This repository is a port of the Rust workspace `subspace-framework` to Blood.
 The source is commit `411dc5ea`, under Apache-2.0. Never read or copy from
 `subspace-internal` or `subspace-archive`.
 
+**Before you script a step that could come up again, look for a suco ability:**
+`.agents/suco list`, then `.agents/suco run <name> --input '<json>'`. If none fits,
+ask the suco lead for one. [docs/suco.md](docs/suco.md) has commands to copy.
+
 ## Layout
 
 One Blood package replaces one Rust crate, at the same path. The package name is
