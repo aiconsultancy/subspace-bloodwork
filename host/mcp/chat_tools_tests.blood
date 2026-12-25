@@ -63,24 +63,30 @@ test "a chat agent uses the tools of the app and its writes ask that chat" {
         defer agent.ChatApprovals.detach()
         let server = fixture_server()?
         defer server.close()
-        for allow in [true, false] {
-            let got = with_chats(server, { =>
-                let endpoint = open_chat(41)
-                let listed = chat_ask(endpoint, 1, "tools/list", "", meta())
-                let (card, answer) = scope {
+        let got = with_chats(server, { =>
+            let kept: Vec<HttpReply> = []
+            for chat in 41..=42u64 {
+                let endpoint = open_chat(chat)
+                kept.push(chat_ask(endpoint, 1, "tools/list", "", meta()))
+                scope {
                     let asked = fork { chat_ask(endpoint, 2, "tools/call", "notes_write", "${meta()},$TWO_NOTES") }
                     let card = events.with { queue => next_card(queue) }
-                    agent.ChatApprovals.answer(card.1, allow)
-                    (card, asked.join_ok())
+                    agent.ChatApprovals.answer(card.1, chat == 41)
+                    kept.push(asked.join_ok())
+                    // The card, as the chat, the address of the endpoint and the text.
+                    kept.push(HttpReply { status: card.0, head: endpoint.url.clone(), body: card.2.clone() })
                 }
-                // The card, as the chat, the address of the endpoint and the text.
-                [listed, answer, HttpReply { status: card.0, head: endpoint.url.clone(), body: card.2.clone() }]
-            })
-            assert at(event_of(got[0]), "result/tools").len() == 2
-            assert at(event_of(got[1]), "result/structuredContent/approved").encode() == "$allow"
-            assert got[2].status == 41
-            assert got[2].head.starts_with("http://127.0.0.1:") && got[2].head.ends_with("/mcp")
-            assert got[2].body.contains("Apply exactly these 2 service write operations once:") && got[2].body.contains("second")
+            }
+            kept
+        })
+        assert at(event_of(got[0]), "result/tools").len() == 2
+        assert at(event_of(got[1]), "result/structuredContent/approved").encode() == "true"
+        assert at(event_of(got[4]), "result/structuredContent/approved").encode() == "false"
+        for i in 0..2 {
+            let card = got[i * 3 + 2].clone()
+            assert card.status == 41 + i
+            assert card.head.starts_with("http://127.0.0.1:") && card.head.ends_with("/mcp")
+            assert card.body.contains("Apply exactly these 2 service write operations once:") && card.body.contains("second")
         }
         // Only the write that a person allowed ran.
         assert Gate.arrived() == 2
