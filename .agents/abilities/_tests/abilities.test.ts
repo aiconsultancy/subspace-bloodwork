@@ -570,9 +570,10 @@ test("trace-feature-use follows each way to an item of the feature", async () =>
   );
   const use = (name: string) =>
     items.find(({ item }: { item: string }) => item === `crate::old::${name}`);
-  // By another crate, with another name, and through the methods of a type.
+  // By another crate, with another name, and through the methods of a type. It gives the
+  // line that uses it, and not the one that imports it.
   expect(use("Settings").usedBy).toEqual([
-    { file: "app/src/main.rs", line: 1, testOnly: false },
+    { file: "app/src/main.rs", line: 2, testOnly: false },
   ]);
   expect(use("deep::needed").through).toBe("crate::old::Settings");
   // Through `pub use`, `as` and `*`.

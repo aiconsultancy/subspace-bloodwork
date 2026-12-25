@@ -201,7 +201,10 @@ export const BloodGateLive = BloodGate.live(
        */
       const placesOf = Effect.fnUntraced(
         function* (names: ReadonlyArray<string>) {
-          const { output } = yield* blood("lint", "--json", "show", ...names);
+          // For one name, Blood leaves out the file. It gives it for a list, also if
+          // that has the same name two times.
+          const list = [...names, ...names.slice(0, 1)];
+          const { output } = yield* blood("lint", "--json", "show", ...list);
           const { items } = yield* decodeShown(output);
           return yield* Effect.forEach(items, ({ name, file, text }) =>
             fs.readFileString(paths.join(workspace, file)).pipe(

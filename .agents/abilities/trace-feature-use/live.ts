@@ -19,7 +19,7 @@ interface Reached {
 
 const nameOf = ({ module, name }: Item) => `${module}::${name}`;
 
-/** All paths in a file, with where they are. An import counts as a use. */
+/** All paths in a file, with where they are. An import counts too, after all others. */
 const usesIn = ({ target, rust }: CrateFile) => [
   ...rust.definitions.flatMap(({ scope, uses }) =>
     uses.map((use) => ({ ...use, scope, module: moduleOf(target, scope) })),
