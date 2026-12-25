@@ -69,7 +69,7 @@ priv fn serve_steps(server: ToolServer, mut session: mcp.Session, steps: std.syn
                     refresh_session(server, mut session, mut revision)
                     if session.feed(bytes.view_of()) is .Some(event) {
                         if event is .Cancelled { call: .Some(request), .. } { cancel_request(running.view_of(), request) }
-                        if job_of(event) is .Some(job) {
+                        if job_of(event, .External) is .Some(job) {
                             // A cancelled call can still run, and `session` does not count it.
                             if running.len() >= mcp.DEFAULT_MAX_IN_FLIGHT {
                                 answer(mut session, job.request, .Failed { error: jsonrpc.RpcError.internal_error("too many in-flight requests") })
@@ -88,15 +88,16 @@ priv fn serve_steps(server: ToolServer, mut session: mcp.Session, steps: std.syn
                     failure = reason
                     for pair in running { CallWatch.cancel(pair.1) }
                 },
-                .Ok(.Progress { request, done, total, message }) => {
-                    let report = mcp.Progress { progress: done.to_f64(), total: .Some(total.to_f64()), message: .Some(message) }
-                    let _ = session.notify_progress(request, report)
+                .Ok(.Progress { request, done, total, message, .. }) => {
+                    let _ = session.notify_progress(request, progress_report(done, total, message))
                 },
                 .Ok(.Done { request, call, reply }) => {
                     CallWatch.end(call)
                     running.retain { pair => pair.1 != call }
                     answer(mut session, request, reply)
                 },
+                // These come only from the HTTP server.
+                .Ok(.Open { .. } | .Gone { .. } | .Revoked { .. }) => (),
                 .Err(_) => break,
             }
             for message in session.take_outbound() {

@@ -51,7 +51,7 @@ pub fn main() -> u8 {
         let boards: [mcp_server.Board; 1] = [mcp_server.Board { id: "fixture", title: "Fixture", description: "Made-up notes", help: "# Fixture" }]
         let catalog = mcp_server.GroupedCatalog.build(boards, [], core.config.McpSettings.new()) catch { error => return failed("$error") }
         let identity = mcp_server.Identity { name: "fixture", title: "Fixture", version: "1.0.0" }
-        let server = mcp_server.ToolServer.new(catalog.served_catalog(), identity, .External)
+        let server = mcp_server.ToolServer.new(catalog.served_catalog(), identity)
         defer server.close()
         mcp_server.serve_stdio(server) catch { error => return failed("$error") }
         0

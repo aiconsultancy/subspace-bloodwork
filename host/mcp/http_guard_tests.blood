@@ -1,0 +1,136 @@
+namespace mcp_server
+
+priv fn head_with(headers: [(str, str)]) -> HttpHead {
+    HttpHead { path: ENDPOINT.clone(), is_post: true, headers: [(std.text.ascii_lower_str(header.0), .Some(header.1.clone())) for header in headers] }
+}
+
+priv fn v4(text: str) -> std.sys.IpAddr { (try std.sys.IpAddr.parse(text)).ok() ?? std.sys.IpAddr.V4(std.sys.Ipv4Addr.LOCALHOST) }
+
+test "hosts cover loopback the bound address and extra names" {
+    assert allowed_hosts(v4("127.0.0.1"), []) == ["localhost", "127.0.0.1", "::1"]
+    assert allowed_hosts(v4("192.0.2.4"), ["mcp.example"]) == ["localhost", "127.0.0.1", "::1", "192.0.2.4", "mcp.example"]
+    assert allowed_hosts(v4("0.0.0.0"), []).len() == 3
+}
+
+test "only the exact bearer token passes" {
+    let secret: Option<core.Secret> = .Some(core.Secret.new("secret"))
+    assert !has_token(secret, bearer_token(head_with([])))
+    assert has_token(secret, bearer_token(head_with([("Authorization", "Bearer secret")])))
+    let wrong: Vec<str> = ["Bearer secre", "Bearer secret2", "bearer secret", "secret", "Bearer ", "Basic secret"]
+    for value in wrong { assert !has_token(secret, bearer_token(head_with([("Authorization", value.clone())]))) }
+    assert is_token("abc", core.Secret.new("abc")) && !is_token("abd", core.Secret.new("abc")) && !is_token("ab", core.Secret.new("abc"))
+}
+
+test "the gate refuses other paths and missing tokens" {
+    let policy = name_policy(v4("127.0.0.1"), [], [])
+    let good = head_with([("Host", "localhost"), ("Accept", "application/json, text/event-stream"), ("Content-Type", "application/json")])
+    provide { std.sys.Clock.Test, TokenGatekeeper(.None) } {
+        let other = refuse_head(policy, HttpHead { path: "/other", ..good.clone() })
+        assert other is .Some(refused) && refused.status == 404
+        assert refuse_head(policy, good) is .None
+    }
+    provide { std.sys.Clock.Test, TokenGatekeeper(.Some(core.Secret.new("secret"))) } {
+        let refused = refuse_head(policy, good)
+        assert refused is .Some(answer) && answer.status == 401 && answer.header == .Some(("WWW-Authenticate", "Bearer"))
+    }
+}
+
+test "the bind rate limit refuses the next request" {
+    let window = RateWindow {}
+    for _ in 0..60 { assert allow_request(mut window, 1_000) }
+    assert !allow_request(mut window, 1_000 + RATE_WINDOW_NS - 1)
+    assert allow_request(mut window, 1_000 + RATE_WINDOW_NS)
+}
+
+/// The status that the names of a request get; 0 when they pass.
+priv fn name_status(headers: [(str, str)]) -> u16 {
+    let policy = name_policy(v4("127.0.0.1"), ["mcp.example:8443", "::2"], ["https://app.example:443", "https://any.example:*", "https://bare.example"])
+    match check_names(policy, head_with(headers)) { .Some(refused) => refused.status, .None => 0 }
+}
+
+test "only names of this computer and allowed names pass" {
+    let passes: Vec<str> = ["localhost", "LOCALHOST:7331", "127.0.0.1:1", "[::1]", "[::1]:9000", "mcp.example:8443", "[::2]:1"]
+    for host in passes { std.test.assert_eq(host, name_status([("Host", host.clone())]), 0) }
+    let foreign: Vec<str> = ["evil.example", "localhost.evil.example", "127.0.0.1.evil.example", "mcp.example", "mcp.example:1", "127.0.0.2", "2130706433"]
+    for host in foreign { std.test.assert_eq(host, name_status([("Host", host.clone())]), 403) }
+    let broken: Vec<str> = ["", "evil@localhost", "localhost:", "localhost:x", "localhost:99999", "::1", "[::1", "local host", "localhost/x"]
+    for host in broken { std.test.assert_eq(host, name_status([("Host", host.clone())]), 400) }
+    assert name_status([]) == 400
+}
+
+test "a page of another site is refused" {
+    let passes: Vec<str> = [
+        "http://localhost:6274", "https://127.0.0.1", "http://[::1]:3000", "https://app.example", "https://app.example:443",
+        "https://any.example:8443", "https://bare.example:1", "HTTPS://APP.example",
+    ]
+    for origin in passes { std.test.assert_eq(origin, name_status([("Host", "localhost"), ("Origin", origin.clone())]), 0) }
+    let foreign: Vec<str> = [
+        "https://evil.example", "null", "http://app.example", "https://app.example:8443", "https://app.example.evil.example", "file://", "",
+        "https://app.example/path", "https://user@app.example", "localhost",
+    ]
+    for origin in foreign { std.test.assert_eq(origin, name_status([("Host", "localhost"), ("Origin", origin.clone())]), 403) }
+    // A second value cannot hide behind the first, and a value that is not text is not ignored.
+    assert name_status([("Host", "localhost"), ("Origin", "http://localhost"), ("Origin", "https://evil.example")]) == 403
+    let raw = HttpHead { path: ENDPOINT.clone(), is_post: true, headers: read_headers(b"Host: localhost\r\nOrigin: http://\xff\r\n") }
+    assert check_names(name_policy(v4("127.0.0.1"), [], []), raw) is .Some(refused) && refused.status == 403
+}
+
+test "a client must accept both forms and send json" {
+    let cases: Vec<(str, str, u16)> = [
+        ("application/json, text/event-stream", "application/json", 0),
+        ("text/event-stream;q=0.5, Application/JSON", "Application/Json; charset=utf-8", 0),
+        ("application/json", "application/json", 406),
+        ("*/*", "application/json", 406),
+        ("application/json;q=0, text/event-stream", "application/json", 406),
+        ("application/json;profile=\"a,b;q=0\", text/event-stream;q=x", "application/json", 0),
+        ("application/json, text/event-stream", "text/plain", 415),
+        ("application/json, text/event-stream", "", 415),
+    ]
+    for (accept, content, wanted) in cases {
+        let refused = check_form(head_with([("Accept", accept.clone()), ("Content-Type", content.clone())]))
+        std.test.assert_eq("$accept | $content", match refused { .Some(answer) => answer.status, .None => 0 }, wanted)
+    }
+    let get = check_form(HttpHead { is_post: false, ..head_with([]) })
+    assert get is .Some(answer) && answer.status == 405 && answer.header == .Some(("Allow", "POST"))
+}
+
+/// The status and the body for a message that is refused, or what it is.
+priv fn message_result(headers: [(str, str)], body: str) -> str {
+    match check_message(head_with(headers), body) {
+        .Ok(.Notification) => "notification",
+        .Ok(.Request { is_modern, is_initialize, is_malformed }) => "request $is_modern $is_initialize $is_malformed",
+        .Err(answer) => "${answer.status} ${answer.body}",
+    }
+}
+
+test "headers must agree with the message" {
+    let list = request(1, "tools/list", meta())
+    let modern = modern_headers("tools/list", "")
+    assert message_result(modern.view_of(), list) == "request true false false"
+    assert message_result(modern_headers("tools/call", "").view_of(), list).contains("-32020")
+    assert message_result([("MCP-Protocol-Version", MODERN.clone())], list).contains("missing required Mcp-Method header")
+    assert message_result([], list).contains("requires MCP-Protocol-Version header")
+    modern.push(("Mcp-Method", "tools/list"))
+    assert message_result(modern.view_of(), list).contains("duplicate Mcp-Method header")
+
+    let call = request(2, "tools/call", echo_call("é"))
+    assert message_result(modern_headers("tools/call", "echo_read").view_of(), call) == "request true false false"
+    assert message_result(modern_headers("tools/call", "=?base64?ZWNob19yZWFk?=").view_of(), call) == "request true false false"
+    assert message_result(modern_headers("tools/call", "=?base64?%%?=").view_of(), call).contains("not valid Base64")
+    assert message_result(modern_headers("tools/call", "notes_write").view_of(), call).contains("does not match body value `echo_read`")
+    assert message_result(modern_headers("tools/call", "").view_of(), call).contains("missing required Mcp-Name header")
+}
+
+test "each message kind has its own rules" {
+    let old: [(str, str); 1] = [("MCP-Protocol-Version", LEGACY)]
+    assert message_result(old, request(1, "tools/list", "")) == "request false false false"
+    assert message_result([], request(1, "tools/list", "")) == "request false false false"
+    assert message_result([("MCP-Protocol-Version", "1900-01-01")], request(1, "tools/list", "")) == "400 Bad Request: Unsupported MCP-Protocol-Version: 1900-01-01"
+    assert message_result(old, initialize(1)) == "request false true false"
+    assert message_result([("MCP-Protocol-Version", "2025-06-18")], initialize(1)).contains("does not match initialize params.protocolVersion")
+    assert message_result([], r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#) == "notification"
+    assert message_result([], r#"{"jsonrpc":"2.0","id":1,"result":{}}"#).starts_with("400 ")
+    assert message_result([], request(1, "server/discover", "")).contains("-32602")
+    let broken: Vec<str> = ["", "{", "[]", "1", "{}", "\u{0}"]
+    for body in broken { assert message_result([], body).starts_with("415 ") }
+}

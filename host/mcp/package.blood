@@ -10,9 +10,13 @@ Package {
     deps: [
         Dep { name: "agent-tools", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "core" }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "jsonrpc", source: .Blood, caps: [] }
         Dep { name: "mcp", source: .Blood, caps: [] }
         Dep { name: "product", caps: [] }
         Dep { name: "search", caps: [.Clock, .Fs, .Stdio] }
+    ]
+    test_deps: [
+        Dep { name: "agent", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
     ]
 }

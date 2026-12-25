@@ -33,6 +33,7 @@ priv shareable service Gate {
     fn arrived() -> u64
 }
 
+@derive(Copy)
 priv struct GateState {
     is_open: bool
     arrived: u64 = 0

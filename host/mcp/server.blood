@@ -21,22 +21,19 @@ priv struct Current {
     revision: u64 = 0
 }
 
-/// The catalog, which can be replaced while clients are connected, and who the calls come from.
+/// The catalog, which can be replaced while clients are connected.
 pub struct ToolServer {
     priv current: std.sync.Shared<std.sync.Mutex<Current>>
     priv identity: Identity
-    priv caller: agent_tools.Caller
 }
 
-/// A server whose calls have `caller`. An external client asks its own user before a write; for a chat,
-/// [[agent_tools.Approval]] asks on the card of that chat.
-pub fn ToolServer.new(move catalog: ServedCatalog, identity: Identity, caller: agent_tools.Caller) -> ToolServer {
+pub fn ToolServer.new(move catalog: ServedCatalog, identity: Identity) -> ToolServer {
     let current = std.sync.Shared.new_mutex<Current>(Current { catalog })
-    ToolServer { current, identity: identity.clone(), caller }
+    ToolServer { current, identity: identity.clone() }
 }
 
 pub fn ToolServer.share(server: ToolServer) -> ToolServer {
-    ToolServer { current: server.current.share(), identity: server.identity.clone(), caller: server.caller }
+    ToolServer { current: server.current.share(), identity: server.identity.clone() }
 }
 
 pub fn ToolServer.close(move server: ToolServer) {
@@ -108,16 +105,19 @@ priv fn mcp_tool(spec: agent_tools.ToolSpec) -> mcp.Tool {
 
 /// What a request of a client runs.
 @derive(Eq)
-priv enum Work {
+pub enum Work {
     Tool { name: str, arguments: str }
     Resource { uri: str }
 }
 
+/// One request that runs a tool. An external client asks its own user before a write; for a chat,
+/// [[agent_tools.Approval]] asks on the card of that chat.
 @derive(Eq)
-priv struct Job {
-    request: mcp.CallId
-    call: agent_tools.CallId
-    work: Work
+pub struct Job {
+    priv request: mcp.CallId
+    priv call: agent_tools.CallId
+    priv caller: agent_tools.Caller
+    priv work: Work
 }
 
 /// The answer to one request.
@@ -128,16 +128,18 @@ pub enum Reply {
 }
 
 /// The work that `event` asks for, when it asks for any.
-priv fn job_of(event: mcp.Event) -> Option<Job> {
+priv fn job_of(event: mcp.Event, caller: agent_tools.Caller) -> Option<Job> {
     match event {
         .CallTool { call } => .Some(Job {
             request: call.id,
             call: agent_tools.CallId.next(),
+            caller,
             work: .Tool { name: call.name.clone(), arguments: call.arguments_raw.clone() },
         }),
         .ReadResource { request } => .Some(Job {
             request: request.id,
             call: agent_tools.CallId.next(),
+            caller,
             work: .Resource { uri: request.uri.clone() },
         }),
         _ => .None,
@@ -148,14 +150,14 @@ priv fn run_job(server: ToolServer, job: Job) -> Reply needs { ToolHost } {
     match job.work {
         .Tool { name, arguments } => {
             let input = std.json.Value.parse(arguments) ?? std.json.Value.Null
-            let invocation = agent_tools.Invocation { id: job.call, caller: server.caller, arguments: input }
+            let invocation = agent_tools.Invocation { id: job.call, caller: job.caller, arguments: input }
             .Tool { result: call_result(name, try server.catalog().call(name, invocation)) }
         },
-        .Resource { uri } => read_resource(server, job.call, uri),
+        .Resource { uri } => read_resource(server, job, uri),
     }
 }
 
-priv fn read_resource(server: ToolServer, call: agent_tools.CallId, uri: str) -> Reply needs { ToolHost } {
+priv fn read_resource(server: ToolServer, job: Job, uri: str) -> Reply needs { ToolHost } {
     let .Some((name, arguments)) = resource_call(uri) else {
         return .Failed { error: jsonrpc.RpcError.invalid_params("Unknown resource: $uri") }
     }
@@ -163,7 +165,7 @@ priv fn read_resource(server: ToolServer, call: agent_tools.CallId, uri: str) ->
     if !catalog.tools.contains(name) {
         return .Failed { error: jsonrpc.RpcError.invalid_params("Resource capability is unavailable: $name") }
     }
-    match try catalog.call(name, agent_tools.Invocation { id: call, caller: server.caller, arguments }) {
+    match try catalog.call(name, agent_tools.Invocation { id: job.call, caller: job.caller, arguments }) {
         .Ok(value) => .Contents { contents: [.Text { uri: uri.clone(), mime_type: .Some("text/plain"), text: value.encode() }] },
         .Err(error) => .Failed { error: jsonrpc.RpcError.internal_error(error.message()) },
     }
@@ -195,4 +197,8 @@ priv fn answer(mut session: mcp.Session, request: mcp.CallId, move reply: Reply)
         .Contents { contents } => session.reply_resource_contents(request, contents),
         .Failed { error } => session.reply_error(request, error),
     }
+}
+
+priv fn progress_report(done: u64, total: u64, message: str) -> mcp.Progress {
+    mcp.Progress { progress: done.to_f64(), total: .Some(total.to_f64()), message: .Some(message.clone()) }
 }

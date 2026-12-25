@@ -1,0 +1,365 @@
+/// MCP over Streamable HTTP, without sessions: each request stands alone. One task runs all connections and
+/// answers what needs no tool. A second one starts the tools, each on a worker, and writes their answers as
+/// events. A client that ends its request cancels its call.
+namespace mcp_server
+
+priv const MCP_ROUTE: u32 = 1
+priv const MAX_CONNECTIONS: u64 = 1024
+/// The most tools that run at the same time. More requests wait.
+priv const MAX_WORKERS: u64 = 64
+/// How often a client hears from a call that takes long, for example while a person reads an approval card.
+priv const KEEP_ALIVE_NS: u64 = 15_000_000_000
+/// The most that one turn gives to a connection, which has a limit for what waits.
+priv const CHUNK_BYTES: u64 = 65_536
+/// How long connections may take to end when the server stops. Their calls are cancelled before.
+priv const DRAIN_MS: u64 = 1_000
+priv const EVENT_STREAM: str = "text/event-stream"
+
+/// Who sent a request.
+@derive(Copy, Eq)
+pub struct Visitor {
+    pub caller: agent_tools.Caller
+    /// Names what [[Step.Revoked]] can take away.
+    pub lease: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum Admission {
+    Admitted
+    Unauthorized
+    /// Too many requests in this minute.
+    Limited
+}
+
+/// Decides who may use an endpoint, by the bearer token of a request.
+pub shareable service Gatekeeper {
+    /// Counts one request.
+    fn admit(token: Option<str>) -> Admission
+    /// Whose token it is. It does not count a request.
+    fn visitor(token: Option<str>) -> Option<Visitor>
+}
+
+priv fn open_window() -> std.sync.Mutex<RateWindow> { std.sync.Mutex.new(RateWindow {}) }
+
+/// One token for all clients, or none. Every request counts for one limit, also one without the token.
+priv layer TokenGatekeeper(token: Option<core.Secret>): Gatekeeper needs { std.sys.Clock } {
+    let window: std.sync.Mutex<RateWindow> = open_window()
+
+    fn admit(presented: Option<str>) -> Admission {
+        let now = std.sys.Clock.now()
+        if !window.with({ mut w => allow_request(mut w, now) }) { return .Limited }
+        if has_token(token, presented) { .Admitted } else { .Unauthorized }
+    }
+    fn visitor(presented: Option<str>) -> Option<Visitor> {
+        if has_token(token, presented) { .Some(Visitor { caller: .External, lease: 0 }) } else { .None }
+    }
+}
+
+/// Whether a request may pass. Without an expected token, each one may.
+priv fn has_token(expected: Option<core.Secret>, presented: Option<str>) -> bool {
+    let .Some(secret) = expected else { return true }
+    match presented { .Some(token) => is_token(token, secret), .None => false }
+}
+
+/// Events for one request that wait for its connection.
+priv struct Outgoing {
+    bytes: std.bytes.Bytes
+    is_done: bool = false
+}
+
+/// What the task of the connections and the task of the calls share.
+priv struct Traffic {
+    steps: std.sync.Channel<Step>
+    outgoing: std.sync.Mutex<std.BTreeMap<u64, Outgoing>>
+}
+
+priv fn new_traffic() -> Traffic {
+    Traffic { steps: std.sync.Channel.new<Step>(0), outgoing: std.sync.Mutex.new(std.BTreeMap.new<u64, Outgoing>()) }
+}
+
+priv fn close_traffic(move traffic: Traffic) {
+    let Traffic { steps, outgoing } = move traffic
+    std.sync.Channel.release(move steps)
+    let _ = std.sync.Mutex.into_inner(move outgoing)
+}
+
+priv fn open_reply(traffic: Traffic, flight: u64) {
+    traffic.outgoing.with { mut all => all.insert(flight, Outgoing { bytes: std.bytes.Bytes.new() }) }
+}
+
+/// Adds `bytes` to the answer. It is lost when the client is gone.
+priv fn push_reply(traffic: Traffic, flight: u64, bytes: [u8], is_done: bool) {
+    traffic.outgoing.with { mut all =>
+        if all.remove(flight) is .Some(reply) {
+            let waiting = reply.bytes
+            waiting.push_bytes(bytes)
+            all.insert(flight, Outgoing { bytes: waiting, is_done })
+        }
+    }
+}
+
+priv fn take_reply(traffic: Traffic, flight: u64, mut out: std.bytes.Bytes) -> http.PullStep {
+    traffic.outgoing.with { mut all =>
+        let .Some(reply) = all.remove(flight) else { return .Done }
+        let count = std.num.min(reply.bytes.len(), CHUNK_BYTES)
+        out.push_bytes(reply.bytes.view_of()[0..count])
+        if count == reply.bytes.len() && reply.is_done { return .Done }
+        let rest = std.bytes.Bytes.new()
+        rest.push_bytes(reply.bytes.view_of()[count..])
+        let has_more = !rest.is_empty()
+        all.insert(flight, Outgoing { bytes: rest, is_done: reply.is_done })
+        if has_more || reply.is_done { .More } else { .Wait }
+    }
+}
+
+/// True when the answer was not complete.
+priv fn drop_reply(traffic: Traffic, flight: u64) -> bool { traffic.outgoing.with { mut all => all.remove(flight) is .Some(_) } }
+
+/// One event with `message`, which has no line end in it.
+priv fn event_bytes(message: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(message.len() + 8)
+    out.push_str("data: ")
+    out.push_bytes(message)
+    out.push_str("\n\n")
+    out
+}
+
+// --- Connections ---
+
+priv layer McpExchange(server: ToolServer, traffic: Traffic, policy: NamePolicy): http.Exchange needs { Gatekeeper } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Post, ENDPOINT, MCP_ROUTE, http.RoutePolicy { max_body: .Some(mcp.DEFAULT_MAX_MESSAGE_BYTES) })?
+    }
+    fn check_head(_meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        match refuse_head(policy, http_head(req)) {
+            .Some(refused) => .Reply(refusal_response(refused)),
+            .None => .Proceed,
+        }
+    }
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let head = http_head(req)
+        // Another path or method has no route, so its head was not checked yet.
+        if req.route_id != MCP_ROUTE { return .Reply(refusal_response(refuse_head(policy, head) ?? wrong_path())) }
+        answer_request(server, traffic, meta.request_id, head, req.body_bytes())
+    }
+    fn pull(meta: http.RequestMeta, _flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        take_reply(traffic, meta.request_id, mut out)
+    }
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        if drop_reply(traffic, meta.request_id) { let _ = traffic.steps.send(.Gone { flight: meta.request_id }) }
+    }
+}
+
+priv fn http_head(req: http.Request) -> HttpHead {
+    let all = req.rx.view_of()
+    let start = req.head.headers.off.to_u64()
+    let end = std.num.min(start + req.head.headers.len.to_u64(), all.len())
+    HttpHead {
+        path: std.text.from_utf8_lossy(req.path()),
+        is_post: req.method() is .Post,
+        headers: read_headers(all[std.num.min(start, end)..end]),
+    }
+}
+
+priv fn wrong_path() -> Refusal { refusal(404, "Not Found: the MCP endpoint is /mcp") }
+
+/// Every check before the body is read, in the order of Rust.
+priv fn refuse_head(policy: NamePolicy, head: HttpHead) -> Option<Refusal> needs { Gatekeeper } {
+    if head.path != ENDPOINT { return .Some(wrong_path()) }
+    match Gatekeeper.admit(bearer_token(head)) {
+        .Admitted => (),
+        .Unauthorized => return .Some(unauthorized()),
+        .Limited => return .Some(rate_limited()),
+    }
+    if check_names(policy, head) is .Some(refused) { return .Some(refused) }
+    check_form(head)
+}
+
+priv fn refusal_response(refused: Refusal) -> http.Response {
+    let response = http.Response.text(refused.status, refused.message.clone())
+    match refused.header {
+        .Some(header) => response.with_header(header.0, header.1),
+        .None => response,
+    }
+}
+
+priv fn answer_response(answer: HttpAnswer) -> http.Response {
+    http.Response.text(answer.status, answer.body.clone()).with_content_type(answer.content_type)
+}
+
+/// An answer that is ready, as a stream with one event.
+priv fn event_response(message: [u8]) -> http.Response {
+    http.Response.bytes(200, event_bytes(message).into_vec())
+        .with_content_type(EVENT_STREAM)
+        .with_header("Cache-Control", "no-cache")
+        .with_header("X-Accel-Buffering", "no")
+}
+
+priv fn event_stream_head() -> http.ResponseHead {
+    let head = http.ResponseHead.new(200)
+    let lines: [(str, str); 3] = [("Content-Type", EVENT_STREAM), ("Cache-Control", "no-cache"), ("X-Accel-Buffering", "no")]
+    // Each line is a constant that a header can hold.
+    for line in lines { let _ = try head.headers.set(line.0, line.1) }
+    head
+}
+
+priv fn answer_request(server: ToolServer, traffic: Traffic, flight: u64, head: HttpHead, body: [u8]) -> http.Outcome needs { Gatekeeper } {
+    // The token can have ended while the body came in.
+    let .Some(visitor) = Gatekeeper.visitor(bearer_token(head)) else { return .Reply(refusal_response(unauthorized())) }
+    let incoming = match check_message(head, body) {
+        .Ok(incoming) => incoming,
+        .Err(answer) => return .Reply(answer_response(answer)),
+    }
+    let .Request { is_modern, is_initialize, is_malformed } = incoming else { return .Reply(http.Response.empty(202)) }
+    let session = new_session(server) catch { error => return .Reply(answer_response(plain_answer(500, error.message))) }
+    if !is_modern && !is_initialize { begin_legacy(mut session, text_header(head, "mcp-protocol-version")) }
+    let event = session.feed(body)
+    let job: Option<Job> = match event { .Some(asked) => job_of(asked, visitor.caller), .None => .None }
+    if job is .Some(work) {
+        open_reply(traffic, flight)
+        let _ = traffic.steps.send(.Open { flight, lease: visitor.lease, session, job: work })
+        return .Pull { head: event_stream_head(), flight: http.FlightId.new(flight) }
+    }
+    let messages = session.take_outbound()
+    if messages.is_empty() { return .Reply(http.Response.empty(202)) }
+    let message = messages[0].bytes.view_of()
+    let status = if is_modern { status_of(std.json.Value.parse_bytes(message) ?? std.json.Value.Null, is_modern, is_malformed) } else { 200 }
+    if status == 200 { return .Reply(event_response(message)) }
+    .Reply(answer_response(HttpAnswer { status, content_type: "application/json", body: std.text.from_utf8_lossy(message) }))
+}
+
+/// Without sessions, a legacy client does not repeat its handshake, and the header has the revision. `mcp`
+/// answers only after a handshake, so it gets one here.
+priv fn begin_legacy(mut session: mcp.Session, revision: Option<str>) {
+    let version = agent_tools.schema.string(revision ?? "2025-03-26").encode()
+    let _ = session.feed("{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{\"protocolVersion\":$version,\"capabilities\":{},\"clientInfo\":{\"name\":\"http\",\"version\":\"0\"}}}")
+    let _ = session.feed("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")
+    let _ = session.take_outbound()
+}
+
+// --- Calls ---
+
+/// A request whose tool runs, or waits for a worker.
+priv struct Flight {
+    flight: u64
+    lease: u64
+    request: mcp.CallId
+    call: agent_tools.CallId
+    session: mcp.Session
+}
+
+/// Runs the tools of all requests until [[Step.End]].
+priv fn serve_calls(server: ToolServer, traffic: Traffic, handle: http.ServerHandle) needs { ServerHost, std.sys.Clock } {
+    // The channel closes with its last sink, so one stays open between calls.
+    let kept = traffic.steps.sink()
+    defer std.sync.Sink.release(move kept)
+    let jobs = std.sync.Channel.new<Job>(0)
+    scope {
+        let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        let flights: Vec<Flight> = []
+        let is_open = true
+        let has_news = false
+        let last_beat = std.sys.Clock.now()
+        while is_open || !flights.is_empty() {
+            // One wake for all that happened, before it waits.
+            let next = match traffic.steps.try_recv() {
+                .Ok(step) => Option<Step>.Some(step),
+                .Err(_) => {
+                    if has_news { handle.wake() }
+                    has_news = false
+                    traffic.steps.recv_timeout(KEEP_ALIVE_NS).ok()
+                },
+            }
+            match next {
+                .Some(.Open { flight, lease, session, job }) => if is_open {
+                    CallWatch.begin(job.call, job.request, traffic.steps.sink())
+                    flights.push(Flight { flight, lease, request: job.request, call: job.call, session })
+                    if flights.len() > workers.len() && workers.len() < MAX_WORKERS {
+                        workers.push_linear(fork { work(server, jobs, traffic.steps) })
+                    }
+                    let _ = jobs.send(job)
+                } else {
+                    push_reply(traffic, flight, b"", true)
+                    has_news = true
+                },
+                .Some(.Progress { request, call, done, total, message }) => {
+                    if flights.find_index({ open => open.call == call }) is .Some(at) {
+                        let _ = flights[at].session.notify_progress(request, progress_report(done, total, message))
+                        write_events(traffic, mut flights[at], false)
+                        has_news = true
+                    }
+                },
+                .Some(.Done { request, call, reply }) => {
+                    CallWatch.end(call)
+                    if flights.find_index({ open => open.call == call }) is .Some(at) {
+                        answer(mut flights[at].session, request, reply)
+                        write_events(traffic, mut flights[at], true)
+                        flights.retain { open => open.call != call }
+                        has_news = true
+                    }
+                },
+                .Some(.Gone { flight }) => for open in flights { if open.flight == flight { CallWatch.cancel(open.call) } },
+                .Some(.Revoked { lease }) => for open in flights {
+                    if open.lease == lease {
+                        CallWatch.cancel(open.call)
+                        push_reply(traffic, open.flight, b"", true)
+                        has_news = true
+                    }
+                },
+                .Some(.End { .. }) => {
+                    is_open = false
+                    has_news = true
+                    for open in flights {
+                        CallWatch.cancel(open.call)
+                        push_reply(traffic, open.flight, b"", true)
+                    }
+                },
+                // These come only from standard input.
+                .Some(.Line { .. } | .TooLong) | .None => (),
+            }
+            let now = std.sys.Clock.now()
+            if now.saturating_sub(last_beat) >= KEEP_ALIVE_NS {
+                last_beat = now
+                for open in flights { push_reply(traffic, open.flight, b":\n\n", false) }
+                has_news = true
+            }
+        }
+        handle.wake()
+        jobs.close()
+        Vec.drain_with(move workers) { move worker => worker.join_ok() }
+    }
+    std.sync.Channel.release(move jobs)
+}
+
+priv fn write_events(traffic: Traffic, mut open: Flight, is_done: bool) {
+    let events = std.bytes.Bytes.new()
+    for message in open.session.take_outbound() { events.push_bytes(event_bytes(message.bytes.view_of()).view_of()) }
+    push_reply(traffic, open.flight, events.view_of(), is_done)
+}
+
+/// What the connections of an endpoint need.
+pub bundle HttpHost = { std.sys.Net, std.sys.Poll, std.sys.Clock }
+
+priv fn http_config() -> http.Config { http.Config { max_body: mcp.DEFAULT_MAX_MESSAGE_BYTES } }
+
+/// Runs `bound` on the calling task until its handle is shut down. Answers with the failure that ended it.
+priv fn run_endpoint(server: ToolServer, move bound: http.BoundServer, handle: http.ServerHandle, traffic: Traffic, policy: NamePolicy) -> Option<str>
+    needs { ServerHost, HttpHost, Gatekeeper } {
+    scope {
+        let calls = fork { serve_calls(server, traffic, handle) }
+        let failure: Option<str> = provide {
+            http.WorkerLane.None, http.SseHub.None, http.PipeLane.None, http.Ticker.None, McpExchange(server, traffic, policy),
+        } {
+            try {
+                http.BoundServer.run(move bound)?
+                .None
+            } catch {
+                std.sys.IoError { kind, .. } => .Some("the connections failed: ${kind.message()}"),
+                route => .Some("the endpoint has a wrong route: $route"),
+            }
+        }
+        let _ = traffic.steps.send(.End { failure: .None })
+        calls.join_ok()
+        failure
+    }
+}
