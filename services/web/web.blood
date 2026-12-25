@@ -1,0 +1,95 @@
+/// Bounded web reads. A read is limited to HTTPS, to the hosts of its [[Policy]], to public
+/// addresses, to 3 redirects, 10 seconds and 1 MiB.
+///
+/// TLS comes from Blood's `pkg/tls`, which is early pre-alpha and unaudited.
+namespace web
+
+priv const MAX_REDIRECTS: u64 = 3
+priv const TOTAL_TIMEOUT_NS: u64 = 10_000_000_000
+
+/// The text of one page. It comes from outside and is never trusted.
+@derive(std.Eq, std.Show, std.Json)
+pub struct ReadResult {
+    pub source: str,
+    pub untrusted: bool,
+    pub url: str,
+    pub final_url: str,
+    pub fetched_at: str,
+    pub content_type: str,
+    pub text: str,
+    pub truncated: bool,
+}
+
+pub struct Client {
+    priv policy: Policy,
+    priv session: Limit,
+}
+
+pub fn Client.new(move policy: Policy) -> Client {
+    Client { policy, session: Limit.new() }
+}
+
+pub fn Client.policy(client: Client) -> Policy {
+    client.policy.clone()
+}
+
+/// Reads `requested`. `process` is the limit shared by every client of the process.
+// greybeard: a DNS lookup cannot be interrupted, so a slow resolver can pass the 10 seconds before
+// the read fails.
+pub fn Client.read(mut client: Client, mut process: Limit, requested: str) -> ReadResult
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
+    fails { Error } {
+    provide { http.tls.Live } {
+        read_over_tls(mut client, mut process, requested)?
+    }
+}
+
+priv fn read_over_tls(mut client: Client, mut process: Limit, requested: str) -> ReadResult
+    needs { http.Tls, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Dns }
+    fails { Error } {
+    provide { PublicLookup(client.policy.allowed_hosts.clone()), LiveBackend } {
+        read_through(mut client, mut process, requested)?
+    }
+}
+
+priv fn read_through(mut client: Client, mut process: Limit, requested: str) -> ReadResult
+    needs { WebBackend, std.sys.Clock }
+    fails { Error } {
+    let started = std.sys.Clock.now()
+    take_read(mut process, mut client.session, started)?
+    let current = validate_url(requested, client.policy.allowed_hosts)?
+    loop (redirects: u64 = 0) {
+        let elapsed = std.sys.Clock.now().saturating_sub(started)
+        let remaining_ms = TOTAL_TIMEOUT_NS.saturating_sub(elapsed) / 1_000_000
+        // A zero timeout would switch the limit off in the transport.
+        if remaining_ms == 0 { fail Error.DeadlineSpent }
+        let response = WebBackend.get(current.href(), remaining_ms)?
+        let .Some(location) = response.location else {
+            break read_result(requested, current.href(), response)?
+        }
+        if redirects == MAX_REDIRECTS { fail Error.TooManyRedirects }
+        let next = try { current.resolve(location)? } catch {
+            std.Malformed { .. } => fail Error.InvalidRedirect,
+        }
+        current = validate_url(next.href(), client.policy.allowed_hosts)?
+        continue(redirects + 1)
+    }
+}
+
+priv fn read_result(requested: str, final_url: str, response: WebResponse) -> ReadResult
+    needs { std.sys.Clock }
+    fails { Error } {
+    let content_type = accepted_content_type(response.content_type)?
+    let (body, truncated) = bounded_text(response.body.view_of())
+    let seconds = std.sys.Clock.wall().ns / 1_000_000_000
+    ReadResult {
+        source: "web",
+        untrusted: true,
+        url: requested.clone(),
+        final_url: final_url.clone(),
+        fetched_at: std.time.format_rfc3339(std.time.Timestamp { ns: seconds * 1_000_000_000 }),
+        text: strip_active_content(body, content_type)?,
+        content_type,
+        truncated,
+    }
+}

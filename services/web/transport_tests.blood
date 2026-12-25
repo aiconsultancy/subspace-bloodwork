@@ -1,0 +1,287 @@
+namespace web
+
+/// Records each dial. A dial succeeds only when `accept` is true.
+priv layer RecordNet(dials: std.sync.Shared<std.sync.Mutex<Vec<str>>>, accept: bool): std.sys.Net {
+    fn socket(_family: std.sys.IpFamily, _kind: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, "unused") }
+    fn listen(_addr: std.sys.SocketAddr, _options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, "unused") }
+    fn accept(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, "unused") }
+    fn accept_nonblocking(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, "unused") }
+    fn connect(addr: std.sys.SocketAddr, _timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
+        let shown: str = std.text.show(addr)
+        std.sync.Shared.with_mutex(dials, { mut list => list.push(shown.clone()) })
+        if !accept { fail std.sys.io_of(std.os.ECONNREFUSED, "refused") }
+        std.os.from_raw(77)
+    }
+    fn connect_start(_addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, "unused") }
+    fn connect_finish(_fd: std.os.Fd) fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, "unused") }
+    fn set_nonblocking(_fd: std.os.Fd, _on: bool) fails { std.sys.IoError } { () }
+    fn local_port(_fd: std.os.Fd) -> u16 fails { std.sys.IoError } { 0 }
+    fn send(_fd: std.os.Fd, _bytes: [u8]) fails { std.sys.IoError } { () }
+    fn send_from(_fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } { tx.len() - from }
+    fn send_vectored2(_fd: std.os.Fd, a: [u8], b: [u8]) -> u64 fails { std.sys.IoError } { a.len + b.len }
+    fn try_sendfile_os(_fd: std.os.Fd, _file: std.sys.NativeFileFd, _offset: u64, _len: u64) -> Option<u64> fails { std.sys.IoError } { .None }
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> { .None }
+    fn recv_upto(_fd: std.os.Fd, mut _into: std.bytes.Bytes, _max: u64) -> u64 fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.WouldBlock, "would block") }
+    fn readable(_fd: std.os.Fd) -> u64 fails { std.sys.IoError } { 0 }
+    fn shutdown_write(_fd: std.os.Fd) fails { std.sys.IoError } { () }
+    fn bind(_fd: std.os.Fd, _addr: std.sys.SocketAddr) fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, "unused") }
+    fn send_to(_fd: std.os.Fd, _addr: std.sys.SocketAddr, _bytes: [u8]) -> u64 fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, "unused") }
+    fn recv_from(_fd: std.os.Fd, mut _into: std.bytes.Bytes, _max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, "unused") }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        let _ = std.os.into_raw(move fd)
+    }
+}
+
+/// Answers the first lookup with a public address and every later one with loopback.
+priv layer RebindingDns(lookups: std.sync.Shared<std.sync.Mutex<Vec<str>>>): std.sys.Dns {
+    fn resolve(host: str) -> Vec<str> fails { std.sys.DnsError } {
+        let count = std.sync.Shared.with_mutex(lookups, { mut seen =>
+            seen.push(host.clone())
+            seen.len()
+        })
+        let answer: Vec<str> = if count == 1 { ["93.184.216.34"] } else { ["127.0.0.1"] }
+        answer
+    }
+}
+
+/// One scripted reply per TLS connection, in place of a server.
+priv struct Script {
+    priv replies: Vec<str>,
+    priv names: Vec<str>,
+    priv requests: Vec<str>,
+    priv at: u64,
+}
+
+priv layer ScriptedTls(cap: http.TlsMintCap, script: std.sync.Shared<std.sync.Mutex<Script>>): http.Tls {
+    fn connect(_token: u64, config: http.TlsConnectConfig) -> http.TlsOpened fails { http.ClientError } {
+        fail http.ClientError.Request { method: .Get, url: config.server_name.clone(), kind: .Cancelled }
+    }
+    fn connect_start(_token: u64, config: http.TlsConnectConfig) -> http.TlsStream fails { http.ClientError } {
+        std.sync.Shared.with_mutex(script, { mut s =>
+            s.names.push(config.server_name.clone())
+            s.at = 0
+        })
+        http.TlsStream.mint(cap, 1, 1)
+    }
+    fn handshake_within(_s: http.TlsStream, _timeout_ns: Option<u64>) -> Option<http.TlsAlpn> fails { http.ClientError } {
+        .Some(.Http11)
+    }
+    fn read_within(_s: http.TlsStream, max_bytes: u64, _timeout_ns: Option<u64>) -> Option<Vec<u8>> fails { http.ClientError } {
+        let data = std.sync.Shared.with_mutex(script, { mut s =>
+            let reply: [u8] = s.replies[s.names.len() - 1]
+            let end = std.num.min<u64>(reply.len(), s.at + max_bytes)
+            let chunk = std.slice.to_vec(reply[s.at..end])
+            s.at = end
+            chunk
+        })
+        .Some(data)
+    }
+    fn write_some_within(_s: http.TlsStream, data: [u8], _timeout_ns: Option<u64>) -> Option<u64> fails { http.ClientError } {
+        let text = std.text.from_utf8_lossy(data)
+        std.sync.Shared.with_mutex(script, { mut s => s.requests.push(text.clone()) })
+        .Some(data.len())
+    }
+    fn peer_info(_s: http.TlsStream) -> http.TlsPeerInfo fails { http.ClientError } {
+        http.TlsPeerInfo { server_name: "", alpn: .Http11 }
+    }
+    fn close(move s: http.TlsStream) {
+        let _ = http.TlsStream.unpack(cap, move s)
+    }
+}
+
+priv fn open_policy() -> Policy {
+    Policy { allowed_hosts: ["example.com", "other.example.com", "93.184.216.34"] }
+}
+
+/// What one read did: its error text or final URL and text, and every address it dialled.
+priv struct Outcome {
+    priv message: str = "",
+    priv final_url: str = "",
+    priv text: str = "",
+    priv truncated: bool = false,
+    priv dials: Vec<str> = [],
+    priv names: Vec<str> = [],
+    priv requests: Vec<str> = [],
+}
+
+priv fn read_outcome(url: str) -> Outcome
+    needs { http.Tls, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Dns } {
+    let client = Client.new(open_policy())
+    let process = Limit.new()
+    try {
+        let result = read_over_tls(mut client, mut process, url)?
+        Outcome { final_url: result.final_url.clone(), text: result.text.clone(), truncated: result.truncated }
+    } catch {
+        err => Outcome { message: err.message() },
+    }
+}
+
+/// Runs the real transport, lookup and filter over scripted DNS, sockets and TLS.
+priv fn scripted(url: str, move replies: Vec<str>, records: [(str, str)]) -> Outcome {
+    let dials = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex<Vec<str>>(dials)
+    let script = std.sync.Shared.new_mutex<Script>(Script { replies, names: [], requests: [], at: 0 })
+    defer std.sync.Shared.release_mutex<Script>(script)
+    let outcome = provide {
+        std.sys.Clock.Test, std.sys.Poll.Test, std.sys.Dns.Memory, RecordNet(dials, true),
+        ScriptedTls(http.TlsIssuer.next(), script),
+    } {
+        for (host, address) in records {
+            let answer: Vec<str> = [address.clone()]
+            std.sys.DnsTable.set(host, answer)
+        }
+        read_outcome(url)
+    }
+    outcome.dials = std.sync.Shared.with_mutex(dials, { mut d => d.clone() })
+    outcome.names = std.sync.Shared.with_mutex(script, { mut s => s.names.clone() })
+    outcome.requests = std.sync.Shared.with_mutex(script, { mut s => s.requests.clone() })
+    outcome
+}
+
+priv fn reply(headers: str, body: str) -> str {
+    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n${headers}Content-Length: ${body.len()}\r\n\r\n$body"
+}
+
+priv fn redirect(location: str) -> str {
+    "HTTP/1.1 302 Found\r\nLocation: $location\r\nContent-Length: 0\r\n\r\n"
+}
+
+/// Runs `Client.read` with the real TLS provider against a network that refuses every dial.
+priv fn refused_dial(url: str, answer: Vec<str>) -> (str, Vec<str>) {
+    let dials = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex<Vec<str>>(dials)
+    let message = provide {
+        std.sys.Clock.Test, std.sys.Poll.Test, std.sys.Random.Fixed, std.sys.TlsRoots.Empty,
+        std.sys.Dns.Memory, RecordNet(dials, false),
+    } {
+        std.sys.DnsTable.set("example.com", answer)
+        try {
+            let client = Client.new(open_policy())
+            let process = Limit.new()
+            let _ = client.read(mut process, url)?
+            "no error"
+        } catch {
+            err => err.message(),
+        }
+    }
+    (message, std.sync.Shared.with_mutex(dials, { mut d => d.clone() }))
+}
+
+test "the dial goes to the address that was checked and the name is looked up once" {
+    let dials = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex<Vec<str>>(dials)
+    let lookups = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex<Vec<str>>(lookups)
+    provide {
+        std.sys.Clock.Test, std.sys.Poll.Test, std.sys.Random.Fixed, std.sys.TlsRoots.Empty,
+        RebindingDns(lookups), RecordNet(dials, false),
+    } {
+        let client = Client.new(open_policy())
+        let process = Limit.new()
+        assert (try client.read(mut process, "https://example.com/")) == .Err(Error.Fetch)
+    }
+    assert std.sync.Shared.with_mutex(lookups, { mut l => l.len() }) == 1
+    let expected: Vec<str> = ["93.184.216.34:443"]
+    assert std.sync.Shared.with_mutex(dials, { mut d => d.clone() }) == expected
+}
+
+test "an answer with one non public address is never dialled" {
+    let answers: Vec<str> = [
+        "127.0.0.1", "10.0.0.1", "169.254.169.254", "100.64.0.1", "0.0.0.0", "224.0.0.1",
+        "255.255.255.255", "192.0.2.1", "::1", "fc00::1", "fe80::1", "ff02::1", "2001:db8::1",
+        "::ffff:127.0.0.1", "::127.0.0.1", "64:ff9b::7f00:1", "2002:7f00:1::", "2001::1",
+        "fe80::1%eth0", "not-an-address",
+    ]
+    for address in answers {
+        let (message, dials) = refused_dial("https://example.com/", ["93.184.216.34", address.clone()])
+        std.test.assert_eq(address, message, "web_read could not fetch the URL")
+        std.test.assert_eq(address, dials.len(), 0)
+    }
+}
+
+test "a name that does not resolve is never dialled" {
+    let (message, dials) = refused_dial("https://other.example.com/", ["93.184.216.34"])
+    assert message == "web_read could not fetch the URL"
+    assert dials.is_empty()
+}
+
+test "a public address literal is dialled without a lookup" {
+    let (_, dials) = refused_dial("https://93.184.216.34:8443/", [])
+    let expected: Vec<str> = ["93.184.216.34:8443"]
+    assert dials == expected
+}
+
+test "a page is read with the host name kept for tls and no fragment or compression" {
+    let outcome = scripted(
+        "https://example.com/a?q=1#part",
+        [reply("", "hello")],
+        [("example.com", "93.184.216.34")],
+    )
+    assert outcome.message == ""
+    assert outcome.text == "hello"
+    assert !outcome.truncated
+    assert outcome.final_url == "https://example.com/a?q=1#part"
+    let names: Vec<str> = ["example.com"]
+    assert outcome.names == names
+    let sent = std.text.join(outcome.requests, "")
+    assert sent.starts_with("GET /a?q=1 HTTP/1.1\r\n")
+    assert sent.contains("Host: example.com\r\n")
+    assert sent.contains("Accept-Encoding: identity\r\n")
+}
+
+test "a redirect to a name with a private address is not dialled" {
+    let outcome = scripted(
+        "https://example.com/",
+        [redirect("https://other.example.com/"), reply("", "secret")],
+        [("example.com", "93.184.216.34"), ("other.example.com", "169.254.169.254")],
+    )
+    assert outcome.message == "web_read could not fetch the URL"
+    let expected: Vec<str> = ["93.184.216.34:443"]
+    assert outcome.dials == expected
+}
+
+test "each redirect hop resolves and dials its own checked address" {
+    let outcome = scripted(
+        "https://example.com/",
+        [redirect("https://other.example.com/x"), reply("", "moved")],
+        [("example.com", "93.184.216.34"), ("other.example.com", "8.8.8.8")],
+    )
+    assert outcome.text == "moved"
+    let expected: Vec<str> = ["93.184.216.34:443", "8.8.8.8:443"]
+    assert outcome.dials == expected
+}
+
+test "a redirect to a cleartext or private literal url is refused" {
+    let records: [(str, str); 1] = [("example.com", "93.184.216.34")]
+    let clear = scripted("https://example.com/", [redirect("http://example.com/")], records[0..1])
+    assert clear.message == "web_read permits HTTPS URLs only"
+    let private_host = scripted("https://example.com/", [redirect("https://127.0.0.1/")], records[0..1])
+    assert private_host.message == "web_read host is not allowed: 127.0.0.1"
+    assert private_host.dials.len() == 1
+}
+
+test "a long body is cut at the limit" {
+    let outcome = scripted(
+        "https://example.com/",
+        [reply("", "a".repeat(BODY_LIMIT + 100_000))],
+        [("example.com", "93.184.216.34")],
+    )
+    assert outcome.truncated
+    assert outcome.text.len() == BODY_LIMIT + "\n[truncated at 1 MiB]".len()
+}
+
+test "a short body a compressed body and an error status are refused" {
+    let records: [(str, str); 1] = [("example.com", "93.184.216.34")]
+    let short = scripted(
+        "https://example.com/",
+        ["HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 9\r\n\r\nab"],
+        records[0..1],
+    )
+    assert short.message == "web_read could not read the response body"
+    let packed = scripted("https://example.com/", [reply("Content-Encoding: gzip\r\n", "x")], records[0..1])
+    assert packed.message == "web_read refuses this content encoding"
+    let missing = scripted("https://example.com/", ["HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"], records[0..1])
+    assert missing.message == "web_read received HTTP 404"
+    let lost = scripted("https://example.com/", ["HTTP/1.1 302 Found\r\nContent-Length: 0\r\n\r\n"], records[0..1])
+    assert lost.message == "web_read received a redirect without a location"
+}

@@ -1,0 +1,210 @@
+namespace web
+
+priv fn policy() -> Policy {
+    Policy { allowed_hosts: ["example.com", "*.example.org"] }
+}
+
+priv fn page(content_type: str, body: str) -> Result<WebResponse, Error> {
+    let bytes: [u8] = body
+    .Ok(WebResponse { content_type: content_type.clone(), body: std.slice.to_vec(bytes) })
+}
+
+priv fn moved(location: str) -> Result<WebResponse, Error> {
+    .Ok(WebResponse { location: .Some(location.clone()) })
+}
+
+/// Answers each hop with the next queued reply.
+priv layer FixtureServer(replies: Vec<Result<WebResponse, Error>>): WebBackend {
+    let served: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+
+    fn get(_url: str, _remaining_ms: u64) -> WebResponse fails { Error } {
+        let at = std.sync.Shared.with_mutex(served, { mut n =>
+            n += 1
+            n - 1
+        })
+        match replies[at].clone() {
+            .Ok(response) => response,
+            .Err(error) => fail error,
+        }
+    }
+}
+
+priv fn message_of(mut client: Client, mut process: Limit, url: str) -> str
+    needs { WebBackend, std.sys.Clock } {
+    try {
+        let _ = read_through(mut client, mut process, url)?
+        "no error"
+    } catch {
+        err => err.message(),
+    }
+}
+
+test "ssrf address table is blocked" {
+    let blocked: Vec<str> = [
+        "127.0.0.1", "10.0.0.1", "172.16.0.1", "192.168.0.1", "169.254.1.1", "169.254.169.254",
+        "100.64.0.1", "0.0.0.0", "224.0.0.1", "::", "::1", "fc00::1", "fe80::1", "ff02::1",
+    ]
+    for address in blocked {
+        std.test.assert_eq(address, is_blocked(std.sys.IpAddr.parse(address)?), true)
+    }
+    assert !is_blocked(std.sys.IpAddr.parse("93.184.216.34")?)
+    let rebinding: Vec<std.sys.IpAddr> = [
+        std.sys.IpAddr.parse("93.184.216.34")?,
+        std.sys.IpAddr.parse("127.0.0.1")?,
+    ]
+    assert !addresses_are_public(rebinding.view_of())
+}
+
+test "allow list wildcard matches exactly one leading label" {
+    let allowed = policy().allowed_hosts
+    assert host_allowed("example.com", allowed.view_of())
+    assert host_allowed("docs.example.org", allowed.view_of())
+    assert !host_allowed("example.org", allowed.view_of())
+    assert !host_allowed("a.b.example.org", allowed.view_of())
+}
+
+test "redirects are revalidated and bounded" {
+    provide { std.sys.Clock.Fixed } {
+        let next = "https://example.com/next"
+        let replies1: Vec<Result<WebResponse, Error>> = [moved(next), moved(next), moved(next), moved(next)]
+        provide { FixtureServer(replies1) } {
+            let client = Client.new(policy())
+            let process = Limit.new()
+            let message = message_of(mut client, mut process, "https://example.com/start")
+            assert message.contains("three redirects")
+        }
+        let replies2: Vec<Result<WebResponse, Error>> = [moved("https://blocked.invalid/")]
+        provide { FixtureServer(replies2) } {
+            let client = Client.new(policy())
+            let process = Limit.new()
+            let message = message_of(mut client, mut process, "https://example.com/")
+            assert message.contains("not allowed")
+        }
+    }
+}
+
+test "body content and active content are bounded" {
+    provide { std.sys.Clock.Fixed } {
+        let body = "a".repeat(BODY_LIMIT + 1)
+        let replies3: Vec<Result<WebResponse, Error>> = [page("text/plain", body)]
+        provide { FixtureServer(replies3) } {
+            let client = Client.new(policy())
+            let process = Limit.new()
+            let result = read_through(mut client, mut process, "https://example.com/")?
+            assert result.truncated
+            assert result.text.ends_with("[truncated at 1 MiB]")
+        }
+        let html = "<h1>Evidence</h1><script>steal()</script><style>x{}</style><p>safe</p>"
+        let replies4: Vec<Result<WebResponse, Error>> = [page("text/html; charset=utf-8", html)]
+        provide { FixtureServer(replies4) } {
+            let client = Client.new(policy())
+            let process = Limit.new()
+            let result = read_through(mut client, mut process, "https://example.com/")?
+            assert result.text.contains("Evidence")
+            assert result.text.contains("safe")
+            assert !result.text.contains("steal")
+        }
+    }
+}
+
+test "envelope content type deadline and rate limits are enforced" {
+    provide { std.sys.Clock.Fixed } {
+        let replies5: Vec<Result<WebResponse, Error>> = [page("image/png", "")]
+        provide { FixtureServer(replies5) } {
+            let client = Client.new(policy())
+            let process = Limit.new()
+            let message = message_of(mut client, mut process, "https://example.com/")
+            assert message.contains("content type")
+        }
+        let replies: Vec<Result<WebResponse, Error>> = []
+        for _ in 0..11 {
+            replies.push(page("application/json", "{}"))
+        }
+        provide { FixtureServer(replies) } {
+            let client = Client.new(policy())
+            let process = Limit.new()
+            for _ in 0..10 {
+                let result = read_through(mut client, mut process, "https://example.com/")?
+                assert result.untrusted
+                assert result.source == "web"
+                assert result.final_url == "https://example.com/"
+            }
+            assert message_of(mut client, mut process, "https://example.com/").contains("rate limit")
+        }
+        let replies6: Vec<Result<WebResponse, Error>> = [.Err(Error.Timeout)]
+        provide { FixtureServer(replies6) } {
+            let client = Client.new(policy())
+            let process = Limit.new()
+            let message = message_of(mut client, mut process, "https://example.com/")
+            assert message.contains("deadline")
+        }
+    }
+}
+
+test "invalid urls are refused before the fixture server" {
+    let none: Vec<Result<WebResponse, Error>> = []
+    provide { std.sys.Clock.Fixed, FixtureServer(none) } {
+        let client = Client.new(policy())
+        let process = Limit.new()
+        let urls: Vec<str> = ["http://example.com", "https://user@example.com", "https://blocked.invalid"]
+        for url in urls {
+            std.test.assert_eq(url, (try read_through(mut client, mut process, url)) is .Err(_), true)
+        }
+    }
+}
+
+priv layer FixtureProvider: SearchProvider {
+    fn id() -> str { "fixture" }
+
+    fn search(query: str) -> std.json.Value fails { SearchError } {
+        let keys: buf<str> = std.buf.new<str>()
+        let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        keys.push("received")
+        values.push(std.json.Value.Str { value: query.clone() })
+        std.json.Value.Object { keys, values }
+    }
+}
+
+test "provider receives the query only" {
+    provide { FixtureProvider } {
+        assert SearchProvider.id() == "fixture"
+        let answer = try { SearchProvider.search("terms")? } catch {
+            SearchError { message } => std.json.Value.Str { value: message.clone() },
+        }
+        assert std.json.encode(answer) == r#"{"received":"terms"}"#
+    }
+}
+
+test "the rate limit refills one read every six seconds across clients" {
+    let replies7: Vec<Result<WebResponse, Error>> = [page("text/plain", "a"), page("text/plain", "b")]
+    provide { std.sys.Clock.Test, FixtureServer(replies7) } {
+        let process = Limit.new()
+        let spent = Client.new(policy())
+        for _ in 0..10 {
+            assert message_of(mut spent, mut process, "http://example.com") == Error.NotHttps.message()
+        }
+        let fresh = Client.new(policy())
+        assert message_of(mut fresh, mut process, "https://example.com/").contains("rate limit")
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 6_000_000_000 })
+        assert read_through(mut fresh, mut process, "https://example.com/")?.text == "a"
+        assert message_of(mut fresh, mut process, "https://example.com/").contains("rate limit")
+    }
+}
+
+test "a spent deadline stops the next hop" {
+    let replies8: Vec<Result<WebResponse, Error>> = []
+    provide { std.sys.Clock.Test, FixtureServer(replies8) } {
+        std.sys.Clock.Test.set_step(std.time.Duration { ns: 11_000_000_000 })
+        let client = Client.new(policy())
+        let process = Limit.new()
+        let message = message_of(mut client, mut process, "https://example.com/")
+        assert message == "web_read exceeded its 10 second deadline"
+    }
+}
+
+test "silent hosts follow the same matching and an unreadable url is not silent" {
+    let quiet = Policy { silent_hosts: ["*.example.org"] }
+    assert quiet.allows_silently("https://docs.example.org/a")
+    assert !quiet.allows_silently("https://example.org/")
+    assert !quiet.allows_silently("not a url")
+}

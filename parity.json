@@ -264,8 +264,8 @@
       "package": "web",
       "rust_lines": 689,
       "rust_tests": 7,
-      "ported_tests": 0,
-      "status": "todo"
+      "ported_tests": 7,
+      "status": "ported"
     },
     {
       "name": "subspace-workos-auth",

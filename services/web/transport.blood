@@ -1,0 +1,96 @@
+namespace web
+
+priv const CONNECT_TIMEOUT_MS: u64 = 5_000
+
+/// One HTTP exchange with no redirect followed.
+priv struct WebResponse {
+    pub location: Option<str> = .None,
+    pub content_type: str = "",
+    pub body: Vec<u8> = [],
+}
+
+/// One hop of a read. Private to the package so that a caller cannot replace the checked transport.
+priv service WebBackend {
+    fn get(url: str, remaining_ms: u64) -> WebResponse fails { Error };
+}
+
+priv fn transport_error(err: http.ClientError, otherwise: Error) -> Error {
+    match err {
+        .Request { kind: http.RequestError.Timeout { .. }, .. } => .Timeout,
+        .Request { .. } | .Response { .. } => otherwise,
+    }
+}
+
+/// Sends the URL without its fragment and asks for no compression, because nothing here
+/// decompresses.
+priv fn request_for(url: str, remaining_ms: u64) -> http.ClientRequest fails { Error } {
+    let end = url.find("#") ?? url.len()
+    let timeout = http.ClientTimeout {
+        connect_ms: std.num.min<u64>(CONNECT_TIMEOUT_MS, remaining_ms),
+        headers_ms: remaining_ms,
+        total_ms: remaining_ms,
+        idle_ms: remaining_ms,
+    }
+    try {
+        http.ClientRequest.get(url[0..end].clone())
+            .with_header("User-Agent", "subspace-web")?
+            .with_header("Accept-Encoding", "identity")?
+            .with_timeout(timeout)
+    } catch {
+        _ => fail Error.Fetch,
+    }
+}
+
+priv fn open_stream(req: http.ClientRequest) -> http.HttpStream
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup }
+    fails { Error } {
+    try { http.HttpStream.open(req, http.StreamConfig {})? } catch {
+        err => fail transport_error(err, .Fetch),
+    }
+}
+
+/// Reads until the body ends or passes [[BODY_LIMIT]].
+priv fn read_body(mut stream: http.HttpStream) -> Vec<u8>
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error } {
+    let body: Vec<u8> = []
+    try {
+        while body.len() <= BODY_LIMIT {
+            let .Some(chunk) = http.HttpStream.next_chunk(mut stream)? else { break }
+            body.push_bytes(chunk.view_of())
+        }
+    } catch {
+        err => fail transport_error(err, .BodyRead),
+    }
+    body
+}
+
+priv fn response_from(mut stream: http.HttpStream) -> WebResponse
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error } {
+    let status = stream.status()
+    if status >= 300 && status < 400 {
+        let .Some(location) = stream.header("location") else { fail Error.MissingLocation }
+        return WebResponse { location: .Some(location.clone()) }
+    }
+    if status < 200 || status >= 300 { fail Error.Status { status } }
+    let headers = stream.headers()
+    if headers.contains("content-encoding") {
+        let encodings = headers.get_all("content-encoding")
+        if encodings.is_empty() || !encodings.view_of().all({ e => std.text.eq_ignore_ascii_case(e, "identity") }) {
+            fail Error.ContentEncoding
+        }
+    }
+    let content_type = stream.header("content-type") ?? ""
+    WebResponse { content_type: content_type.clone(), body: read_body(mut stream)? }
+}
+
+/// Dials only what `http.HostLookup` returns; HTTPS only and public addresses only, by the
+/// defaults of `http.StreamConfig`.
+priv layer LiveBackend: WebBackend needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } {
+    fn get(url: str, remaining_ms: u64) -> WebResponse fails { Error } {
+        let stream = open_stream(request_for(url, remaining_ms)?)?
+        defer http.HttpStream.close(move stream)
+        response_from(mut stream)?
+    }
+}

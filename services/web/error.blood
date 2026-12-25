@@ -1,0 +1,45 @@
+namespace web
+
+/// Why a web read was refused or failed. [[Error.message]] is the text shown to a caller.
+@derive(std.Eq, std.Show)
+pub enum Error {
+    InvalidUrl,
+    NotHttps,
+    UserInfo,
+    NoHost,
+    HostNotAllowed { host: str },
+    NonPublicAddress,
+    RateLimited,
+    DeadlineSpent,
+    Timeout,
+    Fetch,
+    BodyRead,
+    Status { status: u16 },
+    MissingLocation,
+    InvalidRedirect,
+    TooManyRedirects,
+    ContentType,
+    ContentEncoding,
+}
+
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .InvalidUrl => "web_read requires a valid HTTPS URL",
+        .NotHttps => "web_read permits HTTPS URLs only",
+        .UserInfo => "web_read refuses user information in URLs",
+        .NoHost => "web_read URL has no host",
+        .HostNotAllowed { host } => "web_read host is not allowed: $host",
+        .NonPublicAddress => "web_read refuses a non-public address",
+        .RateLimited => "web_read rate limit exceeded",
+        .DeadlineSpent => "web_read exceeded its 10 second deadline",
+        .Timeout => "web_read exceeded its deadline",
+        .Fetch => "web_read could not fetch the URL",
+        .BodyRead => "web_read could not read the response body",
+        .Status { status } => "web_read received HTTP $status",
+        .MissingLocation => "web_read received a redirect without a location",
+        .InvalidRedirect => "web_read received an invalid redirect",
+        .TooManyRedirects => "web_read refused more than three redirects",
+        .ContentType => "web_read refuses this content type",
+        .ContentEncoding => "web_read refuses this content encoding",
+    }
+}

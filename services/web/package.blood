@@ -1,0 +1,13 @@
+/// Bounded, SSRF-safe web reads and the provider boundary for optional web search.
+///
+/// TLS comes from Blood's `pkg/tls`, which is early pre-alpha and unaudited. Do not rely on it in
+/// production.
+Package {
+    name: "web"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http.tls", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "ratelimit", source: .Blood, caps: [] }
+    ]
+}
