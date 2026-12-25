@@ -1,0 +1,9 @@
+namespace charts
+
+test "the guide names its source and the supported chart types" {
+    assert GUIDE.contains("microsoft/flint-chart")
+    assert GUIDE.contains("MIT")
+    assert GUIDE.contains("Stacked Bar Chart")
+    assert GUIDE.contains("semantic_types")
+    assert !GUIDE.contains("Vega-Lite escape hatch")
+}

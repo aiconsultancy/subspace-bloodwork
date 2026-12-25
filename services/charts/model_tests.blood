@@ -17,7 +17,7 @@ test "a point chart is the one whose series carry points" {
     assert !points.is_empty()
 }
 
-test "the description names the title, the kind and the size" {
+test "the description names the title the kind and the size" {
     let model = ChartModel {
         stacked: true,
         title: "Daily cost",
@@ -28,7 +28,7 @@ test "the description names the title, the kind and the size" {
     assert ChartModel.default().description() == "bar chart, 0 series, 0 values"
 }
 
-test "the model round trips through JSON for the gallery file" {
+test "the model round trips through json for the gallery file" {
     let model = ChartModel {
         kind: .Doughnut,
         orientation: .Horizontal,
