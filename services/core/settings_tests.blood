@@ -407,7 +407,7 @@ test "invalid edits are safe and leave original bytes" {
 }
 
 // The real disk: an in-memory file system has no permissions.
-@target(os: "linux")
+@target(os: "linux", os: "macos")
 test "new and existing files are private and loadable" {
     provide { std.sys.Host, core.former_ids.Installed.Live, core.config.ChatDefault.Live } {
         let dir = std.test.TempDir.new()?

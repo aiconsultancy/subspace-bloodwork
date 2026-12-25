@@ -4,7 +4,8 @@
 Run it by hand, never in CI. It only reads. See apps/github-read/README.md.
 
     blood build github_read.main -o target/github-read
-    ./scripts/live-github.py
+    ./scripts/live-github.py              # everything
+    ./scripts/live-github.py --only-tls   # no gh and no token
 
 It needs `gh` with a signed-in account, `git`, and OpenSSL 3.4 or later. It prints names, counts and
 times, and never the token.
@@ -17,11 +18,14 @@ parser.add_argument("--repo", default="aiconsultancy/subspace-bloodwork")
 parser.add_argument("--pull", type=int, default=50, help="a merged pull request with checks")
 parser.add_argument("--commit", default="ef239bf3f54fcd7c3f293c927a0f7f6791327c1d")
 parser.add_argument("--folder", default="clients/github")
+parser.add_argument("--only-tls", action="store_true", help="only the TLS cases, without gh and without a token")
 options = parser.parse_args()
 
 failures, written = [], []
-token = subprocess.run(["gh", "auth", "token", "--hostname", "github.com"], capture_output=True, text=True, check=True).stdout.strip()
-secrets = [token, base64.b64encode(f"x-access-token:{token}".encode()).decode()]
+secrets = []
+if not options.only_tls:
+    token = subprocess.run(["gh", "auth", "token", "--hostname", "github.com"], capture_output=True, text=True, check=True).stdout.strip()
+    secrets = [token, base64.b64encode(f"x-access-token:{token}".encode()).decode()]
 
 
 def report(name, good, detail=""):
@@ -264,7 +268,9 @@ def certificates(work):
 
 with tempfile.TemporaryDirectory(prefix="live-github-") as folder:
     work = pathlib.Path(folder)
-    refusals(work, compare_reads(work))
+    if not options.only_tls:
+        refusals(work, compare_reads(work))
+    probe("TLS, api.github.com with the certificates of this computer", ["--api-url", "https://api.github.com"], False, "HTTP ")
     certificates(work)
 report("no token in any output of the program", not any(secret in text for secret in secrets for text in written))
 print(f"\n{len(failures)} failed" if failures else "\nall passed")

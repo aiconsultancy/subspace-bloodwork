@@ -14,7 +14,7 @@ test "platform env holds synthetic roots without reading the host" {
     assert env.xdg_state_home == .None
 }
 
-@target(os: "linux")
+@target(os: "linux", os: "macos")
 test "the process environment gives the home and the non-empty overrides" {
     provide { std.sys.Env.Test } {
         assert (try PlatformEnv.from_process()).err() == .Some(.MissingHome("HOME"))
@@ -23,7 +23,7 @@ test "the process environment gives the home and the non-empty overrides" {
         std.sys.Env.Test.set("XDG_STATE_HOME", "")
         let env = PlatformEnv.from_process()?
         assert env == PlatformEnv {
-            os: .Linux,
+            os: if std.os.target() is .MacOs { .Macos } else { .Linux },
             home: path("/home/fixture"),
             xdg_config_home: .Some(path("/custom/config")),
         }

@@ -167,7 +167,7 @@ priv fn set_mode(path: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoEr
 }
 
 // The real disk: an in-memory file system has no permissions.
-@target(os: "linux")
+@target(os: "linux", os: "macos")
 test "tokens in a file others can read are ignored" {
     provide { std.sys.Host, ChatDefault.Live, core.former_ids.Installed.Live } {
         let dir = std.test.TempDir.new()?
@@ -355,14 +355,17 @@ test "board settings load without their declared secrets" {
     }
 }
 
-@target(os: "linux")
+@target(os: "linux", os: "macos")
 test "the config file follows the platform config directory" {
     provide { product.Naming.Live(.Stable), std.sys.Env.Test } {
         assert place() == "the config file"
         std.sys.Env.TestControl.set("HOME", "/home/me")
-        assert path() == .Some("/home/me/.config/subspace/config.json")
+        let on_macos = "/home/me/Library/Application Support/subspace/config.json"
+        let is_macos = std.os.target() is .MacOs
+        assert path() == .Some(if is_macos { on_macos.clone() } else { "/home/me/.config/subspace/config.json" })
         std.sys.Env.TestControl.set("XDG_CONFIG_HOME", "/cfg")
-        assert place() == "/cfg/subspace/config.json"
+        // macOS does not use the variable.
+        assert place() == if is_macos { on_macos } else { "/cfg/subspace/config.json" }
     }
 }
 

@@ -110,6 +110,14 @@ test "a stopped server ends a call that runs" {
     } }
 }
 
+/// How many connections the system lets wait, whatever a program asks for. Linux allows 4096, more than the test uses.
+priv fn system_queue() -> u64 needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    if !(std.os.target() is .MacOs) { return 500 }
+    let command = std.sys.command("/usr/sbin/sysctl")
+    for argument in ["-n", "kern.ipc.somaxconn"] { command.args.push(argument.clone()) }
+    std.num.parse_u64(std.sys.Process.run_status(command)?.stdout.trim())?
+}
+
 test "many clients can connect before the server takes the first" {
     provide { std.sys.Host } {
         let listening = HttpServer.bind(HttpOptions { bind: std.sys.SocketAddr.localhost(0) })?
@@ -123,6 +131,6 @@ test "many clients can connect before the server takes the first" {
             connected += 1
         }
         Vec.drain_with(move open) { move fd => std.sys.Net.close_quiet(move fd) }
-        assert connected == 500
+        assert connected == std.num.min(500, system_queue()?)
     }
 }

@@ -61,6 +61,18 @@ jobs:
       - name: Test
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: time blood test --all-errors 2>&1 | tee target/macos/test.txt
+      - name: Count the keyring tests that could not run
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        # They pass where there is no Linux keyring, and say so in their output.
+        run: |
+          blood test services/core-secret-service --skip-tag slow --show-output 2>&1 | tee target/macos/keyring.txt
+          echo "not run: $(grep -c 'not run:' target/macos/keyring.txt)"
+      - name: Try TLS with a local server, and GitHub without a token
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: |
+          blood build github_read.main -o target/github-read
+          openssl version
+          ./scripts/live-github.py --only-tls 2>&1 | tee target/macos/tls.txt
       - name: Build the demo
         id: demo
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}

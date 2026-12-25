@@ -234,7 +234,7 @@ test "a space s settings file is its own then a former one then its own path" {
 }
 
 // The real disk: an in-memory file system has no permissions.
-@target(os: "linux")
+@target(os: "linux", os: "macos")
 test "a space s own file that cannot be looked up is still its file" {
     provide { std.sys.Host } {
         let dir = std.test.TempDir.new()?

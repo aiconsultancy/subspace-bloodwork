@@ -95,7 +95,7 @@ test "nested settings and non string secrets are refused" {
 }
 
 // The real disk: an in-memory file system has no permissions.
-@target(os: "linux")
+@target(os: "linux", os: "macos")
 test "web board secrets in a file others can read are ignored" {
     provide { std.sys.Host, ChatDefault.Live, core.former_ids.Installed.Live } {
         let dir = std.test.TempDir.new()?
