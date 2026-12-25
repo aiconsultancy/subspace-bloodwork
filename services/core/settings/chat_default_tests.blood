@@ -1,0 +1,49 @@
+namespace core.settings
+
+priv fn engine_of(text: str) -> core.config.ChatEngine needs {
+    std.sys.Env,
+    core.config.ChatDefault,
+    core.former_ids.Installed,
+} {
+    core.config.parse(text, "/c/config.json").0.chat.engine
+}
+
+// The real disk: a folder in place of the file cannot be read.
+test "product default applies only when the file names no engine" {
+    provide { std.sys.Host } {
+        provide { core.config.ChatDefault.Live, core.former_ids.Installed.Live } {
+            assert core.config.ChatDefault.configure(.Copilot)
+            assert !core.config.ChatDefault.configure(.Pi)
+
+            assert engine_of("{}") == .Copilot
+            assert engine_of(r#"{"chat":{}}"#) == .Copilot
+            assert engine_of(r#"{"chat":{"engine":"off"}}"#) == .Off
+            assert engine_of(r#"{"chat":{"engine":"pi"}}"#) == .Pi
+            assert engine_of("{ nope") == .Copilot
+
+            let dir = std.test.TempDir.new()?
+            defer std.test.TempDir.close_quiet(move dir)
+            let missing = dir.join("missing.json")?
+            let (absent, no_notices) = core.config.load(missing)
+            assert absent.chat.engine == .Copilot
+            assert no_notices.is_empty()
+
+            let unreadable = dir.join("unreadable.json")?
+            std.sys.Fs.make_dir_all(unreadable)?
+            let (refused, notices) = core.config.load(unreadable)
+            assert refused.chat.engine == .Copilot
+            assert notices.len() == 1
+
+            let settings = File.open(missing)?
+            assert settings.values().chat_engine == .Copilot
+            settings.save(settings.values())?
+            assert at(json(missing)?, "chat") is .Some(_)
+            assert at(json(missing)?, "chat.engine") is .None
+
+            let explicit = settings.values()
+            explicit.chat_engine = .Pi
+            settings.save(explicit)?
+            assert at(json(missing)?, "chat.engine") == .Some(std.json.Value.Str("pi"))
+        }
+    }
+}

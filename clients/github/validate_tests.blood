@@ -13,6 +13,12 @@ test "keys and repos" {
     assert (try Repo.parse("o/r x")) is .Err(_)
 }
 
+test "a dot segment is not a repository name" {
+    let refused: Vec<str> = ["../..", "o/..", "./r", "o/."]
+    for bad in refused { std.test.assert_eq(bad, (try Repo.parse(bad)) is .Err(_), true) }
+    assert Repo.parse("o/.github")?.name == ".github"
+}
+
 test "logins and sections" {
     check_login("Alex-J-Example_emu")?
     assert (try check_login("-ann")) is .Err(_)

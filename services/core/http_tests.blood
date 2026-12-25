@@ -1,0 +1,64 @@
+namespace core.http
+
+test "transient statuses are server errors timeouts and rate limits" {
+    let transient: Vec<u16> = [500, 502, 503, 504, 408, 429]
+    for status in transient { assert core.http.status.is_transient(status) }
+    let final_statuses: Vec<u16> = [200, 400, 401, 403, 404]
+    for status in final_statuses { assert !core.http.status.is_transient(status) }
+}
+
+test "is success covers the 2xx range only" {
+    assert core.http.status.is_success(203)
+    assert core.http.status.is_success(200)
+    assert !core.http.status.is_success(300)
+    assert !core.http.status.is_success(core.http.status.BAD_REQUEST)
+    assert !core.http.status.is_success(0)
+}
+
+/// `gh` answering `gh-1`, `gh-2`, ... on each call.
+priv layer Runner.Counting: core.credentials.Runner {
+    let count: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+
+    fn run(program: str, args: Vec<str>, remove: Vec<str>, timeout_ms: u64) -> str fails { core.credentials.RunError } {
+        let next = std.sync.Shared.with_mutex(count, { mut calls =>
+            calls += 1
+            calls
+        })
+        "gh-$next\n"
+    }
+}
+
+priv fn gh_cli(mut credentials: core.credentials.Credentials)
+    -> Result<core.credentials.Credential, core.credentials.Error> needs { core.credentials.Runner }
+{
+    try credentials.gh_cli("fixture-user")
+}
+
+priv fn attempt(mut credentials: core.credentials.Credentials, rejected: [str]) -> str
+    needs { core.credentials.Store, core.credentials.Runner } fails { Error }
+{
+    send_with_retry(mut credentials, { mut c => gh_cli(mut c) }, { credential =>
+        let token = credential.value.expose().to_owned()
+        if rejected.any({ bad => bad == token }) {
+            .Err(.Status { status: 401, message: "rejected" })
+        } else {
+            .Ok(token)
+        }
+    })?
+}
+
+test "a 401 gets a fresh credential and retries once" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, core.Keychain.Unavailable, Runner.Counting } {
+        let credentials = core.credentials.Credentials.new(core.config.Config.new())
+        assert attempt(mut credentials, ["gh-1"])? == "gh-2"
+    }
+}
+
+test "a second 401 is returned" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, core.Keychain.Unavailable, Runner.Counting } {
+        let credentials = core.credentials.Credentials.new(core.config.Config.new())
+        assert (try attempt(mut credentials, ["gh-1", "gh-2"])) is .Err(.Status { status: 401, .. })
+        // Two attempts, and the rejected second token was dropped too.
+        assert attempt(mut credentials, [])? == "gh-3"
+    }
+}

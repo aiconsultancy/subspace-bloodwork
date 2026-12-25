@@ -48,6 +48,7 @@ blood build demo.main -o target/demo
 ```
 
 The exit status is 0 and the output shows more than zero quads and text runs.
+Use [`scripts/capture.sh`](capture.md) to draw pictures and animations of the demo.
 `./target/demo --help` lists the options that choose the Space, the theme and an
 open overlay.
 

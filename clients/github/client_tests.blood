@@ -1,0 +1,170 @@
+namespace client_github
+
+/// The rows, the review decisions, and a failure for the diff sizes.
+priv layer ReviewSection: client_test_support.Answers {
+    fn reply(request: http.ClientRequest, _earlier: [http.ClientRequest]) -> http.StubReply {
+        assert client_test_support.line(request) == "POST /graphql"
+        assert authorization(request) == "Bearer tok"
+        let query = text_at(sent(request), ["variables", "query"]) ?? ""
+        assert query == "is:pr is:open review-requested:@me archived:false sort:updated-desc"
+        let document = sent_document(request)
+        if document.contains("additions") { return client_test_support.json(502, "{}") }
+        let nodes = if document.contains("reviewDecision") {
+            r#"{"__typename":"PullRequest","id":"A","reviewDecision":"APPROVED"}"#
+        } else { "{${pr_fields("A", 1)}},null" }
+        client_test_support.json(200, "{\"data\":{\"search\":{\"issueCount\":9,\"nodes\":[$nodes]}},\"errors\":[{\"type\":\"FORBIDDEN\",\"message\":\"SAML enforcement\"}]}")
+    }
+}
+
+test "a pr section merges three searches" {
+    provide { http.Client.Stub(.empty()), client_test_support.Mock, ReviewSection, client_github.fixture.Signed(.Environment, "ann", "tok"), std.sys.Clock.Fixed } {
+        let section = test_client().section("ann", "review", .None)?
+        assert section.total == 9
+        assert section.items.len() == 1
+        assert section.items[0].state == .Open
+        assert section.items[0].review_decision == .Some(.Approved)
+        assert section.items[0].additions == .None
+        assert client_test_support.requests().len() == 3
+    }
+}
+
+/// Refuses the token `old`, while the user replaces it by `new`.
+priv layer RefusesOld: client_test_support.Answers needs { client_github.fixture.Tokens } {
+    fn reply(request: http.ClientRequest, _earlier: [http.ClientRequest]) -> http.StubReply {
+        if authorization(request) == "Bearer old" {
+            client_github.fixture.Tokens.set("ann", "new")
+            return client_test_support.json(401, r#"{"message":"Bad credentials"}"#)
+        }
+        client_test_support.json(200, r#"{"data":{"viewer":{"login":"ann"}}}"#)
+    }
+}
+
+test "a 401 retries once with a fresh token" {
+    provide { http.Client.Stub(.empty()), client_test_support.Mock, RefusesOld, client_github.fixture.Signed(.Environment, "ann", "old"), std.sys.Clock.Fixed } {
+        assert test_client().viewer_login(.None)? == "ann"
+        assert client_test_support.requests().len() == 2
+    }
+}
+
+test "a second 401 is not retried" {
+    provide { http.Client.Stub(.empty()), client_test_support.Mock, Says(401, "{}"), client_github.fixture.Signed(.Environment, "ann", "t"), std.sys.Clock.Fixed } {
+        let refused = try test_client().viewer_login(.None)
+        assert message_of(refused) == "GitHub rejected the token in GH_TOKEN."
+        assert client_test_support.requests().len() == 2
+    }
+}
+
+priv layer LimitedPull: client_test_support.Answers {
+    fn reply(request: http.ClientRequest, _earlier: [http.ClientRequest]) -> http.StubReply {
+        if client_test_support.line(request) == "GET /repos/o/r/pulls/5" {
+            return client_test_support.json(403, r#"{"message":"API rate limit exceeded for user"}"#)
+        }
+        client_test_support.json(200, r#"{"data":{"repository":{"issueOrPullRequest":null}}}"#)
+    }
+}
+
+test "rate limits and missing items map to statuses" {
+    provide { http.Client.Stub(.empty()), client_test_support.Mock, LimitedPull, client_github.fixture.Signed(.Environment, "ann", "tok"), std.sys.Clock.Fixed, Cache.Memory } {
+        let client = test_client()
+        assert status_of(try client.diff("ann", "o/r#5")) == 429
+        assert status_of(try client.item("ann", "o/r#6")) == 404
+        // The checks run before any request.
+        let before = client_test_support.requests().len()
+        assert status_of(try client.comment("ann", "o/r#6", "   ")) == 400
+        assert status_of(try client.review("ann", "o/r", .Approve, "")) == 400
+        assert client_test_support.requests().len() == before
+    }
+}
+
+test "an environment token gives the one account that it belongs to" {
+    provide { http.Client.Stub(.empty()), client_test_support.Mock, Says(200, viewer_json("U", "ann")), client_github.fixture.Signed(.Environment, "x", "t"), std.sys.Clock.Fixed } {
+        assert test_client().accounts()? == Accounts { logins: ["ann"], active: .Some("ann") }
+    }
+    provide { http.Client.Stub(.empty()), client_test_support.Mock, Says(500, ""), client_github.fixture.Signed(.GhCli, "bob", "t"), std.sys.Clock.Fixed } {
+        assert test_client().accounts()?.logins == ["bob"]
+        assert client_test_support.requests().is_empty()
+    }
+}
+
+test "the owner of a credential is asked once and checked" {
+    let credential = Credential { value: core.Secret.new("t"), source: .Environment("GH_TOKEN") }
+    provide { http.Client.Stub(.empty()), client_test_support.Mock, Says(200, r#"{"login":"ann"}"#), std.sys.Clock.Fixed } {
+        assert test_client().credential_login(credential)? == "ann"
+        assert client_test_support.line(client_test_support.requests()[0]) == "GET /user"
+    }
+    provide { http.Client.Stub(.empty()), client_test_support.Mock, Says(200, r#"{"login":"../x"}"#), std.sys.Clock.Fixed } {
+        assert status_of(try test_client().credential_login(credential)) == 400
+    }
+    provide { http.Client.Stub(.empty()), client_test_support.Mock, Says(401, "{}"), std.sys.Clock.Fixed } {
+        assert status_of(try test_client().credential_login(credential)) == 401
+        assert client_test_support.requests().len() == 1
+    }
+}
+
+test "search cannot override repo scope or bounds" {
+    assert is_agent_search("is:pr merged:>=2026-10-01", 100)
+    let refused: Vec<str> = ["repo:outside/repo", "org:outside", "user:outside", "is:pr OR is:issue", "(is:pr)", "is:pr\n"]
+    for query in refused { std.test.assert_eq(query, is_agent_search(query, 50), false) }
+    assert !is_agent_search("is:pr", 101)
+    assert !is_agent_search("is:pr", 0)
+}
+
+test "writes use only named mutations and verified subject" {
+    assert (try agent_mutation("review", "Issue")) is .Err(_)
+    assert (try agent_mutation("merge", "PullRequest")) is .Err(_)
+    let mutation = agent_mutation("comment", "Issue")?
+    let input = agent_input(mutation, "verified-id", std.json.Value.parse(r#"{"subjectId":"untrusted-id","body":"exact comment"}"#)?)?
+    assert text_at(input, ["subjectId"]) == .Some("verified-id")
+    assert text_at(input, ["body"]) == .Some("exact comment")
+    assert !input.encode().contains("untrusted-id")
+    assert (try agent_input(mutation, "id", .Str("not an object"))) is .Err(_)
+    assert agent_mutation("review", "PullRequest")?.subject_field == "pullRequestId"
+    assert agent_mutation("update_pr", "PullRequest")?.subject_field == "pullRequestId"
+}
+
+/// The subject of `o/r#42`, then the write.
+priv layer AgentWrites: client_test_support.Answers {
+    fn reply(request: http.ClientRequest, _earlier: [http.ClientRequest]) -> http.StubReply {
+        if sent_document(request).contains("query Subject") {
+            return client_test_support.json(200, r#"{"data":{"repository":{"issueOrPullRequest":{"__typename":"PullRequest","id":"PR_1"}}}}"#)
+        }
+        client_test_support.json(500, "{}")
+    }
+}
+
+test "an agent write is sent once with the subject that github named" {
+    provide { http.Client.Stub(.empty()), client_test_support.Mock, AgentWrites, client_github.fixture.Signed(.Environment, "ann", "t"), std.sys.Clock.Fixed } {
+        let fields = std.json.Value.parse(r#"{"pullRequestId":"PR_other","title":"New"}"#)?
+        assert status_of(try test_client().agent_write("ann", "o/r#42", "update_pr", fields)) == 502
+        let requests = client_test_support.requests()
+        assert requests.len() == 2
+        assert text_at(sent(requests[1]), ["variables", "input", "pullRequestId"]) == .Some("PR_1")
+        assert text_at(sent(requests[1]), ["variables", "input", "title"]) == .Some("New")
+    }
+}
+
+/// Knows `ann` and nobody else.
+priv layer Assigns: client_test_support.Answers {
+    fn reply(request: http.ClientRequest, _earlier: [http.ClientRequest]) -> http.StubReply {
+        let document = sent_document(request)
+        if document.contains("query Assignees") {
+            return client_test_support.json(200, r#"{"data":{"repository":{"issueOrPullRequest":{"__typename":"Issue","id":"I_1"}},"u0":{"id":"U_ann"},"u1":null},"errors":[{"type":"NOT_FOUND","message":"x"}]}"#)
+        }
+        if document.contains("mutation Assign") { return client_test_support.json(200, r#"{"data":{}}"#) }
+        client_test_support.json(200, detail_json("", ""))
+    }
+}
+
+test "assignees change by the ids that github names" {
+    provide { http.Client.Stub(.empty()), client_test_support.Mock, Assigns, client_github.fixture.Signed(.Environment, "ann", "t"), std.sys.Clock.Fixed } {
+        let client = test_client()
+        assert client.set_assignees("ann", "o/r#42", ["ann"], [])?.item.key == "o/r#42"
+        let mutation = sent(client_test_support.requests()[1])
+        assert text_at(mutation, ["variables", "id"]) == .Some("I_1")
+        assert (mutation.get("variables")?).get("add")?.encode() == r#"["U_ann"]"#
+        let unknown = try client.set_assignees("ann", "o/r#42", ["ann"], ["bob"])
+        assert message_of(unknown) == "Unknown GitHub user: bob."
+        assert client_test_support.requests().len() == 4
+        assert status_of(try client.set_assignees("ann", "o/r#42", [], [])) == 400
+    }
+}

@@ -1,0 +1,34 @@
+namespace core.diagnostics
+
+/// Error facts supplied by the error owner, not collected from logs or state.
+/// It holds raw text, so it has no `Show`.
+pub struct ErrorDetails {
+    pub title: str
+    pub message: str
+    pub stage: str
+    pub time: ErrorTime
+    pub code: Option<str> = .None
+    /// The underlying chain, shown beside a friendly code. Copy and logging
+    /// apply the same private-value redaction and text bound to it.
+    pub chain: Option<str> = .None
+    /// Target, resource and draft values used only to remove them from error
+    /// text. They are never rendered, logged or serialized. Matching is literal
+    /// and case-sensitive, with identifier boundaries to keep ordinary words.
+    pub private_values: Vec<str> = []
+}
+
+@derive(Copy, Eq, Show)
+pub enum ErrorTime {
+    Recorded(std.time.Timestamp),
+    Observed(std.time.Timestamp),
+}
+
+/// An error without a source timestamp is observed now, not backdated.
+pub fn ErrorDetails.new(title: str, message: str, stage: str) -> ErrorDetails needs { std.sys.Clock } {
+    ErrorDetails {
+        title: title.clone(),
+        message: message.clone(),
+        stage: stage.clone(),
+        time: .Observed(std.sys.Clock.wall()),
+    }
+}

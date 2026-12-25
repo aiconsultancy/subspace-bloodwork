@@ -1,0 +1,62 @@
+/// The HTTP policy that every client shares: time and body limits, the error type
+/// the clients return, the log record of a request and the retry after HTTP 401
+/// (REQ-22).
+///
+/// This package sends nothing. A client sends through `http.Client` of Blood's
+/// `http` package.
+namespace core.http
+
+/// The limit for one request, redirects included.
+pub const TIMEOUT_MS: u64 = 30_000
+
+/// The body limit for a response that may be large (64 MiB).
+pub const MAX_BODY_BYTES: u64 = 67_108_864
+
+/// The body limit for an error message or another small body (64 KiB).
+pub const ERROR_BODY_BYTES: u64 = 65_536
+
+/// A failed request. No variant holds a credential.
+@derive(Eq)
+pub enum Error {
+    /// No credential; the message says where to get one (REQ-22).
+    Credential(core.credentials.Error)
+    /// The service answered with a failure status.
+    Status { status: u16, message: str }
+    /// The service could not be reached.
+    Network(str)
+}
+
+impl std.Show for Error {
+    fn show(error: Self, mut out: str) {
+        match error {
+            .Credential(cause) => out.push(cause.message),
+            .Status { message, .. } => out.push(message),
+            .Network(message) => out.push(message),
+        }
+    }
+}
+
+/// Sends a request with a credential from `credential`. After HTTP 401 it drops
+/// the credential, gets one again and retries once (REQ-22). A second 401 also
+/// drops the credential and is returned to the caller.
+pub fn send_with_retry<T>(
+    mut credentials: core.credentials.Credentials,
+    credential: (mut core.credentials.Credentials) -> Result<core.credentials.Credential, core.credentials.Error>,
+    send: (core.credentials.Credential) -> Result<T, Error>,
+) -> T needs { core.credentials.Store } fails { Error } {
+    let first = try { credential(mut credentials)? } catch { e => fail .Credential(e.clone()) }
+    let result = send(first)
+    if !rejected(result) { return result? }
+    credentials.invalidate(first)
+    let second = try { credential(mut credentials)? } catch { e => fail .Credential(e.clone()) }
+    let result = send(second)
+    if rejected(result) { credentials.invalidate(second) }
+    result?
+}
+
+priv fn rejected<T>(result: Result<T, Error>) -> bool {
+    match result {
+        .Err(.Status { status, .. }) => status == core.http.status.UNAUTHORIZED,
+        _ => false,
+    }
+}

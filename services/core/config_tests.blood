@@ -96,17 +96,6 @@ test "unusable web hosts are named by index" {
     assert notices[0] == "/c/config.json: web.allowedHosts[2]: expected an exact host or one leading *. label; ignored"
 }
 
-test "service urls are reduced to their origin and path" {
-    assert service_url("https://Service.Example.com:443/api//") == .Some("https://service.example.com/api")
-    assert service_url("https://service.example.com") == .Some("https://service.example.com")
-    assert service_url("https://service.example.com:8443/") == .Some("https://service.example.com:8443")
-    let bad: Vec<str> = [
-        "", "service.example.com", "http://service.example.com", "https://user@service.example.com",
-        "https://user:pw@service.example.com", "https://service.example.com/?a=1", "https://service.example.com/#top",
-    ]
-    for value in bad { assert service_url(value) == .None }
-}
-
 test "the terminal object is kept as written and a non object is a notice" {
     let (config, notices) = parsed(r#"{"terminal":{"fontSize":13,"other":true}}"#)
     assert config.terminal.get_cloned("fontSize") == .Some(std.json.Value.from_u64(13))

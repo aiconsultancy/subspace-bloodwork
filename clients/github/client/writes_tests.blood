@@ -1,0 +1,156 @@
+namespace client_github
+
+test "rest comment and close use selected account and exact bodies" {
+    provide { http.Client.Stub(.empty()), client_test_support.Mock, Says(200, "{}"), client_github.fixture.Signed(.Environment, "ann", "selected"), std.sys.Clock.Fixed } {
+        test_client().issue_comment("ann", "o/r#42", "  Closing this.\nThanks.  ")?
+        test_client().close_pull_request("ann", "o/r#42")?
+        let requests = client_test_support.requests()
+        assert requests.len() == 2
+        for request in requests {
+            assert authorization(request) == "Bearer selected"
+            assert client_test_support.header(request, "x-github-api-version") == "2022-11-28"
+        }
+        assert client_test_support.line(requests[0]) == "POST /repos/o/r/issues/42/comments"
+        assert client_test_support.body(requests[0]) == r#"{"body":"Closing this.\nThanks."}"#
+        assert client_test_support.line(requests[1]) == "PATCH /repos/o/r/pulls/42"
+        assert client_test_support.body(requests[1]) == r#"{"state":"closed"}"#
+    }
+}
+
+test "rejected writes are mapped and never retried" {
+    for status in [400u16, 401, 403, 422, 500] {
+        provide { http.Client.Stub(.empty()), client_test_support.Mock, Says(status, r#"{"message":"private response details"}"#), client_github.fixture.Signed(.Environment, "ann", "selected"), std.sys.Clock.Fixed } {
+            assert (try test_client().issue_comment("ann", "o/r#42", "Comment")) is .Err(_)
+            assert (try test_client().close_pull_request("ann", "o/r#42")) is .Err(_)
+            std.test.assert_eq("requests after a $status", client_test_support.requests().len(), 2)
+        }
+    }
+}
+
+test "invalid inputs make no requests" {
+    provide { http.Client.Stub(.empty()), client_test_support.Mock, Says(200, "{}"), client_github.fixture.Signed(.Environment, "ann", "selected"), std.sys.Clock.Fixed } {
+        let client = test_client()
+        assert (try client.close_pull_request("invalid account", "o/r#42")) is .Err(_)
+        assert (try client.close_pull_request("ann", "bad/key#0")) is .Err(_)
+        assert (try client.issue_comment("ann", "o/r#42", "  ")) is .Err(_)
+        assert (try client.issue_comment("ann", "o/r#42", "x".repeat(65537))) is .Err(_)
+        assert client_test_support.requests().is_empty()
+    }
+}
+
+/// What GitHub says about a pull request, and whether it can be merged then.
+priv struct MergeCase {
+    state: str
+    mergeable: str
+    permission: str
+    draft: bool = false
+    squash: bool = true
+    offered: bool = false
+}
+
+test "detail offers merge only with current merge state permission and method" {
+    let cases: Vec<MergeCase> = [
+        MergeCase { state: "CLEAN", mergeable: "MERGEABLE", permission: "WRITE", offered: true },
+        MergeCase { state: "UNSTABLE", mergeable: "MERGEABLE", permission: "MAINTAIN", offered: true },
+        MergeCase { state: "BLOCKED", mergeable: "MERGEABLE", permission: "WRITE" },
+        MergeCase { state: "BEHIND", mergeable: "MERGEABLE", permission: "ADMIN" },
+        MergeCase { state: "DIRTY", mergeable: "CONFLICTING", permission: "ADMIN" },
+        MergeCase { state: "UNKNOWN", mergeable: "UNKNOWN", permission: "ADMIN" },
+        MergeCase { state: "CLEAN", mergeable: "MERGEABLE", permission: "READ" },
+        MergeCase { state: "CLEAN", mergeable: "MERGEABLE", permission: "WRITE", draft: true },
+        MergeCase { state: "CLEAN", mergeable: "MERGEABLE", permission: "WRITE", squash: false },
+    ]
+    let head_sha = "a".repeat(40)
+    for case in cases {
+        let pr = pr_fields("PR_fixture", 42).replace("\"isDraft\":false", "\"isDraft\":${case.draft}")
+        let node = "$pr,\"bodyHTML\":\"<p>Example</p>\",\"baseRefName\":\"main\",\"mergeable\":\"${case.mergeable}\",\"mergeStateStatus\":\"${case.state}\",\"headRefOid\":\"$head_sha\""
+        let answer = "{\"data\":{\"repository\":{\"viewerPermission\":\"${case.permission}\",\"squashMergeAllowed\":${case.squash},\"issueOrPullRequest\":{$node}}}}"
+        provide { http.Client.Stub(.empty()), client_test_support.Mock, Says(200, answer), client_github.fixture.Signed(.Environment, "ann", "selected"), std.sys.Clock.Fixed } {
+            let detail = test_client().item("ann", "o/r#42")?
+            let target: Option<MergeTarget> = if case.offered {
+                .Some(MergeTarget { head_sha: head_sha.clone(), base_ref: "main", method: .Squash })
+            } else { .None }
+            assert detail.merge_target == target
+            assert !std.json.encode(detail).contains("mergeTarget")
+            let body = client_test_support.body(client_test_support.requests()[0])
+            for field in ["mergeable", "mergeStateStatus", "headRefOid", "viewerPermission"] { assert body.contains(field) }
+        }
+    }
+}
+
+priv fn ready_detail(base: str) -> str {
+    let sha = "a".repeat(40)
+    detail_json(
+        ",\"viewerPermission\":\"WRITE\",\"rebaseMergeAllowed\":true",
+        ",\"baseRefName\":\"$base\",\"mergeable\":\"MERGEABLE\",\"mergeStateStatus\":\"CLEAN\",\"headRefOid\":\"$sha\"",
+    )
+}
+
+/// A pull request that `viewer` can merge into `base`, and the answer to the merge.
+priv layer Merges(viewer: str, base: str, status: u16, merged: bool): client_test_support.Answers {
+    fn reply(request: http.ClientRequest, _earlier: [http.ClientRequest]) -> http.StubReply {
+        if request.method == .Put { return client_test_support.json(status, "{\"merged\":$merged}") }
+        if sent_document(request).contains("ViewerBound") { return client_test_support.json(200, viewer_json("fixture-viewer", viewer)) }
+        client_test_support.json(200, ready_detail(base))
+    }
+}
+
+priv fn rebase_target() -> MergeTarget { MergeTarget { head_sha: "a".repeat(40), base_ref: "main", method: .Rebase } }
+
+test "merge is single attempt with the confirmed sha and selected account" {
+    let cases: Vec<(u16, bool)> = [(200, true), (200, false), (409, false)]
+    for (status, merged) in cases {
+        provide { http.Client.Stub(.empty()), client_test_support.Mock, Merges("ann", "main", status, merged), client_github.fixture.Signed(.Environment, "ann", "selected"), std.sys.Clock.Fixed } {
+            assert ((try test_client().merge_pull_request("ann", "o/r#42", rebase_target())) is .Ok(_)) == merged
+            let requests = client_test_support.requests()
+            assert requests.len() == 3
+            assert client_test_support.line(requests[2]) == "PUT /repos/o/r/pulls/42/merge"
+            assert authorization(requests[2]) == "Bearer selected"
+            assert client_test_support.body(requests[2]) == "{\"sha\":\"${"a".repeat(40)}\",\"merge_method\":\"rebase\"}"
+        }
+    }
+}
+
+test "merge refuses a different token owner or base before sending a write" {
+    let cases: Vec<(str, str)> = [("another-viewer", "main"), ("ann", "other-branch")]
+    for (viewer, base) in cases {
+        provide { http.Client.Stub(.empty()), client_test_support.Mock, Merges(viewer.clone(), base.clone(), 200, true), client_github.fixture.Signed(.Environment, "ann", "selected"), std.sys.Clock.Fixed } {
+            assert (try test_client().merge_pull_request("ann", "o/r#42", rebase_target())) is .Err(_)
+            assert client_test_support.requests().all({ request => request.method != .Put })
+        }
+    }
+}
+
+/// Lets `ann` approve. The environment gets another token as soon as `ann` is verified.
+priv layer Approves: client_test_support.Answers needs { client_github.fixture.Tokens } {
+    fn reply(request: http.ClientRequest, _earlier: [http.ClientRequest]) -> http.StubReply {
+        assert authorization(request) == "Bearer selected"
+        let document = sent_document(request)
+        if document.contains("ViewerBound") {
+            client_github.fixture.Tokens.set("ann", "replacement")
+            return client_test_support.json(200, viewer_json("fixture-viewer", "ann"))
+        }
+        if document.contains("query Subject") {
+            return client_test_support.json(200, r#"{"data":{"repository":{"issueOrPullRequest":{"__typename":"PullRequest","id":"PR_fixture"}}}}"#)
+        }
+        if document.contains("mutation Review") {
+            assert client_test_support.body(request).ends_with(r#""variables":{"id":"PR_fixture","event":"APPROVE","body":null}}"#)
+            return client_test_support.json(200, r#"{"data":{"addPullRequestReview":{"pullRequestReview":{"id":"review-fixture"}}}}"#)
+        }
+        client_test_support.json(200, detail_json("", r#","viewerLatestReview":{"state":"APPROVED","author":{"login":"ann"}}"#))
+    }
+}
+
+test "review verifies identity and uses one credential for the write and refresh" {
+    provide { http.Client.Stub(.empty()), client_test_support.Mock, Approves, client_github.fixture.Signed(.Environment, "ann", "selected"), std.sys.Clock.Fixed } {
+        let client = test_client()
+        assert client.review("ann", "o/r#42", .Approve, "")?.viewer_approved
+        assert client_test_support.requests().len() == 4
+        client_github.fixture.Tokens.set("ann", "selected")
+        assert status_of(try client.review("bob", "o/r#42", .Approve, "")) == 401
+        // Only the viewer was read.
+        assert client_test_support.requests().len() == 5
+        client_github.fixture.Tokens.set("ann", "selected")
+        assert !client.item("bob", "o/r#42")?.viewer_approved
+    }
+}

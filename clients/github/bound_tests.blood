@@ -1,0 +1,159 @@
+namespace client_github
+
+/// Names the owner of each of two tokens.
+priv layer TwoPrincipals: client_test_support.Answers {
+    fn reply(request: http.ClientRequest, _earlier: [http.ClientRequest]) -> http.StubReply {
+        assert sent_document(request) == "query ViewerBound { viewer { id login } }"
+        client_test_support.json(200, viewer_json(if authorization(request) == "Bearer first" { "U_first" } else { "U_second" }, "ann"))
+    }
+}
+
+test "bound same login with different principals has distinct account ids" {
+    provide { http.Client.Stub(.empty()), client_test_support.Mock, TwoPrincipals, client_github.fixture.Signed(.Environment, "ann", "first"), std.sys.Clock.Fixed } {
+        let first = test_client().bind_read("ann")?
+        client_github.fixture.Tokens.set("ann", "second")
+        let second = test_client().bind_read("ann")?
+        assert authorization(client_test_support.requests()[1]) == "Bearer second"
+        assert first.account == second.account
+        assert first.account_id == "U_first"
+        assert second.account_id == "U_second"
+    }
+}
+
+test "bound identity rejects missing or malformed node ids" {
+    let viewers: Vec<str> = [
+        r#"{"login":"ann"}"#,
+        r#"{"login":"ann","id":null}"#,
+        r#"{"login":"ann","id":42}"#,
+        r#"{"login":"ann","id":""}"#,
+        r#"{"login":"ann","id":"   "}"#,
+        r#"{"login":"ann","id":"U_\nsecret"}"#,
+        r#"{"login":"ann","id":"U_\u007fsecret"}"#,
+        "{\"login\":\"ann\",\"id\":\"${"x".repeat(257)}\"}",
+    ]
+    for viewer in viewers {
+        provide { http.Client.Stub(.empty()), client_test_support.Mock, Says(200, "{\"data\":{\"viewer\":$viewer}}"), client_github.fixture.Signed(.Environment, "ann", "captured"), std.sys.Clock.Fixed } {
+            // The whole message, so the malformed ID is not in it.
+            std.test.assert_eq(viewer, message_of(try test_client().bind_read("ann")), "GitHub returned an unexpected viewer identity.")
+        }
+    }
+}
+
+priv layer LongId: client_test_support.Answers {
+    fn reply(request: http.ClientRequest, _earlier: [http.ClientRequest]) -> http.StubReply {
+        match sent_document(request) {
+            "query Viewer { viewer { login } }" => client_test_support.json(200, r#"{"data":{"viewer":{"login":"ann"}}}"#),
+            "query ViewerBound { viewer { id login } }" => client_test_support.json(200, viewer_json("x".repeat(256), "ann")),
+            _ => client_test_support.json(500, "{}"),
+        }
+    }
+}
+
+test "bound id validation accepts limit without changing normal viewer query" {
+    provide { http.Client.Stub(.empty()), client_test_support.Mock, LongId, client_github.fixture.Signed(.Environment, "ann", "captured"), std.sys.Clock.Fixed } {
+        assert test_client().viewer_login(.Some("ann"))? == "ann"
+        assert test_client().bind_read("ann")?.account_id.len() == 256
+    }
+}
+
+/// Verifies `ann`, then another token takes the place of the first.
+priv layer SwitchesToken(then_status: u16, then_body: str): client_test_support.Answers needs { client_github.fixture.Tokens } {
+    fn reply(request: http.ClientRequest, _earlier: [http.ClientRequest]) -> http.StubReply {
+        assert authorization(request) == "Bearer captured"
+        assert client_test_support.line(request) == "POST /graphql"
+        client_github.fixture.Tokens.set("ann", "other-account-token")
+        if sent_document(request).contains("query Viewer") { return client_test_support.json(200, viewer_json("U_ann", "Ann")) }
+        client_test_support.json(then_status, then_body)
+    }
+}
+
+test "bound detail keeps verified token after environment switch" {
+    let comment = r#","commentEvents":{"nodes":[{"bodyHTML":"comment text","url":"https://untrusted.invalid/comment","author":{"login":"ann"},"createdAt":"2026-10-17"}]}"#
+    provide { http.Client.Stub(.empty()), client_test_support.Mock, SwitchesToken(200, detail_json("", comment)), client_github.fixture.Signed(.Environment, "ann", "captured"), std.sys.Clock.Fixed } {
+        let bound = test_client().bind_read("ann")?
+        assert bound.account() == "ann"
+        assert bound.account_id() == "U_ann"
+        assert bound.api_url() == BASE
+        let detail = bound.item("o/r#42")?
+        assert detail.body_html == "<p>Example</p>"
+        assert detail.events.any({ event => event.body_html == "comment text" })
+        assert client_test_support.requests().len() == 2
+    }
+}
+
+test "bound identity rejects wrong missing and forbidden viewers" {
+    let answers: Vec<str> = [
+        viewer_json("U_other", "other"),
+        viewer_json("U_ann", ""),
+        r#"{"data":{"viewer":null}}"#,
+        r#"{"data":{"viewer":{"id":"U_ann","login":"ann"}},"errors":[{"type":"FORBIDDEN","message":"captured"}]}"#,
+    ]
+    for answer in answers {
+        provide { http.Client.Stub(.empty()), client_test_support.Mock, Says(200, answer.clone()), client_github.fixture.Signed(.Environment, "ann", "captured"), std.sys.Clock.Fixed } {
+            let refused = try test_client().bind_read("ann")
+            assert refused is .Err(_)
+            assert !message_of(refused).contains("captured")
+        }
+    }
+}
+
+test "bound rejections never retry or expose response tokens" {
+    for status in [400u16, 401, 403] {
+        provide { http.Client.Stub(.empty()), client_test_support.Mock, SwitchesToken(status, r#"{"message":"captured"}"#), client_github.fixture.Signed(.Environment, "ann", "captured"), std.sys.Clock.Fixed } {
+            let bound = test_client().bind_read("ann")?
+            let refused = try bound.item("o/r#1")
+            assert status_of(refused) == status
+            assert !message_of(refused).contains("captured")
+            assert client_test_support.requests().len() == 2
+        }
+    }
+}
+
+/// Refuses every token, while the environment gets another one.
+priv layer RefusesAndSwitches: client_test_support.Answers needs { client_github.fixture.Tokens } {
+    fn reply(_request: http.ClientRequest, _earlier: [http.ClientRequest]) -> http.StubReply {
+        client_github.fixture.Tokens.set("ann", "fallback")
+        client_test_support.json(401, r#"{"message":"captured"}"#)
+    }
+}
+
+test "bound identity 401 is one attempt even if environment changes" {
+    provide { http.Client.Stub(.empty()), client_test_support.Mock, RefusesAndSwitches, client_github.fixture.Signed(.Environment, "ann", "captured"), std.sys.Clock.Fixed } {
+        let refused = try test_client().bind_read("ann")
+        assert status_of(refused) == 401
+        assert !message_of(refused).contains("captured")
+        assert client_test_support.requests().len() == 1
+    }
+}
+
+/// Sends the first request on to another host, which would verify `ann`.
+priv layer RedirectsAway: client_test_support.Answers {
+    fn reply(request: http.ClientRequest, _earlier: [http.ClientRequest]) -> http.StubReply {
+        if request.url.starts_with(BASE) {
+            return client_test_support.json_with(307, [("Location", "https://other.example.test/graphql")], "")
+        }
+        client_test_support.json(200, viewer_json("U_ann", "ann"))
+    }
+}
+
+test "bound identity never follows redirect to another host" {
+    provide { http.Client.Stub(.empty()), client_test_support.Mock, RedirectsAway, client_github.fixture.Signed(.Environment, "ann", "captured"), std.sys.Clock.Fixed } {
+        assert status_of(try test_client().bind_read("ann")) == 307
+        assert client_test_support.requests().len() == 1
+    }
+}
+
+priv layer AcceptsNew: client_test_support.Answers {
+    fn reply(request: http.ClientRequest, _earlier: [http.ClientRequest]) -> http.StubReply {
+        if authorization(request) == "Bearer new" { return client_test_support.json(200, viewer_json("U_ann", "ann")) }
+        client_test_support.json(401, r#"{"message":"Bad credentials"}"#)
+    }
+}
+
+test "a new binding can use the cli token after github rejects the cached one" {
+    provide { http.Client.Stub(.empty()), client_test_support.Mock, AcceptsNew, client_github.fixture.Signed(.GhCli, "ann", "old"), std.sys.Clock.Fixed } {
+        assert status_of(try test_client().bind_read("ann")) == 401
+        client_github.fixture.Tokens.set("ann", "new")
+        assert test_client().bind_read("ann")?.account() == "ann"
+    }
+}

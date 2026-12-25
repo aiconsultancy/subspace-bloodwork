@@ -12,7 +12,7 @@ The [Subspace Framework](https://github.com/aiconsultancy/subspace/tree/main/sub
 
 ## Parity by crate
 
-The table comes from `parity.json`, which changes in the same pull request as the code. **Ported** means the Blood code does the work of the Rust crate. **Partial** means some of the crate is merged. **Replaced** means a package that comes with Blood, such as `ui`, does the work. **Dropped** means the port leaves the crate out.
+The table comes from `parity.json`, which changes in the same pull request as the code. **Ported** means the Blood code does the work of the Rust crate. **Partial** means some of the crate is merged. **Replaced** means a package that comes with Blood, such as `ui`, does the work. **Dropped** means the port leaves the crate out. **Deferred** means the crate is out of scope for now, and the row gives the reason.
 
 A ported test is a Rust test that has a Blood test with the same name. A name does not show that the assertions are the same, or that the whole crate behaves the same.
 

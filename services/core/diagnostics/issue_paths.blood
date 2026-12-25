@@ -1,0 +1,47 @@
+namespace core.diagnostics
+
+/// Sanitized opt-in issue fields. Only [[LocalDiagnostics.issue_paths]] makes
+/// one, so a caller cannot put raw paths in it.
+@derive(Show)
+pub struct IssuePaths {
+    priv executable: str
+    priv launch: LaunchKind
+    priv path_source: str
+    priv az_path: str
+    priv config_path: Option<str>
+}
+
+priv fn project(
+    runtime: Option<RuntimeDetails>,
+    redaction: RedactionContext,
+    config_path: Option<str>,
+) -> IssuePaths {
+    let launch = match runtime {
+        .Some(r) => r.launch,
+        .None => LaunchKind.Unknown,
+    }
+    let safe = runtime_fields(runtime, redaction)
+    let config = match config_path {
+        .Some(path) => Option<str>.Some(redact_path(redaction, path)),
+        .None => Option<str>.None,
+    }
+    IssuePaths {
+        executable: safe[0].1.clone(),
+        launch,
+        path_source: safe[2].1.clone(),
+        az_path: safe[3].1.clone(),
+        config_path: config,
+    }
+}
+
+/// Fixed field names and order. The optional full configuration path is last.
+pub fn IssuePaths.fields(paths: IssuePaths) -> Vec<(str, str)> {
+    let fields: Vec<(str, str)> = [
+        ("Executable", paths.executable.clone()),
+        ("Launch", launch_label(paths.launch)),
+        ("PATH source", paths.path_source.clone()),
+        ("Azure CLI", paths.az_path.clone()),
+    ]
+    if paths.config_path is .Some(path) { fields.push(("Configuration file", path.clone())) }
+    fields
+}

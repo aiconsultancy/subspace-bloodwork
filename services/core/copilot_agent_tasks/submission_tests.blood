@@ -1,7 +1,5 @@
 namespace core.copilot_agent_tasks
 
-priv const UNAUTHORIZED: u16 = 401
-
 priv fn dispatch(s: Submission) -> Result<std.time.Duration, SubmissionTimeout> needs { std.sys.Clock } {
     try s.begin_dispatch()
 }
@@ -47,9 +45,9 @@ test "a rejected task creation keeps its status and cannot be dispatched again" 
         let submission = Submission.start()
         defer submission.close()
         assert dispatch(submission) is .Ok(_)
-        submission.reject(UNAUTHORIZED)
+        submission.reject(core.http.status.UNAUTHORIZED)
 
-        assert submission.rejection_status() == .Some(UNAUTHORIZED)
+        assert submission.rejection_status() == .Some(core.http.status.UNAUTHORIZED)
         assert submission.was_dispatched()
         assert dispatch(submission) is .Err(.NotSent)
 
@@ -57,8 +55,8 @@ test "a rejected task creation keeps its status and cannot be dispatched again" 
         defer late_response.close()
         assert dispatch(late_response) is .Ok(_)
         assert late_response.expire() == .Unknown
-        late_response.reject(UNAUTHORIZED)
-        assert late_response.rejection_status() == .Some(UNAUTHORIZED)
+        late_response.reject(core.http.status.UNAUTHORIZED)
+        assert late_response.rejection_status() == .Some(core.http.status.UNAUTHORIZED)
     }
 }
 

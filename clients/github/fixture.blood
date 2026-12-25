@@ -1,0 +1,91 @@
+/// Credentials for tests, in memory. Every value is fictional.
+namespace client_github.fixture
+
+/// Where [[Signed]] says that its tokens come from.
+@derive(Copy, Eq)
+pub enum Kind {
+    /// `GH_TOKEN`: one token for every login, read again each time.
+    Environment
+    /// Accounts signed in through the app. A rejected token is not offered again.
+    SignedIn
+    /// Accounts of gh. A token is kept until it is rejected.
+    GhCli
+}
+
+/// Changes the tokens while a test runs, also from inside an answer.
+pub shareable service Tokens {
+    /// Sets the token of `login`. With [[Kind.Environment]] the login does not matter.
+    fn set(login: str, token: str);
+}
+
+priv struct Account {
+    login: str
+    token: str
+    kept: Option<str> = .None
+}
+
+priv fn account_of(mut accounts: Vec<Account>, login: str) -> Option<u64> {
+    accounts.find_index({ account => std.text.eq_ignore_ascii_case(account.login, login) })
+}
+
+priv fn state(login: str, token: str) -> Shared<Mutex<Vec<Account>>> {
+    Shared.new_mutex([Account { login: login.clone(), token: token.clone() }])
+}
+
+/// `Credentials` with one account at first.
+pub layer Signed(kind: Kind, login: str, token: str): client_github.Credentials, Tokens {
+    let known: Shared<Mutex<Vec<Account>>> = state(login, token)
+
+    fn github(login: Option<str>) -> client_github.Credential fails { client_github.CredentialError } {
+        let found = Shared.with_mutex(known, { mut held => take_token(mut held, kind, login) })
+        let .Some((owner, token)) = found else {
+            fail client_github.CredentialError { message: "No GitHub accounts found." }
+        }
+        let source: client_github.Source = match kind {
+            .Environment => .Environment("GH_TOKEN"),
+            .SignedIn => .SignedIn(owner),
+            .GhCli => .GhCli(owner),
+        }
+        client_github.Credential { value: core.Secret.new(token), source }
+    }
+
+    fn accounts() -> client_github.Accounts fails { client_github.CredentialError } {
+        if kind == .Environment { fail client_github.CredentialError { message: "No GitHub accounts found." } }
+        let logins = Shared.with_mutex(known, { mut held => [account.login.clone() for account in held] })
+        client_github.Accounts { logins, active: .None, signed_in: if kind == .SignedIn { logins.clone() } else { [] } }
+    }
+
+    fn invalidate(credential: client_github.Credential) {
+        Shared.with_mutex(known, { mut held =>
+            for account in mut held {
+                if account.kept == .Some(credential.value.expose().to_owned()) { account.kept = .None }
+                if kind == .SignedIn && account.token == credential.value.expose() { account.token = "" }
+            }
+        })
+    }
+
+    fn set(login: str, token: str) {
+        Shared.with_mutex(known, { mut held =>
+            match account_of(mut held, login) {
+                .Some(at) => { held[at].token = token.clone() },
+                .None => held.push(Account { login: login.clone(), token: token.clone() }),
+            }
+        })
+    }
+}
+
+/// The login and token to use, or `.None` when `login` has no token.
+priv fn take_token(mut accounts: Vec<Account>, kind: Kind, login: Option<str>) -> Option<(str, str)> {
+    let at = match login {
+        .Some(name) if kind != .Environment => account_of(mut accounts, name) ?? return .None,
+        _ => 0,
+    }
+    if at >= accounts.len() { return .None }
+    let token = accounts[at].token.clone()
+    if kind == .GhCli {
+        token = accounts[at].kept.clone() ?? token
+        accounts[at].kept = .Some(token.clone())
+    }
+    if token.is_empty() { return .None }
+    .Some((accounts[at].login.clone(), token))
+}

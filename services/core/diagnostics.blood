@@ -1,0 +1,4 @@
+/// Explicit diagnostics profiles. Local copy owns sanitized debugging context;
+/// issue reports default to registered identities and can opt into sanitized
+/// paths.
+namespace core.diagnostics

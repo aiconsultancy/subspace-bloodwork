@@ -1,0 +1,140 @@
+namespace client_github.internal
+
+/// Sends every GET on to the next address.
+priv layer Redirects(target: str): client_test_support.Answers {
+    fn reply(request: http.ClientRequest, earlier: [http.ClientRequest]) -> http.StubReply {
+        if earlier.is_empty() || target.starts_with("/loop") {
+            return client_test_support.json_with(302, [("Location", target.clone())], "")
+        }
+        client_test_support.json(200, "\"${client_test_support.header(request, "authorization")}\"")
+    }
+}
+
+test "a redirect is followed without the credential, also on the same host" {
+    let targets: Vec<str> = ["/moved#part", "https://files.example.test/x"]
+    for target in targets {
+        provide { http.Client.Stub(.empty()), client_test_support.Mock, Redirects(target.clone()), client_github.fixture.Signed(.Environment, "ann", "t"), std.sys.Clock.Fixed } {
+            assert rest_json<str>("ann", "https://api.github.test/old")? == ""
+            let requests = client_test_support.requests()
+            assert requests.len() == 2
+            assert client_test_support.header(requests[0], "authorization") == "Bearer t"
+            assert !requests[1].headers.contains("authorization")
+            assert !requests[1].url.contains("#")
+        }
+    }
+}
+
+test "a redirect to http, a loop and a redirected write all stop" {
+    provide { http.Client.Stub(.empty()), client_test_support.Mock, Redirects("http://api.github.test/x"), client_github.fixture.Signed(.Environment, "ann", "t"), std.sys.Clock.Fixed } {
+        assert (try rest_json<str>("ann", "https://api.github.test/old")) == .Err(unreachable())
+        assert client_test_support.requests().len() == 1
+    }
+    provide { http.Client.Stub(.empty()), client_test_support.Mock, Redirects("/loop"), client_github.fixture.Signed(.Environment, "ann", "t"), std.sys.Clock.Fixed } {
+        assert (try rest_json<str>("ann", "https://api.github.test/old")) == .Err(unreachable())
+        assert client_test_support.requests().len() == MAX_REDIRECTS + 1
+    }
+    provide { http.Client.Stub(.empty()), client_test_support.Mock, Redirects("/moved"), client_github.fixture.Signed(.Environment, "ann", "t"), std.sys.Clock.Fixed } {
+        let got = try send_one_as(.Some("ann"), Call.write(.Post, "https://api.github.test/x", "{}"))
+        assert got is .Err(error) && error == failed(502, "GitHub request failed (HTTP 302).")
+        assert client_test_support.requests().len() == 1
+    }
+}
+
+priv layer Large: client_test_support.Answers {
+    fn reply(request: http.ClientRequest, _earlier: [http.ClientRequest]) -> http.StubReply {
+        client_test_support.json(if request.url.ends_with("missing") { 404 } else { 200 }, "x".repeat(2 * 1024 * 1024))
+    }
+}
+
+test "an answer above the limit is a 413 and a failure keeps its status" {
+    provide { http.Client.Stub(.empty()), client_test_support.Mock, Large, client_github.fixture.Signed(.Environment, "ann", "t"), std.sys.Clock.Fixed } {
+        let file = Call { max_bytes: 1024 * 1024, ..Call.get("https://api.github.test/file") }
+        let got = try send_one_as(.Some("ann"), file)
+        assert got is .Err(error) && error == failed(413, "The file is larger than 1 MB.")
+        let missing = Call { max_bytes: 1024 * 1024, ..Call.get("https://api.github.test/missing") }
+        let gone = try send_one_as(.Some("ann"), missing)
+        assert gone is .Err(error) && error == not_found()
+    }
+}
+
+/// Refuses the token `old`, except for the first call.
+priv layer RefusesSome: client_test_support.Answers {
+    fn reply(request: http.ClientRequest, _earlier: [http.ClientRequest]) -> http.StubReply {
+        let is_old = client_test_support.header(request, "authorization") == "Bearer old"
+        if is_old && !request.url.ends_with("/0") { return client_test_support.json(401, "{}") }
+        client_test_support.json(200, "\"${client_test_support.target(request)}\"")
+    }
+}
+
+test "only the refused calls of a batch are sent again" {
+    provide { http.Client.Stub(.empty()), client_test_support.Mock, RefusesSome, client_github.fixture.Signed(.GhCli, "ann", "old"), std.sys.Clock.Fixed } {
+        // gh keeps `old` until it is rejected.
+        let _ = credential(.Some("ann"))?
+        client_github.fixture.Tokens.set("ann", "new")
+        let answers = send_as(.Some("ann"), [Call.get("https://api.github.test/$i") for i in 0..3])
+        assert client_test_support.requests().len() == 5
+        for i in 0..3 { assert answers[i] is .Ok(answer) && (decode<str>(answer.body.view_of()) ?? "") == "/$i" }
+    }
+}
+
+priv layer Gone: client_test_support.Answers {
+    fn reply(_request: http.ClientRequest, _earlier: [http.ClientRequest]) -> http.StubReply { client_test_support.disconnect() }
+}
+
+test "an error never holds the token or the address" {
+    provide { http.Client.Stub(.empty()), client_test_support.Mock, Gone, client_github.fixture.Signed(.Environment, "ann", "secret"), std.sys.Clock.Fixed } {
+        assert (try rest_json<str>("ann", "https://api.github.test/x?secret")) == .Err(unreachable())
+    }
+    provide { http.Client.Stub(.empty()), client_test_support.Mock, Gone, client_github.fixture.Signed(.Environment, "ann", "a\r\nX: b"), std.sys.Clock.Fixed } {
+        assert (try rest_json<str>("ann", "https://api.github.test/x")) == .Err(unreachable())
+        assert client_test_support.requests().is_empty()
+    }
+}
+
+test "an address keeps each segment and query value apart" {
+    let url = rest_url("https://api.github.test/api/v3", ["repos", "o", "a/b?c#d e%2f"], [("q", "a b&c=d"), ("page", "2")])?
+    assert url == "https://api.github.test/api/v3/repos/o/a%2Fb%3Fc%23d%20e%252f?q=a+b%26c%3Dd&page=2"
+    assert (try rest_url("not a url", [], [])) is .Err(_)
+}
+
+test "the next page comes from the link with rel next" {
+    let headers = http.ClientHeaders.new()
+    assert next_link(headers) == .None
+    headers.set("Link", "<https://a.test/1>; rel=\"prev\", <https://a.test/3>; rel=\"next\"")?
+    assert next_link(headers) == .Some("https://a.test/3")
+    headers.set("Link", "https://a.test/3; rel=\"next\"")?
+    assert next_link(headers) == .None
+    assert join_url("https://a.test/x?page=1", "?page=2")? == "https://a.test/x?page=2"
+}
+priv fn token() -> client_github.Credential { client_github.Credential { value: core.Secret.new("t"), source: .Environment("GH_TOKEN") } }
+
+test "a partial read keeps the status when the body is cut or breaks" {
+    let call = Call { max_bytes: 4, ..Call.get("https://api.github.test/log") }
+    let bodies: Vec<(str, str, BodyEnd)> = [("", "", .Complete), ("four", "four", .Complete), ("fives", "five", .Cut)]
+    for (text, kept, end) in bodies {
+        provide { http.Client.Stub(.empty()) } {
+            http.ClientStubCtrl.on_get("/log", 202, text)
+            let got = exchange_partial(token(), call)?
+            assert got.status == 202
+            assert std.text.from_utf8_slice(got.body.view_of())? == kept
+            assert got.end == end
+            assert http.ClientStubCtrl.open_body_count() == 0
+        }
+    }
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.set_default_reply(.Some(.BodyErr { status: 201, prefix: std.bytes.of_str("ab"), kind: .Transport("gone") }))
+        let got = exchange_partial(token(), call)?
+        assert got.status == 201
+        assert got.end == .Broken
+        http.ClientStubCtrl.set_default_reply(.Some(.Err(.Transport("gone"))))
+        assert (try exchange_partial(token(), call)) is .Err(_)
+    }
+}
+
+test "a call without redirects gets the redirect itself" {
+    provide { http.Client.Stub(.empty()), client_test_support.Mock, Redirects("/moved"), std.sys.Clock.Fixed } {
+        let results = exchange(token(), [Call { redirects: 0, ..Call.get("https://api.github.test/x") }])
+        assert results[0] is .Ok(received) && received.status == 302
+        assert client_test_support.requests().len() == 1
+    }
+}

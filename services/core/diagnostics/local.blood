@@ -1,0 +1,74 @@
+namespace core.diagnostics
+
+/// Shell-owned snapshot. Collection happens once, outside render and copy. It
+/// holds raw private inputs, so it has no `Show` and no serialization.
+pub struct LocalDiagnostics {
+    pub identity: BuildIdentity
+    pub framework_version: str
+    pub os_version: Option<str> = .None
+    pub runtime: Option<RuntimeDetails> = .None
+    pub redaction: RedactionContext
+}
+
+pub fn LocalDiagnostics.new(move identity: BuildIdentity, framework_version: str) -> LocalDiagnostics {
+    LocalDiagnostics {
+        identity,
+        framework_version: framework_version.clone(),
+        redaction: RedactionContext.new(),
+    }
+}
+
+/// A snapshot for which the shell collected nothing.
+pub fn LocalDiagnostics.unavailable() -> LocalDiagnostics {
+    LocalDiagnostics.new(
+        BuildIdentity { product_id: "unavailable", app_version: "unavailable" },
+        "unavailable",
+    )
+}
+
+/// The explicit per-report path allowlist, without error text or the other
+/// fields of local copy.
+pub fn LocalDiagnostics.issue_paths(snapshot: LocalDiagnostics, config_path: Option<str> = .None) -> IssuePaths {
+    project(snapshot.runtime, snapshot.redaction, config_path)
+}
+
+pub fn LocalDiagnostics.local_copy(snapshot: LocalDiagnostics, error: Option<ErrorDetails> = .None) -> LocalCopy {
+    let identity = snapshot.identity.clone()
+    let facts: Vec<(str, Option<str>)> = [
+        ("Product", .Some(identity.product_id.clone())),
+        ("App version", .Some(identity.app_version.clone())),
+        ("Build channel", identity.channel.clone()),
+        ("Commit", identity.commit.clone()),
+        ("Subspace Framework version", .Some(snapshot.framework_version.clone())),
+        ("OS", identity.os.clone()),
+        ("OS version", snapshot.os_version.clone()),
+        ("Architecture", identity.architecture.clone()),
+    ]
+    let fields: Vec<(str, str)> = []
+    for (name, value) in facts {
+        let text = match value {
+            .Some(v) => v.clone(),
+            .None => "unavailable",
+        }
+        fields.push((name.clone(), redact_public(snapshot.redaction, text)))
+    }
+    for field in runtime_fields(snapshot.runtime, snapshot.redaction) {
+        fields.push(field.clone())
+    }
+    let diagnostics = section("Diagnostics", fields)
+    let markdown = match error {
+        .Some(e) => "${error_section(snapshot, e)}\n\n$diagnostics",
+        .None => diagnostics,
+    }
+    LocalCopy { markdown }
+}
+
+/// Sanitized local-copy text, ready for the clipboard. Free-text values are one
+/// line each, capped at 4,096 Unicode characters after redaction, with a visible
+/// truncation marker.
+@derive(Eq, Show)
+pub struct LocalCopy {
+    priv markdown: str
+}
+
+pub fn LocalCopy.markdown(copy: LocalCopy) -> view str { copy.markdown }

@@ -1,0 +1,14 @@
+namespace core.diagnostics
+
+/// Registered build and platform identities shared by both diagnostics
+/// profiles. Values must be product or build identifiers, never names that a
+/// user configured.
+@derive(Eq, Show)
+pub struct BuildIdentity {
+    pub product_id: str
+    pub app_version: str
+    pub channel: Option<str> = .None
+    pub commit: Option<str> = .None
+    pub os: Option<str> = .None
+    pub architecture: Option<str> = .None
+}

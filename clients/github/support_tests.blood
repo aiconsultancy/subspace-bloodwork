@@ -1,0 +1,48 @@
+/// What the client tests share. Every value is fictional, and nothing leaves the process.
+namespace client_github
+
+priv const BASE: str = "https://api.github.test"
+
+priv fn test_client() -> Client { Client.new().with_api_url(BASE) }
+
+/// Says the same to every request.
+priv layer Says(status: u16, body: str): client_test_support.Answers {
+    fn reply(_request: http.ClientRequest, _earlier: [http.ClientRequest]) -> http.StubReply { client_test_support.json(status, body) }
+}
+
+/// The JSON that a request sent.
+priv fn sent(request: http.ClientRequest) -> std.json.Value {
+    std.json.Value.parse(client_test_support.body(request)) ?? .Null
+}
+
+priv fn sent_document(request: http.ClientRequest) -> str { text_at(sent(request), ["query"]) ?? "" }
+
+priv fn authorization(request: http.ClientRequest) -> str { client_test_support.header(request, "authorization") }
+
+priv fn status_of<T>(result: Result<T, Error>) -> u16 {
+    match result {
+        .Err(error) => error.status() ?? 0,
+        .Ok(_) => 200,
+    }
+}
+
+priv fn message_of<T>(result: Result<T, Error>) -> str {
+    match result {
+        .Err(error) => "$error",
+        .Ok(_) => "no error",
+    }
+}
+
+/// The fields of a pull request row, without the braces, so that a test can add more.
+priv fn pr_fields(id: str, number: u64) -> str {
+    let fields = r#""__typename":"PullRequest","title":"t","state":"OPEN","createdAt":"2026-09-01T00:00:00Z","updatedAt":"2026-09-02T00:00:00Z","repository":{"nameWithOwner":"o/r"},"author":{"login":"ann"},"assignees":{"nodes":[]},"labels":{"nodes":[]},"comments":{"totalCount":0},"isDraft":false,"commits":{"nodes":[]}"#
+    "$fields,\"id\":\"$id\",\"number\":$number,\"url\":\"https://github.com/o/r/pull/$number\""
+}
+
+/// The answer to a viewer document.
+priv fn viewer_json(id: str, login: str) -> str { "{\"data\":{\"viewer\":{\"id\":\"$id\",\"login\":\"$login\"}}}" }
+
+/// The answer to a detail document. `settings` and `fields` start with a comma or are empty.
+priv fn detail_json(settings: str, fields: str) -> str {
+    "{\"data\":{\"repository\":{\"issueOrPullRequest\":{${pr_fields("PR_fixture", 42)},\"bodyHTML\":\"<p>Example</p>\"$fields}$settings}}}"
+}

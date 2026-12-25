@@ -100,7 +100,7 @@ test "the command fails on a false claim and passes once it is true" {
         std.sys.write_text("repo/services/web/more_tests.blood", "test \"two words\" {}\n")?
         let (fixed, passes) = check_parity("repo", .None)?
         assert passes
-        assert fixed == "parity: 1 crates, 3 Rust lines: 1 ported, 0 partial, 0 replaced or dropped; 2 of 2 Rust tests have a Blood test with the same name\n"
+        assert fixed.starts_with("parity: full source: 1 crates, 3 Rust lines; 2 of 2 Rust tests have a Blood test with the same name\nparity: active scope: 1 crates, ")
     }
 }
 
@@ -126,7 +126,9 @@ test "a vendored copy is listed on its own, outside the totals" {
     }
     let parity = Parity { vendored: [editor.clone()], ..claims(row()) }
     assert parity.problems([web_package()]) == []
-    assert parity.summary() == "1 crates, 3 Rust lines: 1 ported, 0 partial, 0 replaced or dropped; 2 of 2 Rust tests have a Blood test with the same name; not counted: 1 vendored copies, 40 Rust lines, 1 without a replacement"
+    let summary = parity.summary()
+    assert summary[0] == "full source: 1 crates, 3 Rust lines; 2 of 2 Rust tests have a Blood test with the same name"
+    assert summary[summary.len() - 1] == "not counted: 1 vendored copies, 40 Rust lines, 1 without a replacement"
 
     let cases: Vec<(Row, str)> = [
         (Row { note: "", ..editor.clone() }, "editor: a vendored todo needs a note"),
@@ -151,11 +153,58 @@ test "a crate that counts its vendored copy fails against the source" {
         std.sys.write_text("repo/parity.json", std.json.encode(parity))?
         let (report, passed) = check_parity("repo", .Some("rust"))?
         assert !passed
-        assert report.starts_with("parity: subspace-web: has 2 Rust lines, not 5\nparity: subspace-web: has 1 Rust tests, not 2\nparity: 2 crates")
+        assert report.starts_with("parity: subspace-web: has 2 Rust lines, not 5\nparity: subspace-web: has 1 Rust tests, not 2\nparity: full source: 2 crates")
         parity.crates[1].rust_lines = 2
         parity.crates[1].rust_tests = 1
         std.sys.write_text("repo/parity.json", std.json.encode(parity))?
         let (_, passes) = check_parity("repo", .Some("rust"))?
         assert passes
     }
+}
+
+/// The crate `subspace-report-issue`, deferred, with a reason.
+priv fn deferred_row() -> Row {
+    Row {
+        name: "subspace-report-issue",
+        source: "host/report-issue",
+        target: .Some("host/report-issue"),
+        package: .Some("report-issue"),
+        rust_lines: 40,
+        rust_tests: 5,
+        ported_tests: 0,
+        status: .Deferred,
+        note: "Off by default.",
+    }
+}
+
+test "a deferred crate leaves the active total and stays in the full one" {
+    let parity = claims(row())
+    assert parity.summary() == [
+        "full source: 1 crates, 3 Rust lines; 2 of 2 Rust tests have a Blood test with the same name",
+        "active scope: 1 crates, 3 Rust lines: 1 ported, 0 partial, 0 replaced or dropped; 2 of 2 Rust tests have a Blood test with the same name",
+    ]
+    parity.crates.push(deferred_row())
+    assert parity.problems([web_package()]) == []
+    assert parity.summary() == [
+        "full source: 2 crates, 43 Rust lines; 2 of 7 Rust tests have a Blood test with the same name",
+        "active scope: 1 crates, 3 Rust lines: 1 ported, 0 partial, 0 replaced or dropped; 2 of 2 Rust tests have a Blood test with the same name",
+        "deferred by choice, not ported: 1 crates, 40 Rust lines, 5 Rust tests",
+    ]
+    let text = std.json.encode(parity)
+    assert text.contains("\"status\":\"deferred\"")
+    assert std.json.decode<Parity>(text)? == parity
+}
+
+test "a deferred crate without a reason, or with ported work, is refused" {
+    let merged = Package { folder: "host/report-issue", manifest: Manifest { name: "report-issue", deps: [] }, files: [] }
+    let cases: Vec<(Row, str)> = [
+        (Row { note: "", ..deferred_row() }, "deferred needs a note"),
+        (Row { note: "  ", ..deferred_row() }, "deferred needs a note"),
+        (Row { ported_tests: 1, ..deferred_row() }, "deferred cannot have ported tests"),
+    ]
+    for case in cases { assert claims(case.0).problems([]) == ["subspace-report-issue: ${case.1}"] }
+    assert claims(deferred_row()).problems([merged]) == ["subspace-report-issue: deferred, but host/report-issue has a package"]
+    let copy = Row { source: "vendor/report-issue", target: .None, package: .None, ..deferred_row() }
+    let vendored = Parity { crates: [], vendored: [copy], ..claims(row()) }
+    assert vendored.problems([]) == ["subspace-report-issue: a vendored copy must be replaced or todo"]
 }

@@ -152,7 +152,7 @@ test "each state family moves and the space s own key wins" {
 }
 
 test "the framework s own keys in a space s namespace never move" {
-    let account = GITHUB_ACCOUNT_KEY
+    let account = core.credentials.GITHUB_ACCOUNT_KEY
     let from = core.state.State.new()
     from.set(account, "octo-dev")
     from.set("github.collapsed", "[]")

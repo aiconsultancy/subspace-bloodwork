@@ -4,6 +4,10 @@ This repository is a port of the Rust workspace `subspace-framework` to Blood.
 The source is commit `411dc5ea`, under Apache-2.0. Never read or copy from
 `subspace-internal` or `subspace-archive`.
 
+**Before you script a step that could come up again, look for a suco ability:**
+`.agents/suco list`, then `.agents/suco run <name> --input '<json>'`. If none fits,
+ask the suco lead for one. [docs/suco.md](docs/suco.md) has commands to copy.
+
 ## Layout
 
 One Blood package replaces one Rust crate, at the same path. The package name is
@@ -26,6 +30,35 @@ the crate name without `subspace-`. The namespace is the same with `_` for `-`:
 `workspace.blood` finds each package by folder. Do not edit it to add one.
 
 Vendored `gpui-base` and `markdown` are not ported. Use Blood's `ui` and `md`.
+
+## Scope
+
+The owner deferred some framework features that are off by default, on 25 December
+2026. Do not start them. Work that is already merged stays. Chat supports ACP only.
+
+| Deferred | Extent |
+| --- | --- |
+| `host/report-issue` | The whole crate, an off-by-default build feature, and its hooks in `host/app` |
+| `services/search-onnx` | The whole crate, an off-by-default build feature |
+| The Copilot engine and its SDK | A part of `runtimes/agent`, `host/chat` and the Settings in `host/app`; an off-by-default build feature. The notes in `parity.json` say which files |
+| The Pi engine | A part of the same three packages. Pi can come later through an ACP shim |
+| More samples in `spaces/component-gallery` | An off-by-default build feature |
+| New work that serves only the Copilot Agents Space | The Copilot task modules in `services/core` are merged and stay |
+
+Everything else is active, also where it is off by default: `runtimes/agent` and
+`host/chat` with the ACP engine, the chat panel in `host/app`, all of
+`host/mcp`, `gpu_view` in `board-kit/dashboard`, and `capture` in `host/app`.
+
+Port `runtimes/agent` and `host/chat` as the Rust build without the `copilot`
+feature, and without Pi. Do not skip all of `runtimes/agent/src/runtime/pi`: ACP uses
+`library.rs`; `command_chat`, `command_error` and `restored_active` in `protocol.rs`;
+and `write_executable` in `fixture_tests.rs`.
+
+`copilot_only.rs` in `host/chat` is active in spite of its name: it has the messages
+that a build without Copilot shows.
+
+`host/board-command` needs `Board`, `served_catalog`, `GroupedCatalog` and
+`GroupKind` from `host/mcp`. One of its tests also needs `ToolServer` and `Identity`.
 
 ## Layer rules
 
@@ -89,9 +122,14 @@ side and run `blood pkg lock` again. Commit the result.
 documentation read it. Change the crate's entry in the same pull request as its
 package:
 
-- `status` is `todo`, `partial`, `ported`, `replaced` or `dropped`.
-- `rust_tests` is the number of tests that `cargo test --workspace` runs. Tests in
-  `examples/` do not count, because Cargo builds them and does not run them.
+- `status` is `todo`, `partial`, `ported`, `replaced`, `dropped` or `deferred`.
+- `deferred` means not ported by choice, for now. It is no claim of parity: the crate
+  has no package. `port-check` gives the full total and the active total, which
+  leaves deferred crates out. Quote both, so a smaller scope does not look like
+  progress. For a deferred part of a crate, use the note; its counts stay.
+- `rust_tests` is the number of test functions in the crate, also those behind a
+  build feature or for another platform. Tests in `examples/` do not count, because
+  Cargo builds them and does not run them.
 - `ported_tests` is the number of Rust tests that have a Blood test with the same
   name. Extra Blood tests do not count. A name does not show that the assertions
   are the same: compare them in review, and say this where you use the number.

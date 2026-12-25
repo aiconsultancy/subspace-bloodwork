@@ -1,0 +1,72 @@
+/// The bearer token of the MCP server. It lives in a file of its own, outside
+/// `config.json`, and never appears in diagnostics.
+namespace core.mcp_token
+
+/// Where an MCP process reads a token from besides a file.
+pub const TOKEN_VARIABLE: str = "SUBSPACE_MCP_TOKEN"
+
+/// 256 bits.
+priv const TOKEN_BYTES: u64 = 32
+/// More than any token needs. A longer file is refused.
+priv const MAX_FILE_BYTES: u64 = 65_536
+
+@derive(Copy, Eq, Show)
+pub enum TokenStatus {
+    Missing
+    Private
+    NotPrivate
+}
+
+/// Why [[read]] gave no token.
+pub enum Error {
+    /// The file is missing, or other users can read or change it.
+    NotPrivate
+    Empty
+    NotText
+    Io { error: std.sys.IoError }
+}
+
+impl std.Show for Error {
+    fn show(e: Self, mut s: str) {
+        match e {
+            .NotPrivate => s.push("MCP token file is missing or not private"),
+            .Empty => s.push("MCP token file is empty"),
+            .NotText => s.push("MCP token file is not UTF-8 text"),
+            .Io(error) => s.push("$error"),
+        }
+    }
+}
+
+pub fn path(config_dir: str) -> str { std.path.join(config_dir, "mcp-token") }
+
+/// Writes a new token to `path` in one step. The value is not returned to the UI.
+pub fn create_or_replace(path: str) needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+    core.state.write_atomic(path, generate()?.expose())?
+}
+
+/// A new 256-bit token, as hexadecimal digits, kept only in memory.
+pub fn generate() -> core.Secret needs { std.sys.Random } fails { std.os.Errno } {
+    core.Secret.new(std.enc.hex_str(std.sys.Random.bytes(TOKEN_BYTES)?))
+}
+
+pub fn status(path: str) -> TokenStatus needs { std.sys.Fs } fails { std.sys.IoError } {
+    let private = try { core.private_file.is_owner_only(path)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .Missing,
+        e => fail e.clone(),
+    }
+    if private { .Private } else { .NotPrivate }
+}
+
+/// The token in `path`. A file that is missing, empty or not private is refused.
+pub fn read(path: str) -> core.Secret needs { std.sys.Fs } fails { Error } {
+    let found = try { status(path)? } catch { e => fail Error.Io(e.clone()) }
+    if found != .Private { fail .NotPrivate }
+    let bytes = try { core.private_file.read(path, MAX_FILE_BYTES)? } catch {
+        std.sys.IoError { kind: .Denied, .. } => fail Error.NotPrivate,
+        e => fail Error.Io(e.clone()),
+    }
+    let text = try { bytes.to_str()? } catch { _ => fail Error.NotText }
+    let token = core.text.trim(text)
+    if token.is_empty() { fail .Empty }
+    core.Secret.new(token)
+}

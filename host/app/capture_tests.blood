@@ -1,0 +1,38 @@
+namespace shell
+
+priv fn refusal(steps: str) -> str {
+    try {
+        let _ = parse_steps(steps)?
+        ""
+    } catch { BadStep { text } => text.clone() }
+}
+
+test "capture steps read keys, text, points and films" {
+    let steps = parse_steps("key:down app-k; type:a b;click:10,20.5;scroll:1,2,-30;film:on;wait:250;shot;shot:end")?
+    assert steps.len() == 9
+    assert steps[0] is .Key { key: .Down, mods } && mods == ui.Mods {}
+    assert steps[1] is .Key { key: .Char { ch: 'k' }, mods: app } && app == chord_mods()
+    assert steps[2] is .Type { text } && text == "a b"
+    assert steps[3] is .Click { x, y } && x == 10.0 && y == 20.5
+    assert steps[4] is .Scroll { dy, .. } && dy == -30.0
+    assert steps[5] is .Film { on: true }
+    assert steps[6] is .Wait { ms: 250 }
+    assert steps[7] is .Shot { name } && name == ""
+    assert steps[8] is .Shot { name: last } && last == "end"
+}
+
+test "capture keys name function keys and modifiers" {
+    let steps = parse_steps("key:f12 shift-tab ctrl-shift-alt-x")?
+    assert steps[0] is .Key { key: .F { n: 12 }, .. }
+    assert steps[1] is .Key { key: .Tab, mods } && mods == ui.Mods { shift: true }
+    assert steps[2] is .Key { key: .Char { ch: 'x' }, mods: all } && all == ui.Mods { cmd: true, shift: true, opt: true }
+}
+
+test "a capture step that cannot run says why" {
+    assert refusal("jump:1") == "there is no step called jump"
+    assert refusal("click:1") == "this step needs 2 values: click:1"
+    assert refusal("wait:soon") == "this step needs a number: wait:soon"
+    assert refusal("key:f13") == "there is no key called f13"
+    assert refusal("key:hyper-x") == "there is no modifier called hyper: hyper-x"
+    assert refusal("film:maybe") == "film takes on or off: film:maybe"
+}

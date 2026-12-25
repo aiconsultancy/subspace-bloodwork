@@ -1,0 +1,88 @@
+namespace client_github
+
+priv const ISSUES: str = "/repos/example-org/example-app/issues"
+
+/// Answers page 2 with `second`. Any other page has `first` and a link to `next`.
+priv layer Linked(first: str, second: str, next: str): client_test_support.Answers {
+    fn reply(request: http.ClientRequest, _earlier: [http.ClientRequest]) -> http.StubReply {
+        if client_test_support.target(request).ends_with("page=2") { return client_test_support.json(200, second) }
+        client_test_support.json_with(200, [("Link", "<$next>; rel=\"next\"")], first)
+    }
+}
+
+test "organisation repositories use membership and keep later pages" {
+    let first = r#"[{"full_name":"example-org/tools","private":true}]"#
+    let second = r#"[{"full_name":"another-org/docs"}]"#
+    provide { http.Client.Stub(.empty()), client_test_support.Mock, Linked(first, second, "?affiliation=organization_member&per_page=100&page=2"), client_github.fixture.Signed(.Environment, "example-user", "fixture"), std.sys.Clock.Fixed } {
+        let repositories = test_client().organisation_repositories("example-user")?
+        assert repositories.len() == 2
+        assert repositories[0].full_name == "example-org/tools"
+        assert repositories[0].private
+        assert repositories[1].full_name == "another-org/docs"
+        let requests = client_test_support.requests()
+        assert requests.len() == 2
+        assert client_test_support.target(requests[0]) == "/user/repos?affiliation=organization_member&sort=pushed&per_page=100"
+    }
+}
+
+priv fn encoded(items: Vec<std.json.Value>) -> Vec<str> { [item.encode() for item in items] }
+
+test "rest pages follow same origin links and report truncation" {
+    provide { http.Client.Stub(.empty()), client_test_support.Mock, Linked(r#"[{"number":1}]"#, r#"{"items":[{"number":2}]}"#, "$BASE$ISSUES?page=2"), client_github.fixture.Signed(.Environment, "example-user", "fixture"), std.sys.Clock.Fixed } {
+        let first = test_client().rest_pages("example-user", "$ISSUES?per_page=100", 1)?
+        assert encoded(first.items) == [r#"{"number":1}"#]
+        assert first.truncated
+        let all = test_client().rest_pages("example-user", "$ISSUES?per_page=100", 2)?
+        assert encoded(all.items) == [r#"{"number":1}"#, r#"{"number":2}"#]
+        assert !all.truncated
+        assert client_test_support.requests().all({ request => authorization(request) == "Bearer fixture" })
+    }
+}
+
+test "rest pages reject external links and invalid inputs" {
+    provide { http.Client.Stub(.empty()), client_test_support.Mock, Linked("[]", "[]", "https://external.example.com/tasks"), client_github.fixture.Signed(.Environment, "example-user", "fixture"), std.sys.Clock.Fixed } {
+        let client = test_client()
+        assert (try client.rest_pages("example-user", ISSUES, 2)) is .Err(_)
+        assert client_test_support.requests().len() == 1
+        let paths: Vec<str> = [
+            "https://external.example.com/tasks", "//external.example.com/tasks", "/../tasks", "/tasks#fragment",
+            "/a/%2e%2e/tasks b", "/tasks\\x", "/tasks\u{a0}", "", " /tasks",
+        ]
+        for path in paths { std.test.assert_eq(path, (try client.rest_pages("example-user", path, 1)) is .Err(_), true) }
+        assert (try client.rest_pages("example-user", "/tasks", 0)) is .Err(_)
+        assert (try client.rest_pages("example-user", "/tasks", 11)) is .Err(_)
+        assert (try client.rest_pages("bad login", "/tasks", 1)) is .Err(_)
+        assert client_test_support.requests().len() == 1
+    }
+}
+
+test "enterprise api pages cannot escape the api prefix" {
+    let links: Vec<str> = ["$BASE/outside?page=2", "$BASE/api/v3/../../outside", "$BASE/api/v3x/issues", "http://api.github.test/api/v3/x", "https://user@api.github.test/api/v3/x"]
+    for link in links {
+        provide { http.Client.Stub(.empty()), client_test_support.Mock, Linked("[]", "[]", link.clone()), client_github.fixture.Signed(.Environment, "example-user", "fixture"), std.sys.Clock.Fixed } {
+            let client = Client.new().with_api_url("$BASE/api/v3/")
+            std.test.assert_eq(link, (try client.rest_pages("example-user", ISSUES, 2)) is .Err(_), true)
+            assert client_test_support.requests().len() == 1
+            assert client_test_support.target(client_test_support.requests()[0]) == "/api/v3$ISSUES"
+        }
+    }
+}
+
+test "an encoded dot segment cannot leave the api prefix" {
+    provide { http.Client.Stub(.empty()), client_test_support.Mock, Linked("[]", "[]", "x"), client_github.fixture.Signed(.Environment, "example-user", "fixture"), std.sys.Clock.Fixed } {
+        let client = Client.new().with_api_url("$BASE/api/v3")
+        assert (try client.rest_pages("example-user", "/%2e%2e/%2e%2e/outside", 1)) is .Err(_)
+        assert client_test_support.requests().is_empty()
+    }
+}
+
+test "rest search pages keep github incomplete results signal" {
+    for incomplete in [true, false] {
+        let answer = "{\"total_count\":2,\"incomplete_results\":$incomplete,\"items\":[{\"number\":1}]}"
+        provide { http.Client.Stub(.empty()), client_test_support.Mock, Says(200, answer), client_github.fixture.Signed(.Environment, "example-user", "fixture"), std.sys.Clock.Fixed } {
+            let page = test_client().rest_pages("example-user", "/search/issues?q=example", 1)?
+            assert encoded(page.items) == [r#"{"number":1}"#]
+            assert page.truncated == incomplete
+        }
+    }
+}
