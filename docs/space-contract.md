@@ -156,7 +156,7 @@ the other controls.
 | `find_documents`, help, notifications, artwork | Their host views |
 | Overflow of the switcher | A menu for the tabs that do not fit |
 
-The switcher shows icons only when the window is narrower than 640 points.
+The switcher measures its labels, and shows icons only when they do not fit.
 When an overlay closes, the focus goes to the tab of the active Space, not to
 the control that had it before. `ui` does not give a program the focused
 control.

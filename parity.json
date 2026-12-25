@@ -65,7 +65,7 @@
       "rust_tests": 724,
       "ported_tests": 12,
       "status": "partial",
-      "note": "Ported: board selection, palette sections, window title, toasts, app keys and a first Settings dialog. The other modules are not."
+      "note": "Ported: board selection, palette sections, window title, toasts, app keys, the switcher and a first Settings dialog. The other modules are not."
     },
     {
       "name": "subspace-board-command",
