@@ -1,0 +1,46 @@
+/// Reading the `env` output a login shell prints between the markers.
+namespace core.path
+
+/// The text after the first start marker up to the end marker; the rest of the
+/// output when `end_required` is false and there is none.
+priv fn between_markers(output: str, end_required: bool) -> Option<str> {
+    let start = (try output.find(START)).ok()? + START.len()
+    let end = match try output.find_from(END, start) {
+        .Ok(end) => end,
+        .Err(_) => if end_required { return .None } else { output.len() },
+    }
+    .Some(output[start..end].clone())
+}
+
+priv fn without_cr(value: str) -> str {
+    let end = value.len()
+    while end > 0 && value[..end].ends_with("\r") { end -= 1 }
+    value[..end].clone()
+}
+
+/// The `PATH=` value between the markers in `env` output from a shell whose
+/// startup files may print their own text.
+pub fn parse_shell_output(output: str) -> Option<str> {
+    let body = between_markers(output, true)?
+    for line in std.text.lines(body) {
+        if line.starts_with("PATH=") {
+            let value = without_cr(line["PATH=".len()..].clone())
+            return if value.is_empty() { .None } else { .Some(value) }
+        }
+    }
+    .None
+}
+
+/// The network variables ([[core.path.is_network_variable]]) between the markers in
+/// `env` output, in the order the shell printed them.
+pub fn parse_network_variables(output: str) -> Vec<(str, str)> {
+    let found: Vec<(str, str)> = []
+    let body = between_markers(output, false) ?? return found
+    for line in std.text.lines(body) {
+        let pair = (try line.split_once("=")).ok() ?? continue
+        if is_network_variable(pair.before) && !pair.after.is_empty() {
+            found.push((pair.before.clone(), without_cr(pair.after)))
+        }
+    }
+    found
+}

@@ -1,0 +1,148 @@
+namespace core.path
+
+/// An absolute fixture path; nothing is created there.
+priv fn fixture_file(relative: str) -> str {
+    "/fixture/subspace-path-fixture/$relative"
+}
+
+priv fn sample_cache() -> Cache {
+    let cache = Cache {
+        version: "1",
+        saved_at: std.time.Timestamp { ns: 1_793_966_400_000_000_000 },
+        source: .Terminal,
+        path: ["/usr/bin"],
+    }
+    cache.tools.insert("az", fixture_file("bin/az"))
+    cache
+}
+
+test "relative tool paths in the file are dropped" {
+    provide { std.sys.MemFs } {
+        let file = "/state/path-cache.json"
+        let with_relative = sample_cache()
+        with_relative.tools.insert("kubectl", "bin/kubectl")
+        write_cache(file, with_relative)?
+        let read = read_cache(file) ?? sample_cache()
+        assert read.tools.get_cloned("kubectl") == .None
+        assert read.tools.get_cloned("az") == .Some(fixture_file("bin/az"))
+    }
+}
+
+test "a registry source round trips" {
+    provide { std.sys.MemFs } {
+        let file = "/state/path-cache.json"
+        let registry = sample_cache()
+        registry.source = .Registry
+        write_cache(file, registry)?
+        assert read_cache(file) == .Some(registry)
+    }
+}
+
+test "a corrupt foreign or mistyped file reads as absent and a good save replaces it" {
+    provide { std.sys.MemFs } {
+        let file = "/path-cache.json"
+        assert read_cache(file) == .None
+        for text in [
+            "not json",
+            r#"{"version":"2","saved_at":"2026-11-06T12:00:00Z","source":{"kind":"terminal"},"path":[]}"#,
+            r#"{"version":"1","saved_at":"yesterday","source":{"kind":"terminal"},"path":[]}"#,
+            r#"{"version":"1","saved_at":"2026-11-06T12:00:00Z","source":{"kind":"robot"},"path":[]}"#,
+            r#"{"version":"1","saved_at":"2026-11-06T12:00:00Z","source":{"kind":"terminal"},"path":"/usr/bin"}"#,
+        ] {
+            std.sys.write_text(file, text)?
+            assert read_cache(file) == .None
+        }
+        write_cache(file, sample_cache())?
+        assert read_cache(file) == .Some(sample_cache())
+    }
+}
+
+test "a folder in place of the file reads as absent" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/state")?
+        assert read_cache("/state") == .None
+    }
+}
+
+// The real disk: the in-memory file system keeps no permission bits.
+test "the file is private to its owner" {
+    provide { std.sys.Host } {
+        let directory = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let file = "${directory.path()}/path-cache.json"
+        write_cache(file, sample_cache())?
+        let mode = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(file))?.mode & 511
+        assert mode == 384
+    }
+}
+
+test "a tool path is kept as found and saved into an existing cache only" {
+    provide { std.sys.MemFs } {
+        let file = "/state/path-cache.json"
+        let missing: Result<(), std.sys.IoError> = try remember_in(file, "kubectl", fixture_file("bin/kubectl"))
+        assert missing is .Err(_)
+        assert read_cache(file) == .None
+        write_cache(file, sample_cache())?
+        remember_in(file, "kubectl", fixture_file("link/kubectl"))?
+        let saved = read_cache(file) ?? sample_cache()
+        assert saved.tools.get_cloned("kubectl") == .Some(fixture_file("link/kubectl"))
+        assert saved.tools.get_cloned("az") == .Some(fixture_file("bin/az"))
+        assert saved.saved_at == sample_cache().saved_at
+    }
+}
+
+test "a saved tool reports whether it can still run" {
+    let saved = sample_cache()
+    let expected = CachedTool { path: fixture_file("bin/az"), saved_at: saved.saved_at, usable: false }
+    assert cached_tool_in(saved, "az", { _ => false }) == .Some(expected)
+    let used = cached_tool_in(saved, "az", { _ => true })
+    assert used is .Some(tool) && tool.usable
+    assert cached_tool_in(saved, "gh", { _ => true }) == .None
+}
+
+// The real disk: the in-memory file system keeps no execute bits.
+test "readonly cache lookup validates without recording or writing" {
+    provide { std.sys.Host, LogProbe } {
+        let directory = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let file = "${directory.path()}/path-cache.json"
+        let tool = "${directory.path()}/readonly-fixture-tool"
+        write_executable(tool, "#!/bin/sh\n")
+        let name = "readonly-fixture-tool"
+        let saved = sample_cache()
+        saved.tools.insert(name.clone(), tool.clone())
+        write_cache(file, saved)?
+        let before = std.sys.Fs.read(file)?
+        assert cached_tool_readonly_in(file, name) == .Some(tool.clone())
+        assert std.sys.Fs.read(file)? == before
+        assert LogRecords.lines().is_empty()
+        if read_cached_tool(file, name) is .Some(observed) {
+            assert record_tool_use(name, observed) == .Some(tool.clone())
+        }
+        assert LogRecords.lines().any { line => line.contains("cached tool path used") && line.contains(name) }
+        std.sys.Fs.remove(tool)?
+        assert cached_tool_readonly_in(file, name) == .None
+    }
+}
+
+test "the cache file keeps the Rust JSON names" {
+    provide { std.sys.MemFs } {
+        let cache = sample_cache()
+        cache.source = .LoginShell { shell: "/bin/zsh" }
+        write_cache("/path-cache.json", cache)?
+        let text = std.sys.Fs.read_text("/path-cache.json")?
+        assert text.starts_with("{\n  \"version\": \"1\",\n  \"saved_at\": \"2026-11-06T12:00:00Z\",")
+        assert text.contains("\"kind\": \"login_shell\"")
+        assert text.contains("\"tools\": {\n    \"az\": ")
+    }
+}
+
+test "a file without tools reads and one with null tools does not" {
+    provide { std.sys.MemFs } {
+        let head = r#"{"version":"1","saved_at":"2026-11-06T12:00:00Z","source":{"kind":"terminal"},"path":[]"#
+        std.sys.write_text("/c.json", "$head}")?
+        assert read_cache("/c.json") is .Some(_)
+        std.sys.write_text("/c.json", "$head,\"tools\":null}")?
+        assert read_cache("/c.json") == .None
+    }
+}

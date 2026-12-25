@@ -1,0 +1,19 @@
+namespace core.path
+
+test "shell output with startup noise yields path" {
+    let output = "Welcome!\n$START\nHOME=/fixture/home\nPATH=/opt/homebrew/bin:/usr/bin\nX=PATH=no\n$END\nbye\n"
+    assert parse_shell_output(output) == .Some("/opt/homebrew/bin:/usr/bin")
+    assert parse_shell_output("PATH=/usr/bin\n") == .None
+    assert parse_shell_output("$START\nPATH=\n$END") == .None
+}
+
+test "only network variables between the markers are read" {
+    let output = "motd\n$START\nPATH=/usr/bin\nHTTPS_PROXY=http://proxy.fixture.invalid:8080\nno_proxy=localhost\nREQUESTS_CA_BUNDLE=/etc/fixture/ca.pem\nHTTP_PROXY=\nHOME=/fixture\n$END\nHTTPS_PROXY=after-the-marker\n"
+    let expected: Vec<(str, str)> = [
+        ("HTTPS_PROXY", "http://proxy.fixture.invalid:8080"),
+        ("no_proxy", "localhost"),
+        ("REQUESTS_CA_BUNDLE", "/etc/fixture/ca.pem"),
+    ]
+    assert parse_network_variables(output) == expected
+    assert parse_network_variables("no markers\nHTTPS_PROXY=x\n").is_empty()
+}

@@ -1,0 +1,116 @@
+/// The Windows registry `Path` and `%NAME%` expansion. `reg.exe` runs through
+/// [[std.sys.Process]], so all of it builds and is tested on every platform.
+namespace core.path
+
+/// The value of the `Path` line in `reg query KEY /v Path` output. Registry
+/// value names are case-insensitive, so `path` and `PATH` match too.
+pub fn parse_reg_query(output: str) -> Option<str> {
+    for raw in std.text.lines(output) {
+        let line = core.text.trim(raw)
+        let words = std.text.split_whitespace(line)
+        if words.len() < 2 || !std.text.eq_ignore_ascii_case(words[0], "Path") { continue }
+        let kind = words[1].clone()
+        if kind != "REG_EXPAND_SZ" && kind != "REG_SZ" { continue }
+        let rest = core.text.trim(line[words[0].len()..].clone())
+        return .Some(core.text.trim(rest[kind.len()..].clone()))
+    }
+    .None
+}
+
+/// Expand `%NAME%` references; unknown names stay as written.
+pub fn expand_percent(value: str, lookup: str -> Option<str>) -> str {
+    let out = ""
+    let rest = value.clone()
+    loop {
+        let start = (try rest.find("%")).ok() ?? break
+        out.push(rest[..start].clone())
+        let after = rest[start + 1..].clone()
+        match (try after.find("%")).ok() {
+            .Some(end) if end > 0 => {
+                let name = after[..end].clone()
+                match lookup(name) {
+                    .Some(found) => out.push(found),
+                    .None => out.push("%$name%"),
+                }
+                rest = after[end + 1..].clone()
+            },
+            _ => {
+                out.push("%")
+                rest = after
+            },
+        }
+    }
+    out.push(rest)
+    out
+}
+
+priv const MACHINE_KEY: str = r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment"
+priv const USER_KEY: str = r"HKCU\Environment"
+
+/// The error kind as Rust's `io::ErrorKind` writes it.
+priv fn kind_text(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "entity not found",
+        .Denied => "permission denied",
+        .Exists => "entity already exists",
+        .NotDir => "not a directory",
+        .IsDir => "is a directory",
+        .Invalid => "invalid input parameter",
+        .NotEmpty => "directory not empty",
+        .TimedOut => "timed out",
+        .BrokenPipe => "broken pipe",
+        .UnexpectedEof => "unexpected end of file",
+        .WouldBlock => "operation would block",
+        .Other { .. } => "other error",
+    }
+}
+
+/// A registry failure; its reason holds key names, never values.
+priv fn registry_error(reason: str) -> CaptureError {
+    CaptureError { capture: .Other { reason: reason.clone() }, message: reason.clone() }
+}
+
+priv fn query(reg: str, key: str, timeout: std.time.Duration) -> str needs { std.sys.Process } fails { CaptureError } {
+    let args: Vec<str> = ["query", key.clone(), "/v", "Path"]
+    let command = std.sys.command(reg)
+    command.args = args
+    command.stderr = .Null
+    command.timeout_ns = timeout.ns.to_u64()
+    try {
+        std.sys.Process.run_status(command)?.stdout
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            let why = if kind is .TimedOut {
+                "no answer within ${timeout.ns / 1_000_000_000} s"
+            } else {
+                kind_text(kind)
+            }
+            fail registry_error("reg query $key failed: $why")
+        },
+    }
+}
+
+/// The machine `Path` then the user `Path`, as a new Command Prompt builds it,
+/// with `%VARIABLE%` references expanded. Each `reg.exe` run gets `timeout`.
+pub fn registry_path(timeout: std.time.Duration) -> Found
+    needs { std.sys.Env, std.sys.Process } fails { CaptureError }
+{
+    let root = std.sys.Env.var("SystemRoot") ?? r"C:\Windows"
+    let reg = join_in(join_in(root, "System32", .Windows), "reg.exe", .Windows)
+    let parts: Vec<str> = []
+    for key in [MACHINE_KEY, USER_KEY] {
+        let stdout = query(reg, key, timeout)?
+        if parse_reg_query(stdout) is .Some(value) {
+            parts.push(expand_percent(value) { name => std.sys.Env.var(name) })
+        }
+    }
+    if parts.is_empty() { fail registry_error("the registry holds no Path value") }
+    // A Windows desktop app already inherits the user's environment variables,
+    // so only Path needs the registry.
+    Found {
+        path: std.text.join(parts, ";"),
+        source: .Registry,
+        capture: .Registry,
+        network: [],
+    }
+}

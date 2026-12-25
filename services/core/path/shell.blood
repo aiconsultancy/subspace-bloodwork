@@ -1,0 +1,253 @@
+/// Login-shell `PATH` capture for Unix.
+namespace core.path
+
+/// The most login-shell output that is kept. More than this without an end
+/// marker counts as printing no `PATH`.
+pub const MAX_SHELL_OUTPUT_BYTES: u64 = 4_194_304
+
+/// How long a shell that printed the end marker has to be reaped after the kill.
+priv const REAP_GRACE_NS: u64 = 1_000_000_000
+
+/// Why [[core.path.shell_path]] got no `PATH`.
+@derive(Eq, Show)
+pub enum ShellFailure {
+    /// No complete result within the limit.
+    Timeout { limit: std.time.Duration }
+    /// No markers, or no non-empty `PATH` between them.
+    NoPath
+    /// The shell could not start; the error kind text.
+    StartFailed { error: str }
+    Other
+}
+
+/// A failed [[core.path.shell_path]]: the class and its text.
+@derive(Eq, Show)
+pub struct ShellError {
+    pub failure: ShellFailure
+    pub message: str
+}
+
+/// One login-shell capture: the shell, its command and its time limit.
+@derive(Eq, Show)
+pub struct ShellCapture {
+    pub shell: str
+    pub args: Vec<str>
+    pub timeout: std.time.Duration
+}
+
+/// The capture a startup runs.
+pub fn login_capture(shell: str, timeout: std.time.Duration) -> ShellCapture {
+    // -l reads login files (~/.zprofile, where Homebrew sets its PATH) and -i
+    // reads interactive ones (~/.zshrc), as a new terminal window does. The
+    // markers skip anything those files print. /usr/bin/env works in zsh,
+    // bash, and fish alike.
+    let args: Vec<str> = ["-l", "-i", "-c", "echo $START; /usr/bin/env; echo $END"]
+    ShellCapture { shell: shell.clone(), args, timeout }
+}
+
+/// Run `plan` and describe the result as a [[core.path.Capture]].
+pub fn shell_capture(plan: ShellCapture) -> Found
+    needs { std.sys.Process, std.sys.Clock } fails { CaptureError }
+{
+    let started = std.sys.Clock.now()
+    try {
+        let (path, network) = shell_path(plan.shell, plan.args, plan.timeout)?
+        Found {
+            path,
+            source: .LoginShell(plan.shell.clone()),
+            capture: .Captured { shell: plan.shell.clone(), elapsed_ms: elapsed_ms(started) },
+            network,
+        }
+    } catch {
+        ShellError { failure, message } => fail CaptureError {
+            message: "login shell ${plan.shell}: $message",
+            capture: failed_capture(plan.shell, failure, message, elapsed_ms(started)),
+        },
+    }
+}
+
+priv fn elapsed_ms(started: u64) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    (now - std.num.min(now, started)) / 1_000_000
+}
+
+priv fn failed_capture(shell: str, failure: ShellFailure, message: str, elapsed: u64) -> Capture {
+    match failure {
+        .Timeout(limit) => .Timeout { shell: shell.clone(), limit_ms: (limit.ns / 1_000_000).to_u64() },
+        .NoPath => .NoPath { shell: shell.clone(), elapsed_ms: elapsed },
+        .StartFailed(error) => .StartFailed { shell: shell.clone(), error: error.clone() },
+        .Other => .Other { reason: "$shell: $message" },
+    }
+}
+
+/// Run `shell args` and return the `PATH` it prints between the markers, with
+/// the network variables it prints there.
+///
+/// The deadline covers reading as well as running. A program that a startup file
+/// starts in the background can inherit stdout and hold it open after the shell
+/// exits, so reading stops at the end marker instead of at end of file. The
+/// shell runs in its own process group; when the deadline passes, or on any
+/// other failure, the whole group is killed. After a success only the shell is
+/// killed, so what a startup file started for the session stays.
+pub fn shell_path(shell: str, args: [str], timeout: std.time.Duration) -> (str, Vec<(str, str)>)
+    needs { std.sys.Process } fails { ShellError }
+{
+    let captured = run_shell(shell, args, timeout)?
+    let network = parse_network_variables(captured)
+    let path = parse_shell_output(captured) ?? fail ShellError { failure: .NoPath, message: "printed no PATH" }
+    (path, network)
+}
+
+priv fn start_shell(shell: str, args: [str], timeout: std.time.Duration) -> std.sys.IoChild
+    needs { std.sys.Process } fails { ShellError }
+{
+    let command = std.sys.command(shell)
+    for arg in args { command.args.push(arg.clone()) }
+    command.timeout_ns = timeout.ns.to_u64()
+    let options = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Capture,
+        stderr: .Null,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    try {
+        std.sys.spawn_io(command, options)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail ShellError {
+            failure: .StartFailed(kind_text(kind)),
+            message: "start failed: ${kind_text(kind)}",
+        },
+    }
+}
+
+/// Appends the complete UTF-8 lines of `pending` to `captured`. Returns whether
+/// reading is over: the end marker arrived, or a line is not UTF-8.
+priv fn take_lines(mut pending: std.bytes.Bytes, mut captured: str, at_end: bool) -> bool {
+    loop {
+        let bytes = pending.view_of()
+        if bytes.is_empty() { return false }
+        let line_len: u64 = 0
+        while line_len < bytes.len() && bytes[line_len] != '\n' { line_len += 1 }
+        if line_len == bytes.len() && !at_end { return false }
+        let used = std.num.min(line_len + 1, bytes.len())
+        let line = try {
+            std.text.from_utf8_slice(bytes[..line_len])?
+        } catch {
+            std.Malformed { .. } => return true,
+        }
+        let done = line.contains(END)
+        captured.push(line)
+        captured.push("\n")
+        pending.consume(used)
+        if done { return true }
+    }
+}
+
+/// The output up to the end marker or end of file, and whether it passed the
+/// size limit first.
+priv fn read_marked(mut child: std.sys.IoChild) -> (str, bool) fails { std.sys.IoError } {
+    let pending = std.bytes.Bytes.new()
+    let captured = ""
+    let total: u64 = 0
+    while total <= MAX_SHELL_OUTPUT_BYTES {
+        let read = child.read_stdout_some(mut pending)?
+        total += read
+        if take_lines(mut pending, mut captured, read == 0) || read == 0 { return (captured, false) }
+    }
+    (captured, true)
+}
+
+priv fn run_shell(shell: str, args: [str], timeout: std.time.Duration) -> str
+    needs { std.sys.Process } fails { ShellError }
+{
+    let child = start_shell(shell, args, timeout)?
+    let outcome: Result<(str, bool), std.sys.IoError> = try read_marked(mut child)
+    match outcome {
+        .Ok(read) => {
+            // A flood can come from a child of the shell: kill the whole group.
+            if read.1 { child.abort() } else { finish_shell(move child) }
+            read.0.clone()
+        },
+        .Err(error) => {
+            child.abort()
+            if error.kind is .TimedOut {
+                fail ShellError {
+                    failure: .Timeout(timeout),
+                    message: "no PATH within ${timeout.ns / 1_000_000_000} seconds",
+                }
+            }
+            fail ShellError { failure: .Other, message: "read failed: ${kind_text(error.kind)}" }
+        },
+    }
+}
+
+/// Kills and reaps the shell, but not the rest of its group.
+priv fn finish_shell(move child: std.sys.IoChild) needs { std.sys.Process } {
+    let pid = child.pid()
+    if pid != 0 {
+        // It may have exited already.
+        let killed: Result<(), std.os.Errno> = try std.sys.Process.kill(pid.to_u64(), 9)
+        let _ = killed
+    }
+    let exit: Result<Option<std.sys.Exit>, std.sys.IoError> = try child.wait_within(REAP_GRACE_NS)
+    if exit is .Ok(.Some(_)) {
+        match child.detach() {
+            .Ok(_) => (),
+            .Err(failed) => {
+                let std.sys.IoDetachError { child: rest, error: _ } = move failed
+                rest.abort()
+            },
+        }
+    } else {
+        child.abort()
+    }
+}
+
+/// `$$SHELL` when it is an absolute path, else the account's shell from the
+/// password database, else the platform default.
+priv fn login_shell(os: std.os.Os) -> str needs { std.sys.Env, std.sys.Fs } {
+    login_shell_with(std.sys.Env.var("SHELL"), os) { => account_shell() }
+}
+
+/// [[core.path.login_shell]] with the account query as a parameter.
+pub fn login_shell_with(environment: Option<str>, os: std.os.Os, query: () -> Option<str>) -> str {
+    if environment is .Some(shell) && is_absolute(shell, os) { return shell.clone() }
+    if query() is .Some(shell) && is_absolute(shell, os) { return shell.clone() }
+    if os is .MacOs { "/bin/zsh" } else { "/bin/sh" }
+}
+
+/// The login shell of this process's user, read from `/proc/self/status` and
+/// `/etc/passwd`.
+// greybeard: Blood has no getpwuid_r. Accounts that only a directory service
+// knows (LDAP, macOS Directory Services) get the platform default.
+priv fn account_shell() -> Option<str> needs { std.sys.Fs } {
+    let (status, passwd) = try {
+        (std.sys.Fs.read_text("/proc/self/status")?, std.sys.Fs.read_text("/etc/passwd")?)
+    } catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    let uid = real_uid(status)?
+    passwd_shell(passwd, uid)
+}
+
+/// The real user id in `/proc/<pid>/status` text.
+pub fn real_uid(status: str) -> Option<str> {
+    for line in std.text.lines(status) {
+        if line.starts_with("Uid:") {
+            let words = std.text.split_whitespace(line)
+            return words.get_cloned(1)
+        }
+    }
+    .None
+}
+
+/// The shell of user `uid` in `/etc/passwd` text.
+pub fn passwd_shell(passwd: str, uid: str) -> Option<str> {
+    for line in std.text.lines(passwd) {
+        let fields = line.split(":")
+        if fields.len() == 7 && fields[2] == uid { return fields.get_cloned(6) }
+    }
+    .None
+}

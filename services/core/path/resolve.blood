@@ -1,0 +1,296 @@
+/// Resolving the `PATH` once at startup.
+namespace core.path
+
+/// Where the effective `PATH` came from, for display and diagnostics.
+@derive(Eq, Show)
+pub enum Source {
+    /// The login shell at this path printed its `PATH`.
+    LoginShell { shell: str }
+    /// The machine and user `Path` registry values (Windows).
+    Registry
+    /// The inherited `PATH` was kept, with the reason.
+    Inherited { reason: str }
+}
+
+pub fn Source.describe(source: Source) -> str {
+    match source {
+        .LoginShell(shell) => "login shell $shell",
+        .Registry => "Windows registry",
+        .Inherited(reason) => "inherited ($reason)",
+    }
+}
+
+/// A failed capture: what happened, and the reason text for
+/// [[core.path.Source]].
+@derive(Eq, Show)
+pub struct CaptureError {
+    pub capture: Capture
+    pub message: str
+}
+
+/// What the login shell or the registry reported. No `Show`: proxy values can
+/// hold credentials.
+pub struct Found {
+    pub path: str
+    pub source: Source
+    pub capture: Capture
+    pub network: Vec<(str, str)>
+}
+
+/// The outcome of startup: the merged `PATH` and how it was made. No `Show`:
+/// proxy values can hold credentials.
+pub struct Resolved {
+    pub path: str
+    pub source: Source
+    /// Whether the login shell or the registry was asked, and the result.
+    pub capture: Capture
+    /// Entries the capture, the saved `PATH` and the fallback folders added to
+    /// the inherited `PATH`.
+    pub added: u64 = 0
+    /// The usual install folders appended to `path`, in order.
+    pub fallback: Vec<str> = []
+    /// The saved `PATH`, when the shell failed and it was used.
+    pub cached: Option<CachedPath> = .None
+    /// Whether `path` differs from the inherited `PATH`, by new entries or by
+    /// order.
+    pub changed: bool = false
+    /// Network variables the login shell sets and this process lacks.
+    pub network: Vec<(str, str)> = []
+}
+
+priv fn Resolved.inherited_path(path: str, reason: str, capture: Capture) -> Resolved {
+    Resolved { path: path.clone(), source: .Inherited(reason.clone()), capture: capture.clone() }
+}
+
+priv fn added_entries(path: str, current: str, os: std.os.Os) -> u64 {
+    let now = distinct(path, os).len()
+    now - std.num.min(now, distinct(current, os).len())
+}
+
+/// Append `directories` to `path`, and measure `added` and `changed` against the
+/// inherited `current` again.
+priv fn Resolved.append(mut resolved: Resolved, directories: [str], current: str, os: std.os.Os) {
+    if directories.is_empty() { return }
+    let entries = distinct(resolved.path, os)
+    for directory in directories { entries.push(directory.clone()) }
+    if join_paths(entries, os) is .Some(path) {
+        resolved.added = added_entries(path, current, os)
+        resolved.changed = path != current
+        resolved.path = path
+    }
+}
+
+/// Whether the login shell or the registry was asked and failed.
+pub fn Resolved.capture_failed(resolved: Resolved) -> bool {
+    resolved.capture.failed()
+}
+
+/// What supplied the `PATH`: `login_shell`, `registry`, `terminal`, `disabled`,
+/// or after a failed capture `cache` when saved folders were added, else
+/// `fallback`.
+pub fn Resolved.path_from(resolved: Resolved) -> str {
+    match resolved.capture {
+        .Captured { .. } => "login_shell",
+        .Registry => "registry",
+        .Terminal => "terminal",
+        .Disabled => "disabled",
+        .Timeout { .. } | .NoPath { .. } | .StartFailed { .. } | .Other { .. } => {
+            match resolved.cached {
+                .Some(cached) if cached.added > 0 => "cache",
+                _ => "fallback",
+            }
+        },
+    }
+}
+
+/// The fields of the `startup path` log record at `now`. `cache_age` is whole
+/// seconds since the saved `PATH` was written, or `-`. The fields name sources
+/// and appended folders and count entries and variables; they never hold the
+/// `PATH` value or an environment variable, because proxy variables can hold
+/// credentials.
+pub fn Resolved.log_fields(resolved: Resolved, now: std.time.Timestamp) -> Vec<(str, str)> {
+    let cache_age = match resolved.cached {
+        .Some(cached) => "${std.num.max((now.ns - cached.saved_at.ns) / 1_000_000_000, 0)}",
+        .None => "-",
+    }
+    let fields: Vec<(str, str)> = [
+        ("source", resolved.source.describe()),
+        ("capture", resolved.capture.label()),
+        ("capture_seconds", resolved.capture.seconds() ?? "-"),
+        ("path_from", resolved.path_from()),
+        ("cache_age", cache_age),
+        ("added", "${resolved.added}"),
+        ("fallback", joined(resolved.fallback)),
+        ("changed", "${resolved.changed}"),
+        ("network_variables", "${resolved.network.len()}"),
+    ]
+    fields
+}
+
+/// The changes to the inherited environment for a child process: the new `PATH`
+/// and the missing network variables.
+pub fn Resolved.env_patch(resolved: Resolved) -> std.sys.EnvPatch fails { std.Malformed } {
+    let patch = std.sys.EnvPatch.new()
+    if resolved.changed { patch = patch.set("PATH", resolved.path)? }
+    for variable in resolved.network { patch = patch.set(variable.0, variable.1)? }
+    patch
+}
+
+/// What the host passes to [[core.path.apply]].
+pub struct Startup {
+    /// `<state dir>/path-cache.json` of the running product, or `None` to neither
+    /// read nor save a cache.
+    pub cache_file: Option<str> = .None
+    /// Ask the login shell even when started from a terminal.
+    pub force: bool = false
+    /// The `FIXTURE_ENV` value; only a debug build may pass it.
+    pub fallback_fixture: Option<str> = .None
+}
+
+/// The result of [[core.path.apply]], owned by the host.
+pub struct Applied {
+    pub resolved: Resolved
+    pub finder: Finder
+}
+
+/// Resolve the full `PATH` and the missing network variables, and save the
+/// `PATH` when it is known good. The process environment is not changed.
+pub fn apply(startup: Startup) -> Applied
+    needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.Log }
+{
+    let os = std.os.target()
+    let cache: Option<Cache> = match startup.cache_file {
+        .Some(file) => read_cache(file),
+        .None => .None,
+    }
+    let folders = startup_folders(startup.fallback_fixture, os)
+    let current = std.sys.Env.var("PATH") ?? ""
+    let unreadable_path = current.is_empty() && std.sys.Env.var_bytes("PATH").is_some()
+    let inputs = Inputs {
+        current,
+        disabled: disabled_by({ name => std.sys.Env.var(name) }),
+        terminal: terminal_start(startup.force, os),
+        cache: cache.clone(),
+        fallback: folders.clone(),
+        os,
+    }
+    let resolved = resolve_with(inputs, { timeout => try platform_path(os, timeout) }, { path => is_directory(path) })
+    // A `PATH` that is not UTF-8 cannot be merged; never replace it.
+    if unreadable_path { resolved.changed = false }
+    let finder = Finder.new()
+    finder.folders = .Some(folders)
+    if resolved.changed { finder.path = .Some(resolved.path.clone()) }
+    save(mut finder, startup.cache_file, resolved, cache, std.sys.Clock.wall())
+    Applied { resolved, finder }
+}
+
+/// The fallback folders of this process: the fixture when given, else the
+/// platform list expanded with `HOME` and the environment.
+priv fn startup_folders(fixture: Option<str>, os: std.os.Os) -> Vec<str> needs { std.sys.Env } {
+    if fixture is .Some(value) { return parse_fixture(value, os) }
+    let home: Option<str> = match std.sys.Env.var("HOME") {
+        .Some(home) => if home.is_empty() { .None } else { .Some(home) },
+        .None => .None,
+    }
+    expand_all(fallback_templates(os), home) { name => std.sys.Env.var(name) }
+}
+
+/// The variable that turns the capture off, when one is `0`.
+pub fn disabled_by(lookup: str -> Option<str>) -> Option<str> {
+    for name in [DISABLE_ENV, DISABLE_ENV_ALIAS] {
+        if lookup(name) == .Some("0") { return .Some(name.clone()) }
+    }
+    .None
+}
+
+/// What [[core.path.resolve_with]] reads from the process.
+pub struct Inputs {
+    pub current: str
+    pub disabled: Option<str> = .None
+    pub terminal: bool = false
+    pub cache: Option<Cache> = .None
+    /// The expanded fallback folders, existing or not.
+    pub fallback: Vec<str> = []
+    pub os: std.os.Os
+}
+
+/// A disabled or terminal resolution keeps `current` unchanged. Otherwise the
+/// capture leads. After a failed capture the saved folders that still exist
+/// follow; the fallback folders come last.
+pub fn resolve_with(
+    inputs: Inputs,
+    capture: std.time.Duration -> Result<Found, CaptureError>,
+    is_directory: str -> bool,
+) -> Resolved {
+    let current = inputs.current.clone()
+    let os = inputs.os
+    if inputs.disabled is .Some(name) {
+        return Resolved.inherited_path(current, "$name=0", .Disabled)
+    }
+    if inputs.terminal {
+        return Resolved.inherited_path(current, "started from a terminal", .Terminal)
+    }
+    let timeout = shell_timeout(inputs.cache.is_some())
+    let resolved = match capture(timeout) {
+        .Ok(found) => merged(found.clone(), current, os),
+        .Err(error) => Resolved.inherited_path(current, error.message, error.capture.clone()),
+    }
+    if resolved.capture_failed() && inputs.cache is .Some(cache) {
+        let directories = missing_directories(distinct(resolved.path, os), cache.path, os, is_directory)
+        resolved.append(directories, current, os)
+        resolved.cached = .Some(CachedPath {
+            saved_at: cache.saved_at,
+            source: cache.source.clone(),
+            version: cache.version.clone(),
+            added: directories.len(),
+        })
+    }
+    let directories = missing_directories(distinct(resolved.path, os), inputs.fallback, os, is_directory)
+    resolved.append(directories, current, os)
+    resolved.fallback = directories
+    resolved
+}
+
+/// The login shell defines what a terminal has, so it leads. The registry only
+/// holds machine and user values, so on Windows the inherited PATH leads and
+/// keeps any directories a terminal or a launcher added for this session; the
+/// registry adds what is missing, such as a tool installed after sign-in.
+priv fn merged(move found: Found, current: str, os: std.os.Os) -> Resolved {
+    let path = if os is .Windows {
+        merge(current, found.path, os)
+    } else {
+        merge(found.path, current, os)
+    }
+    Resolved {
+        added: added_entries(path, current, os),
+        changed: path != current,
+        path,
+        source: found.source.clone(),
+        capture: found.capture.clone(),
+        network: found.network.clone(),
+    }
+}
+
+/// Ask the login shell or the registry. Network variables this process already
+/// has are left out.
+priv fn platform_path(os: std.os.Os, timeout: std.time.Duration) -> Found
+    needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock } fails { CaptureError }
+{
+    let found = match os {
+        .Linux | .MacOs => shell_capture(login_capture(login_shell(os), timeout))?,
+        .Windows => registry_path(timeout)?,
+        .Wasm => fail CaptureError {
+            capture: .Other { reason: "unsupported platform" },
+            message: "unsupported platform",
+        },
+    }
+    found.network = missing_variables(found.network.clone()) { name => std.sys.Env.var_bytes(name).is_some() }
+    found
+}
+
+/// Whether this process counts as started from a terminal: stdin is one, and
+/// `force` does not ask for the login shell anyway. Windows needs no check: the
+/// inherited PATH always leads there.
+priv fn terminal_start(force: bool, os: std.os.Os) -> bool needs { std.sys.Stdio } {
+    (os is .Linux | .MacOs) && !force && std.sys.Stdio.is_tty(0)
+}

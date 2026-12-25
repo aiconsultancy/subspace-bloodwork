@@ -1,0 +1,61 @@
+namespace core.path
+
+/// A `PATH` with a marked entry, and network variables that hold fake
+/// credentials, built at run time.
+priv fn logged_resolution() -> Resolved {
+    let user = "user"
+    let pw = "pw"
+    let fixture = "fixture0000"
+    Resolved {
+        path: "/fixture/secret/bin:/usr/bin:/opt/homebrew/bin",
+        source: .LoginShell("/fixture/bin/zsh"),
+        capture: .Captured { shell: "/fixture/bin/zsh", elapsed_ms: 3_449 },
+        added: 2,
+        fallback: ["/opt/homebrew/bin"],
+        changed: true,
+        network: [
+            ("HTTPS_PROXY", "http://$user:$pw@proxy.fixture.invalid:8080"),
+            ("GITHUB_TOKEN", "ghp_$fixture"),
+        ],
+    }
+}
+
+test "log fields hold no path entry or environment value" {
+    let now = std.time.Timestamp { ns: 1_794_225_600_000_000_000 }
+    let expected: Vec<(str, str)> = [
+        ("source", "login shell /fixture/bin/zsh"),
+        ("capture", "captured"),
+        ("capture_seconds", "3.4"),
+        ("path_from", "login_shell"),
+        ("cache_age", "-"),
+        ("added", "2"),
+        ("fallback", "/opt/homebrew/bin"),
+        ("changed", "true"),
+        ("network_variables", "2"),
+    ]
+    assert logged_resolution().log_fields(now) == expected
+    let failed = logged_resolution()
+    failed.capture = .Timeout { shell: "/fixture/bin/zsh", limit_ms: 5_000 }
+    failed.cached = .Some(CachedPath {
+        saved_at: std.time.Timestamp { ns: now.ns - 259_200_000_000_000 },
+        source: .Terminal,
+        version: "1",
+        added: 1,
+    })
+    let fields = failed.log_fields(now)
+    assert fields.contains(("capture_seconds", "5.0"))
+    assert fields.contains(("path_from", "cache"))
+    assert fields.contains(("cache_age", "259200"))
+    for field in fields {
+        for secret in [
+            "/fixture/secret/bin",
+            "proxy.fixture.invalid",
+            "user:pw",
+            "HTTPS_PROXY",
+            "GITHUB_TOKEN",
+            "ghp_",
+        ] {
+            assert !field.1.contains(secret)
+        }
+    }
+}

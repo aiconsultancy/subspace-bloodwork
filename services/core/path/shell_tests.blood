@@ -1,0 +1,189 @@
+namespace core.path
+
+// Real processes and disk: deadlines, pipes and process groups cannot be faked.
+
+/// A fake login shell running `body`, ignoring its arguments.
+priv fn fake_shell(dir: str, body: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    let shell = "$dir/fake-shell"
+    write_executable(shell, "#!/bin/sh\n$body\n")
+    shell
+}
+
+priv fn capture_error(shell: str, timeout: std.time.Duration) -> CaptureError
+    needs { std.sys.Process, std.sys.Clock }
+{
+    let result: Result<Found, CaptureError> = try shell_capture(login_capture(shell, timeout))
+    match result {
+        .Ok(_) => CaptureError { capture: .Disabled, message: "captured" },
+        .Err(error) => error.clone(),
+    }
+}
+
+priv fn seconds_since(started: u64) -> u64 needs { std.sys.Clock } {
+    (std.sys.Clock.now() - started) / 1_000_000_000
+}
+
+/// Whether `target` (a pid, or `-pid` for a group) accepts signal 0.
+priv fn alive(target: str) -> bool needs { std.sys.Process } {
+    let command = std.sys.command("/bin/sh")
+    command.args = ["-c", "kill -s 0 -- $target"]
+    let ran: Result<std.sys.Output, std.sys.IoError> = try std.sys.Process.run_status(command)
+    ran is .Ok(output) && output.status is .Code(0)
+}
+
+test "the limit is ten seconds or five with a saved path" {
+    assert SHELL_TIMEOUT == std.time.millis(10_000)
+    assert CACHED_SHELL_TIMEOUT == std.time.millis(5_000)
+    assert shell_timeout(false) == SHELL_TIMEOUT
+    assert shell_timeout(true) == CACHED_SHELL_TIMEOUT
+}
+
+test "the login capture is one login interactive shell with the given limit" {
+    let plan = login_capture("/fixture/bin/zsh", SHELL_TIMEOUT)
+    let args: Vec<str> = ["-l", "-i", "-c", "echo $START; /usr/bin/env; echo $END"]
+    assert plan == ShellCapture { shell: "/fixture/bin/zsh", args, timeout: SHELL_TIMEOUT }
+}
+
+test "a shell that prints its path is captured with its time" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let shell = fake_shell(dir.path(), "echo motd\necho $START\necho PATH=/fake/login/bin:/usr/bin\necho $END")
+        let found = shell_capture(login_capture(shell, SHELL_TIMEOUT))?
+        assert found.path == "/fake/login/bin:/usr/bin"
+        assert found.capture is .Captured { shell: ran, .. } && ran == shell
+    }
+}
+
+test "a shell slower than the limit is a timeout" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let shell = fake_shell(dir.path(), "sleep 30\necho $START\necho PATH=/fixture/bin\necho $END")
+        let started = std.sys.Clock.now()
+        let error = capture_error(shell, std.time.millis(1_000))
+        assert seconds_since(started) < 3
+        assert error.capture == .Timeout { shell: shell.clone(), limit_ms: 1000 }
+        assert error.message == "login shell $shell: no PATH within 1 seconds"
+    }
+}
+
+test "a shell that prints no markers is a missing path" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let shell = fake_shell(dir.path(), "echo motd only")
+        let error = capture_error(shell, SHELL_TIMEOUT)
+        assert error.capture is .NoPath { shell: ran, .. } && ran == shell
+        assert error.message.ends_with(": printed no PATH")
+    }
+}
+
+test "a shell that cannot start is a start failure with the error kind only" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let shell = "${dir.path()}/no-such-shell"
+        let error = capture_error(shell, SHELL_TIMEOUT)
+        assert error.capture == .StartFailed { shell: shell.clone(), error: "entity not found" }
+    }
+}
+
+test "background child holding stdout does not block" {
+    // A startup file that leaves a process holding stdout open: the result
+    // arrives at the end marker, long before that process ends.
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let marker = "${dir.path()}/child.pid"
+        let shell = fake_shell(dir.path(), "sleep 30 &\necho $$! > $marker\necho $START\necho PATH=/fake/bin\necho $END")
+        let started = std.sys.Clock.now()
+        let found = shell_path(shell, [], std.time.millis(5_000))?
+        assert found.0 == "/fake/bin"
+        assert seconds_since(started) < 3
+        // Only the shell is killed after a success.
+        let child = core.text.trim(std.sys.Fs.read_text(marker)?)
+        assert alive(child)
+        run_tool("kill", [child.clone()])
+    }
+}
+
+test "silent shell times out and its group is killed" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let ready = "${dir.path()}/shell.pid"
+        let marker = "${dir.path()}/child.pid"
+        let shell = fake_shell(dir.path(), "echo $$$$ > $ready\nsleep 30 &\necho $$! > $marker\nwait")
+        let started = std.sys.Clock.now()
+        // Two seconds keeps the fixture bounded while allowing parallel test
+        // workers to schedule the tiny shell before the timeout begins.
+        let result: Result<(str, Vec<(str, str)>), ShellError> = try shell_path(shell, [], std.time.millis(2_000))
+        let error = match result {
+            .Ok(_) => ShellError { failure: .Other, message: "captured" },
+            .Err(e) => e.clone(),
+        }
+        assert error.message.contains("no PATH within")
+        assert error.failure == .Timeout(std.time.millis(2_000))
+        assert seconds_since(started) < 3
+        let shell_pid = core.text.trim(std.sys.Fs.read_text(ready)?)
+        // The background child in the shell's group was killed too.
+        let pid = core.text.trim(std.sys.Fs.read_text(marker)?)
+        assert !shell_pid.is_empty() && !pid.is_empty()
+        let deadline = std.sys.Clock.now() + 2_000_000_000
+        while alive(pid) && std.sys.Clock.now() < deadline {
+            run_tool("sleep", ["0.02"])
+        }
+        assert !alive(pid)
+        assert !alive("-$shell_pid")
+    }
+}
+
+test "output past the limit without markers is a missing path" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let shell = fake_shell(dir.path(), "exec yes 0123456789012345678901234567890123456789")
+        let error = capture_error(shell, SHELL_TIMEOUT)
+        assert error.capture is .NoPath { .. }
+    }
+}
+
+test "absolute environment shell skips account lookup" {
+    let queried = false
+    let found = login_shell_with(.Some("/environment/bin/fish"), .Linux) { =>
+        queried = true
+        .None
+    }
+    assert found == "/environment/bin/fish"
+    assert !queried
+}
+
+test "missing or relative environment shell uses the requested account" {
+    let environments: Vec<Option<str>> = [.None, .Some(""), .Some("bin/fish")]
+    for environment in environments {
+        let found = login_shell_with(environment.clone(), .Linux) { => .Some("/account/bin/fish") }
+        assert found == "/account/bin/fish"
+    }
+}
+
+test "missing invalid or failed account queries use the platform default" {
+    let responses: Vec<Option<str>> = [.None, .Some(""), .Some("relative/shell")]
+    for response in responses {
+        let queries: u64 = 0
+        let found = login_shell_with(.None, .Linux) { =>
+            queries += 1
+            response.clone()
+        }
+        assert found == "/bin/sh"
+        assert queries == 1
+    }
+    assert login_shell_with(.None, .MacOs, { => .None }) == "/bin/zsh"
+}
+
+test "the account shell is the entry of the real user id" {
+    assert real_uid("Name:\tx\nUid:\t42\t43\t43\t43\n") == .Some("42")
+    let passwd = "root:x:0:0:root:/root:/bin/bash\nfixture:x:42:42::/home/fixture:/account/bin/fish\n"
+    assert passwd_shell(passwd, "42") == .Some("/account/bin/fish")
+    assert passwd_shell(passwd, "7") == .None
+}
