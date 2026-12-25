@@ -1,0 +1,7 @@
+Subspace Bloodwork
+Copyright 2026 The Subspace Authors
+
+This project is a Blood port of subspace-framework from
+https://github.com/aiconsultancy/subspace, used under the Apache License 2.0.
+The port starts from commit 411dc5eac94bacddb12123d39e78334ba831b34c.
+Files are rewritten in Blood and differ from the Rust originals.
