@@ -66,11 +66,17 @@ documentation read it. Change the crate's entry in the same pull request as its
 package:
 
 - `status` is `todo`, `partial`, `ported`, `replaced` or `dropped`.
+- `rust_tests` is the number of tests that `cargo test --workspace` runs. Tests in
+  `examples/` do not count, because Cargo builds them and does not run them.
 - `ported_tests` is the number of Rust tests that have a Blood test with the same
-  name. Extra Blood tests do not count.
+  name. Extra Blood tests do not count. A name does not show that the assertions
+  are the same: compare them in review, and say this where you use the number.
 - `note` gives the reason. Each status except `todo` and a complete `ported`
   needs one.
-- `vendored` holds copies of other projects. Totals do not include them.
+- `vendored` holds copies of other projects: `vendor/*`, and each folder in a
+  `vendor` folder of a crate. Neither the totals nor the crate that holds a copy
+  count it. A copy is `replaced` only when its note names a confirmed Blood
+  replacement; until then it is `todo`.
 
 `port-check parity` fails when a claim and the packages disagree. With a checkout
 of the Rust source it also checks the numbers and lists the tests still to port:

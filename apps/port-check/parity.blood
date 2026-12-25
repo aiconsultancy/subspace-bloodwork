@@ -46,8 +46,10 @@ pub struct Row {
     pub package: Option<str>
     /// Lines in the crate's `.rs` files, tests included.
     pub rust_lines: u64
+    /// Tests that `cargo test --workspace` runs. It does not run those in `examples/`.
     pub rust_tests: u64
-    /// Rust tests that have a Blood test with the same name.
+    /// Rust tests that have a Blood test with the same name. The name does not show that the
+    /// assertions are the same.
     pub ported_tests: u64
     pub status: Status
     /// The reason for the status.
@@ -70,7 +72,9 @@ pub struct Parity {
     pub origin: Origin
     /// The crates to port. Totals count these only.
     pub crates: Vec<Row>
-    /// Copies of other projects in the Rust workspace, which the port does not count.
+    /// Copies of other projects in the Rust workspace: `vendor/*`, and each folder in a `vendor`
+    /// folder of a crate. Totals and the crate that holds one do not count them. Each is
+    /// `replaced`, or `todo` while no replacement is confirmed.
     pub vendored: Vec<Row>
 }
 
@@ -83,6 +87,7 @@ pub fn Parity.problems(parity: Parity, packages: [Package]) -> Vec<str> {
     for row in parity.crates {
         if !names.insert(row.name.clone()) { problems.push("${row.name}: listed twice") }
         if !sources.insert(row.source.clone()) { problems.push("${row.name}: ${row.source} is listed twice") }
+        if is_vendored(row.source) { problems.push("${row.name}: ${row.source} is vendored, so it belongs in `vendored`") }
         if row.target is .Some(target) && !targets.insert(target.clone()) {
             problems.push("${row.name}: $target is the target of two crates")
         }
@@ -90,7 +95,10 @@ pub fn Parity.problems(parity: Parity, packages: [Package]) -> Vec<str> {
     }
     for row in parity.vendored {
         if !names.insert(row.name.clone()) { problems.push("${row.name}: listed twice") }
-        if row.status != .Replaced { problems.push("${row.name}: a vendored crate must be replaced") }
+        if !sources.insert(row.source.clone()) { problems.push("${row.name}: ${row.source} is listed twice") }
+        if !is_vendored(row.source) { problems.push("${row.name}: ${row.source} is not in a vendor folder") }
+        if !(row.status is .Replaced | .Todo) { problems.push("${row.name}: a vendored copy must be replaced or todo") }
+        if row.status == .Todo && row.note.is_empty() { problems.push("${row.name}: a vendored todo needs a note") }
         add_row_problems(row, .None, mut problems)
     }
     problems
@@ -160,7 +168,7 @@ pub fn Parity.source_problems(parity: Parity, crates: [Crate], packages: [Packag
             .None => match find_row(parity.vendored, found.folder) {
                 .Some(row) => row,
                 .None => {
-                    problems.push("${found.folder}: a Rust crate that parity.json does not list")
+                    problems.push("${found.folder}: Rust source that parity.json does not list")
                     continue
                 },
             },
@@ -184,11 +192,12 @@ priv fn find_row(rows: [Row], source: str) -> Option<Row> {
     .None
 }
 
-/// One line with the totals of the crates to port.
+/// The totals of the crates to port, then those of the vendored copies.
 pub fn Parity.summary(parity: Parity) -> str {
     let ported: u64 = 0
     let partial: u64 = 0
     let settled: u64 = 0
+    let lines: u64 = 0
     let tests: u64 = 0
     let ported_tests: u64 = 0
     for row in parity.crates {
@@ -198,8 +207,19 @@ pub fn Parity.summary(parity: Parity) -> str {
             .Replaced | .Dropped => settled += 1,
             .Todo => (),
         }
+        lines += row.rust_lines
         tests += row.rust_tests
         ported_tests += row.ported_tests
     }
-    "${parity.crates.len()} crates: $ported ported, $partial partial, $settled replaced or dropped; $ported_tests of $tests tests ported"
+    let vendored_todo: u64 = 0
+    let vendored_lines: u64 = 0
+    for row in parity.vendored {
+        if row.status == .Todo { vendored_todo += 1 }
+        vendored_lines += row.rust_lines
+    }
+    let summary = "${parity.crates.len()} crates, $lines Rust lines: $ported ported, $partial partial, $settled replaced or dropped; $ported_tests of $tests Rust tests have a Blood test with the same name"
+    if !parity.vendored.is_empty() {
+        summary.push("; not counted: ${parity.vendored.len()} vendored copies, $vendored_lines Rust lines, $vendored_todo without a replacement")
+    }
+    summary
 }

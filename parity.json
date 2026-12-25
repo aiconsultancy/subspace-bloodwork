@@ -19,8 +19,8 @@
       "source": "board-kit/dashboard",
       "target": "board-kit/dashboard",
       "package": "dashboard",
-      "rust_lines": 77274,
-      "rust_tests": 879,
+      "rust_lines": 56734,
+      "rust_tests": 619,
       "ported_tests": 0,
       "status": "todo"
     },
@@ -100,7 +100,7 @@
       "target": "host/report-issue",
       "package": "report-issue",
       "rust_lines": 4429,
-      "rust_tests": 53,
+      "rust_tests": 48,
       "ported_tests": 0,
       "status": "todo"
     },
@@ -130,7 +130,7 @@
       "target": "runtimes/agent",
       "package": "agent",
       "rust_lines": 20399,
-      "rust_tests": 248,
+      "rust_tests": 245,
       "ported_tests": 0,
       "status": "todo"
     },
@@ -306,6 +306,24 @@
       "ported_tests": 0,
       "status": "replaced",
       "note": "Blood's md package"
+    },
+    {
+      "name": "markdown-editor",
+      "source": "board-kit/dashboard/vendor/markdown-editor",
+      "rust_lines": 20540,
+      "rust_tests": 257,
+      "ported_tests": 0,
+      "status": "todo",
+      "note": "GPUI Kit Markdown editor 0.2.0, part of subspace-dashboard. No Blood replacement is confirmed."
+    },
+    {
+      "name": "flint-chart",
+      "source": "services/charts/vendor/flint-chart-0.5.1",
+      "rust_lines": 0,
+      "rust_tests": 0,
+      "ported_tests": 0,
+      "status": "todo",
+      "note": "A JavaScript bundle, part of subspace-charts, so it has no Rust lines. A native compiler in services/charts is to replace it and is not merged."
     }
   ]
 }
