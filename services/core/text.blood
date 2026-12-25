@@ -1,0 +1,44 @@
+/// Text rules with no UI, shared by the dashboard and UI-free clients: the
+/// link policy's safe URL and Markdown escaping.
+namespace core.text
+
+/// The normalized URL when it is absolute and `http`, `https` or `mailto`;
+/// otherwise `.None`.
+pub fn safe_url(raw: str) -> Option<str> {
+    let url = (try std.url.parse(trim(raw))).ok()?
+    if url.scheme == "http" || url.scheme == "https" || url.scheme == "mailto" {
+        .Some(url.text)
+    } else {
+        .None
+    }
+}
+
+/// Backslash-escapes every ASCII punctuation character, which CommonMark
+/// allows for all of them, so nothing in `value` is read as markup.
+pub fn escape_markdown(value: str) -> str {
+    let out: str = ""
+    for c in value.chars() {
+        if is_ascii_punct(c) {
+            out.push_byte('\\')
+        }
+        out.push_scalar(c)
+    }
+    out
+}
+
+priv fn is_ascii_punct(c: u32) -> bool {
+    (c >= 33 && c <= 47) || (c >= 58 && c <= 64) || (c >= 91 && c <= 96) || (c >= 123 && c <= 126)
+}
+
+/// `text` without Unicode white space at either end. `str.trim` cuts ASCII white
+/// space only.
+pub fn trim(text: str) -> str {
+    let from: u64 = text.len()
+    let to: u64 = 0
+    for (at, c) in text.char_indices() {
+        if std.text.is_whitespace(c) { continue }
+        if at < from { from = at }
+        to = at + text.decode_char(at).len
+    }
+    if to == 0 { "" } else { text[from..to].clone() }
+}

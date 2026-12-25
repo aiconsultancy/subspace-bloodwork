@@ -1,0 +1,37 @@
+namespace core.text
+
+test "only web and mail links pass" {
+    assert safe_url(" https://dev.azure.com/x?a=1 ") == .Some("https://dev.azure.com/x?a=1")
+    assert safe_url("http://example.com").is_some()
+    assert safe_url("mailto:user@example.com").is_some()
+    for bad in [
+        "javascript:alert(1)",
+        "JavaScript:alert(1)",
+        "data:text/html,<script>",
+        "file:///etc/passwd",
+        "/relative/path",
+        "vbscript:x",
+        "",
+    ] {
+        assert safe_url(bad) == .None
+    }
+}
+
+test "a plain value keeps its punctuation" {
+    assert escape_markdown("Open") == "Open"
+    assert escape_markdown("src/main.rs:12") == r"src\/main\.rs\:12"
+    assert escape_markdown("*release*") == r"\*release\*"
+    assert escape_markdown(r"a_b \ c") == r"a\_b \\ c"
+    assert escape_markdown("") == ""
+}
+
+test "safe url returns the normalized serialization" {
+    assert safe_url("HTTPS://Example.COM") == .Some("https://example.com/")
+}
+
+test "trim cuts Unicode white space" {
+    assert trim("\u{A0}\u{2003} a b\u{3000}\n") == "a b"
+    assert trim("\u{2003}") == ""
+    assert trim("") == ""
+    assert safe_url("\u{A0}https://example.com/") == .Some("https://example.com/")
+}

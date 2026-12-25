@@ -1,0 +1,5 @@
+/// Subspace core: configuration, credentials, state, logs, paths and search.
+Package {
+    name: "core"
+    caps: []
+}

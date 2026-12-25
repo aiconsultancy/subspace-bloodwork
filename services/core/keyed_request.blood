@@ -1,0 +1,36 @@
+/// Identity checks for asynchronous results. This does not stop remote work;
+/// the owner keeps its tasks and decides when to discard an old result.
+namespace core.keyed_request
+
+/// One attempt for a typed target, captured when the request starts. Only
+/// [[KeyedRequest.begin]] makes one.
+@derive(Copy, Eq, Show)
+pub struct Request<K> {
+    pub key: K
+    /// Unique in the process, so attempts of two lanes never look the same.
+    priv id: u64
+}
+
+/// The current attempt in one independent request lane.
+@derive(Copy, Show)
+pub struct KeyedRequest {
+    priv current: Option<u64>
+}
+
+/// A lane with no current attempt.
+pub fn KeyedRequest.new() -> KeyedRequest { KeyedRequest { current: .None } }
+
+/// Replaces the previous attempt, even for the same target.
+pub fn KeyedRequest.begin<K>(mut lane: KeyedRequest, move key: K) -> Request<K> {
+    let id = std.sync.next_unique_id()
+    lane.current = .Some(id)
+    Request { key, id }
+}
+
+/// Whether `request` is the lane's most recent attempt and is not invalidated.
+pub fn KeyedRequest.is_current<K>(lane: KeyedRequest, request: Request<K>) -> bool {
+    lane.current == .Some(request.id)
+}
+
+/// Rejects completions from the current attempt without stopping its work.
+pub fn KeyedRequest.invalidate(mut lane: KeyedRequest) { lane.current = .None }
