@@ -1,15 +1,32 @@
-import { Effect, FileSystem, Path } from "effect";
-import { MapRustCrate, SourceUnreadable } from "../map-rust-crate/contract.ts";
+import { Effect, FileSystem, Path, Schema } from "effect";
+import { ManifestInvalid, SourceUnreadable } from "../_rust/errors.ts";
+import { MapRustCrate } from "../map-rust-crate/contract.ts";
 import { namesInBackticks, pair, readBloodTests } from "./blood.ts";
 import {
   type BloodTest,
   CheckPortParity,
+  CrateDeferred,
   ModuleNotFound,
   PackageNotFound,
 } from "./contract.ts";
 
 const MANIFEST = "package.blood";
 const README = "README.md";
+
+/** What this needs of `parity.json`. A port without that file has no deferred crates. */
+const decodeParity = Schema.decodeEffect(
+  Schema.fromJsonString(
+    Schema.Struct({
+      crates: Schema.Array(
+        Schema.Struct({
+          source: Schema.String,
+          status: Schema.String,
+          note: Schema.optionalKey(Schema.String),
+        }),
+      ),
+    }),
+  ),
+);
 
 export const CheckPortParityLive = CheckPortParity.live(
   Effect.gen(function* () {
@@ -59,6 +76,19 @@ export const CheckPortParityLive = CheckPortParity.live(
       package: named,
       modules,
     }) {
+      const { crates } = yield* fs
+        .readFileString(paths.resolve(port, "parity.json"))
+        .pipe(
+          Effect.orElseSucceed(() => '{"crates":[]}'),
+          Effect.flatMap(decodeParity),
+          Effect.mapError(({ message }) =>
+            ManifestInvalid.make({ path: "parity.json", issue: message }),
+          ),
+        );
+      const row = crates.find((one) => one.source === crate);
+      if (row?.status === "deferred") {
+        return yield* CrateDeferred.make({ crate, note: row.note ?? "" });
+      }
       const root = paths.resolve(port, named ?? crate);
       const isPackage = yield* fs
         .exists(paths.join(root, MANIFEST))

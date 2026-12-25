@@ -1,14 +1,11 @@
 import { Schema } from "effect";
 import { Ability } from "suco";
-
-/** A path below a given folder. It has no `..`, and cannot start with `-` or `/`. */
-export const RelativePath = Schema.String.check(
-  Schema.isMaxLength(512),
-  Schema.isPattern(/^(?!-)(?!(?:.*\/)?\.\.(?:\/|$))[\w.-]+(?:\/[\w.-]+)*$/u, {
-    expected:
-      "a relative path of letters, digits, `.`, `_` and `-`, without `..`",
-  }),
-);
+import {
+  CrateNotFound,
+  ManifestInvalid,
+  SourceUnreadable,
+} from "../_rust/errors.ts";
+import { RelativePath } from "../_shell/paths.ts";
 
 const Conditions = Schema.String.pipe(Schema.Array, Schema.optionalKey);
 
@@ -54,21 +51,6 @@ export const RustNeighbour = Schema.Struct({
   path: Schema.String,
 });
 
-export class CrateNotFound extends Schema.TaggedError<CrateNotFound>()(
-  "CrateNotFound",
-  { path: Schema.String, reason: Schema.String },
-) {}
-
-export class ManifestInvalid extends Schema.TaggedError<ManifestInvalid>()(
-  "ManifestInvalid",
-  { path: Schema.String, issue: Schema.String },
-) {}
-
-export class SourceUnreadable extends Schema.TaggedError<SourceUnreadable>()(
-  "SourceUnreadable",
-  { path: Schema.String, reason: Schema.String },
-) {}
-
 export class MapRustCrate extends Ability("map-rust-crate", {
   description:
     "Map one crate of a Rust workspace without a build: its modules, public items, tests, and dependencies inside and outside the workspace.",
@@ -91,6 +73,14 @@ export class MapRustCrate extends Ability("map-rust-crate", {
     tests: Schema.Array(RustTest),
     internal: Schema.Array(RustNeighbour),
     external: Schema.Array(RustDependency),
+    /** Copies of other projects in the crate. Nothing else here counts them. */
+    vendored: Schema.Array(
+      Schema.Struct({
+        path: Schema.String,
+        lines: Schema.Int,
+        tests: Schema.Int,
+      }),
+    ),
     /** `mod` lines without a file, such as one that a build script makes. */
     unresolved: Schema.Array(Schema.String),
     /** Rust files in `src` and `tests` that no module names. */

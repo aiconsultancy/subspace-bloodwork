@@ -68,16 +68,21 @@ export const PortStatusLive = PortStatus.live(
         package: name,
         ...(input.modules && { modules: input.modules }),
       }).pipe(
-        Effect.catchTag("PackageNotFound", () => Effect.succeed(undefined)),
+        Effect.catchTags({
+          PackageNotFound: () =>
+            Effect.succeed({ state: "not-started" as const }),
+          CrateDeferred: ({ note }) =>
+            Effect.succeed({ state: "deferred" as const, note }),
+        }),
       );
-      if (parity === undefined) {
-        return { state: "not-started" as const, ...about };
+      if ("state" in parity) {
+        return { ...parity, ...about };
       }
 
       const gate =
         input.gate === false
           ? undefined
-          : yield* bloodGate({ workspace: port, paths: [name] });
+          : yield* bloodGate({ workspace: port, paths: [name], source });
       return {
         state: stateOf({
           rust: parity.rust,

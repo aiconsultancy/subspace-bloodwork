@@ -19,7 +19,7 @@ GITHUB_TOKEN=$(gh auth token) bun site/build.ts   # writes site/dist
 | Evaluation page | `docs/evaluation/evaluation.json`; the date of each finding comes from Git |
 | Porting order | `content/crates.json` |
 | Code examples | `### Idiom:` sections in merged pull requests |
-| Suco abilities | `abilities/*/contract.ts` |
+| Suco abilities | `.agents/abilities/*/contract.ts` |
 
 `content/crates.json` holds facts about the Rust crates. To write it again, run `bun site/scripts/crates.ts <path of subspace-framework>`.
 
@@ -65,7 +65,7 @@ Edit `docs/evaluation/evaluation.json`. [Its README](../docs/evaluation/README.m
 
 - A missing value shows as "Not tested yet". A wrong value, such as an unknown verdict or an `http` address, fails the build.
 - A claim keeps its history while its `id` stays the same. Pros, cons and comparison rows have no `id`, so a new text starts a new history. A row keeps its history while its `criterion` stays the same.
-- The site also reads an optional list `usage` in a tool: `{ "ability": "blood-gate", "finding": "..", "evidence": [..] }`. Without it, each ability in `abilities/` shows as not tested yet.
+- The site also reads an optional list `usage` in a tool: `{ "ability": "blood-gate", "finding": "..", "evidence": [..] }`. Without it, each ability in `.agents/abilities/` shows as not tested yet.
 
 ## Security
 
