@@ -9,6 +9,8 @@ priv const PIECE_LINES: u64 = 40
 priv const PIECE_BYTES: u64 = 4000
 /// Unchanged lines that stay in view before and after a change.
 priv const CONTEXT: u64 = 3
+/// The words of the app beside a claim of the agent.
+priv const UNCHECKED: str = "the app cannot check this"
 /// What the engine puts in the place of a secret (`REDACTED` in `runtimes/agent`).
 priv const MASK: str = "[redacted]"
 
@@ -40,6 +42,8 @@ pub fn request_pieces(request: agent.ApprovalRequest, tool: str) -> Vec<Piece> {
     let out: Vec<Piece> = []
     push_text(mut out, 0, .None, "", request.summary)
     if tool != "" && asked_title(request) != tool { out.push(.Head { label: "Tool, as the agent first named it", about: exact(tool), note: "" }) }
+    if request.tool_name is .Some(name) && name != tool { out.push(.Head { label: "Tool, as the agent says", about: exact(name), note: UNCHECKED }) }
+    if request.tool_kind is .Some(kind) { out.push(.Head { label: "Kind of action, as the agent says", about: exact(kind), note: UNCHECKED }) }
     let shown: Vec<str> = []
     for part in request.parts {
         if part is .Change { path, before, after } {

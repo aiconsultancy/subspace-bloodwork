@@ -425,6 +425,49 @@ test "a card says which tool the agent uses, or that nobody knows" {
     assert q.cards[0].notices() == [("It is not known here which tool this is. It can read, change or delete.", true)]
 }
 
+test "the name or the kind of a tool tells what nobody announced, and allows nothing" {
+    let named = agent.ApprovalRequest { tool_name: .Some("shell"), parts: [.Places { paths: ["notes.txt"] }], ..usual("run:1") }
+    let kind = agent.ApprovalRequest { tool_name: .None, tool_kind: .Some("delete"), ..named.clone() }
+    for request in [named, kind] {
+        let p = ready_panel()
+        p.hear(.Approval { request: request.clone() })
+        assert p.cards[0].tool == "" && p.cards[0].notices().is_empty()
+        // A request that is not complete stays one that can only be denied.
+        let q = ready_panel()
+        q.hear(.Approval { request: agent.ApprovalRequest { is_complete: false, tool_name: .Some("read"), tool_kind: .Some("read"), ..request } })
+        q.tell(.Arm { id: "run:1" })
+        q.tell(choose("run:1", 0))
+        assert q.requests.is_empty() && q.cards[0].notices()[0].0.contains("It can only be denied")
+        q.tell(choose("run:1", 2))
+        assert q.requests.len() == 1
+    }
+}
+
+test "a request after the turn does not change the row of an earlier call" {
+    let p = ready_panel()
+    p.hear(announced("shell", .Running))
+    p.hear(.Approval { request: usual("run:1") })
+    p.tell(choose("run:1", 2))
+    let _ = p.accept()
+    p.hear(.TurnDone)
+    let before = p.rows[0].clone()
+    // The same call asks for something else.
+    p.hear(.Approval { request: agent.ApprovalRequest { parts: [.Text { text: "another action" }], ..usual("run:2") } })
+    assert p.rows[0] == before && p.rows.len() == 2 && p.rows[1].state() == ("Waiting", false)
+    // The card still knows the first name of the tool.
+    assert p.cards[0].tool == "shell"
+}
+
+test "a late row opens no turn" {
+    let p = ready_panel()
+    p.hear(.Delta { kind: .Assistant, text: "Done." })
+    p.hear(.TurnDone)
+    p.hear(.Entry { entry: row("acp:9:text", .Assistant { text: "The report" }) })
+    p.hear(.Entry { entry: row("acp:9:text", .Assistant { text: "The report is here" }) })
+    assert p.run is .Idle && p.status() == "OpenCode is ready"
+    assert [r.text.source.clone() for r in p.rows] == ["Done.", "The report is here"]
+}
+
 test "the row of a call keeps the request and the answer" {
     for (option, answer, state) in [(0u64, Answer.Allowed, "Failed"), (2, .Denied, "Denied")] {
         let p = ready_panel()

@@ -12,7 +12,7 @@ pub struct Scene {
 }
 
 /// Every scene, by name. scripts/capture.sh draws all of them.
-pub const SCENES: [Scene; 19] = [
+pub const SCENES: [Scene; 20] = [
     Scene { name: "assays", steps: "key:down down;wait:300;shot" }
     Scene { name: "assays-light", theme: .Plasma, steps: "key:down down;wait:300;shot" }
     Scene { name: "palette", steps: "key:app-k;type:note;wait:300;shot" }
@@ -24,6 +24,7 @@ pub const SCENES: [Scene; 19] = [
     Scene { name: "chat-answer", agent: true, steps: "key:f4;wait:300;type:Which assay failed?;key:enter;wait:6000;shot" }
     Scene { name: "chat-answer-light", theme: .Plasma, agent: true, steps: "key:f4;wait:300;type:Which assay failed?;key:enter;wait:6000;shot" }
     Scene { name: "chat-card", agent: true, steps: "key:f4;wait:300;type:Write my notes;key:enter;wait:2500;shot" }
+    Scene { name: "chat-subagent", agent: true, steps: "key:f4;wait:300;type:Try subagent;key:enter;wait:2500;shot" }
     Scene { name: "chat-long", agent: true, steps: "key:f4;wait:300;type:Try long;key:enter;wait:2500;shot" }
     Scene { name: "chat-nested", agent: true, steps: "key:f4;wait:300;type:Try nested;key:enter;wait:2500;shot;scroll:540,300,400;wait:300;shot:end" }
     Scene { name: "chat-masked", agent: true, steps: "key:f4;wait:300;type:Try masked;key:enter;wait:2500;shot" }

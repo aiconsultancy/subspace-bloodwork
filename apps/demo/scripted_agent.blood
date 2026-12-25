@@ -11,6 +11,8 @@ priv struct Script {
     cancelled: bool = false
     /// The app closed the input.
     ended: bool = false
+    /// A subagent goes on after the turn.
+    background: bool = false
 }
 
 priv const ANSWER: str = """
@@ -113,6 +115,7 @@ priv fn Script.serve(mut s: Script, input: std.sync.Channel<str>) needs { std.sy
                 if s.ended { return }
                 let reason = if s.cancelled { "cancelled" } else { "end_turn" }
                 say("{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"stopReason\":\"$reason\"}}")
+                if s.background { s.work_in_background(input) }
             }
             _ => {}
         }
@@ -148,6 +151,11 @@ priv fn Script.turn(mut s: Script, input: std.sync.Channel<str>, text: str) need
             update("{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"f1\",\"status\":\"failed\",\"content\":[{\"type\":\"content\",\"content\":{\"type\":\"text\",\"text\":\"missing.md does not exist.\"}}]}")
             chunk("agent_message_chunk", "I could not read the file.")
         }
+        "background" => {
+            update("{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"b1\",\"title\":\"subagent\",\"status\":\"in_progress\",\"rawInput\":{\"task\":\"Tell the date\"}}")
+            chunk("agent_message_chunk", "I started a subagent. It works in the background.")
+            s.background = true
+        }
         "wait" => while !s.cancelled && !s.ended {
             pause(20)
             s.look(input)
@@ -164,6 +172,16 @@ priv fn Script.turn(mut s: Script, input: std.sync.Channel<str>, text: str) need
             s.pieces(input, ANSWER, 12, 25)
         }
     }
+}
+
+/// What a subagent does after the turn, as OpenCode does it: it asks, and its report comes when no turn runs.
+priv fn Script.work_in_background(mut s: Script, input: std.sync.Channel<str>) needs { std.sys.Stdio } {
+    s.background = false
+    pause(500)
+    if ask_for("subagent") is .Some(ask) { s.ask(input, ask) }
+    if s.ended { return }
+    update("{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"b1\",\"status\":\"completed\",\"content\":[{\"type\":\"content\",\"content\":{\"type\":\"text\",\"text\":\"The subagent ended.\"}}]}")
+    s.pieces(input, "This report of the subagent came after the turn.", 6, 40)
 }
 
 priv fn number(words: Vec<str>, at: u64, default: u64) -> u64 {
@@ -218,6 +236,11 @@ priv fn Script.ask(mut s: Script, input: std.sync.Channel<str>, ask: Ask) needs 
         let record = s.receive(input)
         if member(record, "method") == "session/cancel" { s.cancelled = true; return }
         if id_of(record) == "${s.next_id}" { answer = record.encode() }
+        // A message can come while a subagent asks.
+        if member(record, "method") == "session/prompt" {
+            chunk("agent_message_chunk", "The subagent waited for your answer. The end of this turn refuses its request.")
+            say("{\"jsonrpc\":\"2.0\",\"id\":${id_of(record)},\"result\":{\"stopReason\":\"end_turn\"}}")
+        }
     }
     let said = if answer.contains("\"optionId\":\"once\"") { "you allowed it once" } else if answer.contains("\"optionId\":\"always\"") { "you always allow it" } else { "" }
     let shown = if said == "" { "The person denied it." } else { "The script did nothing." }

@@ -6,6 +6,9 @@ priv struct Ask {
     /// The first title of the call, as OpenCode sends it. Empty when the agent does not announce the call.
     tool: str = "shell"
     title: str
+    /// The name and the kind of the tool, as OpenCode sends them with a request. Empty when the agent sends none.
+    name: str = ""
+    kind: str = ""
     /// The arguments as JSON, or empty when the agent sends none.
     input: str = ""
     /// The items of `content` as JSON, without the brackets.
@@ -32,8 +35,10 @@ priv fn ask_for(word: str) -> Option<Ask> {
             options: usual_options()
         })
         // Both have the same title, arguments and places. Only the name of the tool can tell them from a delete.
-        "read" => .Some(Ask { tool: "read", title: "notes.md", input: "{\"path\":\"notes.md\"}", places: ["/work/app/notes.md"], options: usual_options() })
+        "read" => .Some(Ask { tool: "read", title: "notes.md", name: "read", kind: "read", input: "{\"path\":\"notes.md\"}", places: ["/work/app/notes.md"], options: usual_options() })
         "unnamed" => .Some(Ask { tool: "", title: "notes.md", input: "{\"path\":\"notes.md\"}", places: ["/work/app/notes.md"], options: usual_options() })
+        // The subagent of `background`. The agent does not announce its call, and only these two words name the tool.
+        "subagent" => .Some(Ask { tool: "", title: "date", name: "shell", kind: "execute", input: "{\"command\":\"date\"}", options: usual_options() })
         "lines" => .Some(Ask { title: "echo alpha > out.txt\necho beta >> out.txt\ncat out.txt", input: "{\"command\":\"echo alpha > out.txt\\necho beta >> out.txt\\ncat out.txt\"}", options: usual_options() })
         "long" => .Some(Ask { title: "Run a script", input: "{\"command\":${std.json.encode(long_script())},\"workdir\":\"/work/app\"}", options: usual_options() })
         "nested" => .Some(Ask {
@@ -90,6 +95,8 @@ priv fn kind_id(kind: agent.ApprovalKind) -> str {
 /// The members of the tool call, for the scripted agent.
 priv fn tool_members(ask: Ask, id: str) -> str {
     let out = "\"toolCallId\":\"$id\",\"title\":${std.json.encode(ask.title)}"
+    if ask.name != "" { out.push(",\"name\":\"${ask.name}\"") }
+    if ask.kind != "" { out.push(",\"kind\":\"${ask.kind}\"") }
     if ask.input != "" { out.push(",\"rawInput\":${ask.input}") }
     if !ask.places.is_empty() { out.push(",\"locations\":[${std.text.join([("{\"path\":${std.json.encode(place)}}") for place in ask.places], ",")}]") }
     if ask.content != "" { out.push(",\"content\":[${ask.content}]") }
@@ -117,6 +124,8 @@ priv fn staged_request(word: str) -> Option<agent.ApprovalRequest> {
         request_id: "staged-$word"
         call_id: .Some("c1")
         summary: "ACP agent asks to ${ask.title}"
+        tool_name: if ask.name == "" { .None } else { .Some(ask.name) }
+        tool_kind: if ask.kind == "" { .None } else { .Some(ask.kind) }
         parts
         is_masked
         options: [agent.ApprovalOption { name: o.1.clone(), kind: o.2 } for o in ask.options]

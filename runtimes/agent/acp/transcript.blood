@@ -29,6 +29,12 @@ pub struct Transcript {
     /// What the agent sent for each call that did not end, for a permission request that repeats only a part of it.
     drafts: std.BTreeMap<str, std.json.Value> = std.BTreeMap.new()
     plan: Option<str> = .None
+    /// The calls that a permission request named in this turn.
+    asked: Vec<str> = []
+    /// The calls of the turns that ended. What comes later about one of them does not change its row.
+    closed: std.BTreeSet<str> = std.BTreeSet.new()
+    /// The rows for such late reports since the last turn, by the id of the call.
+    late: std.BTreeMap<str, ToolCall> = std.BTreeMap.new()
 }
 
 /// A replacement process may use the tool ids again; the rows that are there keep theirs.
@@ -37,6 +43,9 @@ pub fn Transcript.restart(mut t: Transcript) {
     t.tools = std.BTreeMap.new()
     t.drafts = std.BTreeMap.new()
     t.plan = .None
+    t.asked = []
+    t.closed = std.BTreeSet.new()
+    t.late = std.BTreeMap.new()
 }
 
 /// Applies one update. The user's text counts only in a replay; a live turn shows the message that
@@ -53,9 +62,48 @@ pub fn Transcript.apply(mut t: Transcript, update: std.json.Value, replay: bool)
     }
 }
 
+/// Applies an update that comes while no turn runs, such as the report of a background subagent. It gives only rows,
+/// because a piece of streamed text opens a turn in the panel. [[Transcript.open_row]] has the text that still grows.
+pub fn Transcript.apply_late(mut t: Transcript, update: std.json.Value) -> Vec<Output> {
+    let is_call = text_at(update, ["sessionUpdate"]) is .Some("tool_call" | "tool_call_update")
+    if is_call && text_at(update, ["toolCallId"]) is .Some(id) && t.closed.contains(id) { return t.add_late_report(id, update) }
+    t.apply(update, false).filter { output => output is .Row { .. } }
+}
+
+/// What the agent says after a turn about a call of that turn, as a row of its own. The row of the call keeps what the
+/// person saw when the turn ended.
+priv fn Transcript.add_late_report(mut t: Transcript, id: str, update: std.json.Value) -> Vec<Output> {
+    let status: ToolStatus = match text_at(update, ["status"]) ?? "" { "completed" => .Done, "failed" => .Failed, _ => .Running }
+    let result = tool_content(items_at(update, ["content"]).view_of())
+    // That a call still runs is no news.
+    if status is .Running && result.is_empty() { return [] }
+    let out = t.confirm()
+    let title = match t.tools.get_cloned(id.clone()) { .Some(call) => call.title, .None => "a request of the agent" }
+    // The id is new, so that nothing takes this for the call itself.
+    let row = t.late.get_cloned(id.clone()) ?? ToolCall { call_id: t.next_row("late"), title: "After the turn: $title", detail: "", status, result: "" }
+    row.status = status
+    if !result.is_empty() { row.result = result }
+    out.push(.Row { row: TranscriptEntry { id: row.call_id.clone(), entry: .Tool { call: row.clone() } } })
+    t.late.insert(id.clone(), row)
+    out
+}
+
+/// The row of the text that still arrives, with what is there now.
+pub fn Transcript.open_row(t: Transcript) -> Option<TranscriptEntry> {
+    match t.open { .Some(open) => .Some(row_of(open)), .None => .None }
+}
+
+/// Notes that a permission request named this call, also when the agent did not announce it.
+pub fn Transcript.note_request(mut t: Transcript, call: std.json.Value) {
+    if text_at(call, ["toolCallId"]) is .Some(id) { t.asked.push(id) }
+}
+
 /// The message that Subspace sent, as its own row.
 pub fn Transcript.user(mut t: Transcript, text: str) -> Vec<Output> {
     let out = t.confirm()
+    // The new turn does not go on with a row that came before it.
+    t.plan = .None
+    t.late = std.BTreeMap.new()
     out.push(.Row { row: TranscriptEntry { id: t.next_row("user"), entry: .User { text: text.clone() } } })
     out
 }
@@ -66,6 +114,8 @@ pub fn Transcript.finish(mut t: Transcript, stopped: bool) -> Vec<Output> {
     let out = t.confirm()
     t.plan = .None
     t.drafts = std.BTreeMap.new()
+    for (id, _) in t.tools.entries_cloned() { let _ = t.closed.insert(id.clone()) }
+    for id in std.mem.take(mut t.asked) { let _ = t.closed.insert(id.clone()) }
     if stopped {
         for (id, call) in t.tools.entries_cloned() {
             if !(call.status is .Running) { continue }
@@ -102,12 +152,16 @@ priv fn Transcript.add_chunk(mut t: Transcript, kind: EntryKind, update: std.jso
 /// Confirms the streamed row, if one is open.
 priv fn Transcript.confirm(mut t: Transcript) -> Vec<Output> {
     let .Some(open) = std.mem.replace<Option<Segment>>(mut t.open, .None) else { return [] }
+    [.Row { row: row_of(open) }]
+}
+
+priv fn row_of(open: Segment) -> TranscriptEntry {
     let entry: Entry = match open.kind {
         .User => .User { text: open.text.clone() },
         .Thinking => .Thinking { text: open.text.clone() },
         .Assistant | .Tool | .Info => .Assistant { text: open.text.clone() },
     }
-    [.Row { row: TranscriptEntry { id: open.id.clone(), entry } }]
+    TranscriptEntry { id: open.id.clone(), entry }
 }
 
 /// A `tool_call` sets every field; a `tool_call_update` changes the fields that it has, and its content

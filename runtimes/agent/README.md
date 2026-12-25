@@ -100,11 +100,13 @@ services come out. `acp/run.blood` is its one task, and each agent process has a
 | `request_id` | The id for the answer |
 | `call_id` | The tool call, as in `ToolCall.call_id`. Absent for a tool of the app |
 | `summary` | Who asks, and the whole title of the agent, with its line breaks and hidden characters |
+| `tool_name`, `tool_kind` | The name and the kind of the tool, such as `shell` and `execute`, when the agent sent them. A claim that nothing checks |
 | `parts` | All arguments (compact JSON), file changes with the old and the new text, other text, paths, and content of any other kind as JSON |
 | `is_complete` | False when something is missing. Show no way to allow it |
 | `is_masked` | True when `[redacted]` stands for a token or a secret in this request |
 | `options` | The answers of the agent, with its own names: allow or reject, once or always |
 
+- `tool_name` and `tool_kind` never count for `is_complete`. A request that has nothing else is not complete.
 - `ApprovalPart.text()` gives a part as one text, for a panel that has no view of its own for it.
 - The text of the agent can imitate a card, change the direction of text or contain line breaks. The panel must make
   hidden characters visible, and must keep the text of the agent apart from its own.
@@ -129,8 +131,21 @@ reason comes before it, and `TurnDone` after it. `Command.OpenChat` with the sav
 `ChatEvent.Replacing` says that an agent did not stop in time and that the runtime starts another one for the chat.
 `Ready` or an `Error` follows. A message that is sent before that waits.
 
-Not passed on: the `name` and the `kind` of a tool call, and what an agent sends after its turn, such as the report of a
-background subagent. Requests for permission do come through at any time.
+## After a turn
+
+An agent can go on when its turn is over, for example with a background subagent. Requests for permission come through
+at any time. Everything else comes as `ChatEvent.Entry`, and never as a `Delta`, so that no turn seems to run:
+
+- Text goes into one new row. The row comes 0.25 seconds after the first piece and grows with later ones, because such
+  text has no end mark.
+- A tool call that starts now has its own row, and later updates go into it.
+- A report about a call of a finished turn does not change the row of that call, and nothing in it reaches a card. It
+  gets a new row, `After the turn: <title>`, with the title that the call had. A report that only says that the call
+  still runs is left out.
+- When the next turn starts, these rows are finished too.
+
+What an agent sends before its chat is ready is lost. An update that comes while a later turn runs still goes into the
+row of its call, as in Rust.
 
 ## Differences from Rust
 
@@ -138,6 +153,7 @@ background subagent. Requests for permission do come through at any time.
   out lists, objects, file changes and paths, without a word to the person.
 - A yes is only for one time. In Rust a yes becomes `allow_always` when the agent offers no `allow_once`, and the card
   does not say so. A no can still become `reject_always`, as in Rust, because it runs nothing.
+- What an agent sends after its turn shows. Rust drops it until the conversation is loaded again.
 - `ApprovalClosed`, `Ended` and `Replacing` are new. In Rust the panel is not told.
 - The error of an agent that ended without a word says to reconnect. In Rust it says to restart Subspace.
 - An agent also does not inherit `SUBSPACE_MCP_TOKEN`. Rust removes only the three GitHub tokens.

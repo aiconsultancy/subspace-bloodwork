@@ -75,6 +75,7 @@ pub fn Engine.next_deadline(e: Engine) -> Option<u64> {
     for chat in e.chats {
         if !chat.ready { next = earlier(next, chat.started.saturating_add(STARTUP_TIMEOUT_NS)) }
         if chat.cancel_deadline is .Some(end) { next = earlier(next, end) }
+        if chat.late_deadline is .Some(end) { next = earlier(next, end) }
     }
     for card in e.cards { next = earlier(next, card.expires) }
     next
@@ -324,6 +325,7 @@ priv fn Engine.settle(mut e: Engine, id: ChatId, events: EventQueue) needs { Eng
 priv fn Engine.process_ended(mut e: Engine, id: ChatId, message: str, events: EventQueue) needs { EngineServices } {
     let _ = e.drop_cards(id, events)
     let .Some(at) = e.find(id) else { return }
+    e.chats[at].show_late(events)
     if e.chats[at].cancel_deadline is .Some(_) {
         e.recover_or_report(id, events)
         return
@@ -476,13 +478,14 @@ priv fn Engine.start_replacement(mut e: Engine, id: ChatId, events: EventQueue) 
     events.push(Event.in_chat(id, .Replacing))
 }
 
-/// Ends what took too long: a start, a stop, and a card without an answer.
+/// Ends what took too long: a start, a stop, and a card without an answer. It also shows text that came after a turn.
 pub fn Engine.expire(mut e: Engine, events: EventQueue) needs { EngineServices } {
     let now = std.sys.Clock.now()
     let late: Vec<ChatId> = [chat.id for chat in e.chats if !chat.ready && now > chat.started.saturating_add(STARTUP_TIMEOUT_NS)]
     for id in late { e.process_ended(id, "${e.agent} did not start within two minutes.", events) }
     let unstopped: Vec<ChatId> = [chat.id for chat in e.chats if chat.cancel_deadline is .Some(end) && end <= now]
     for id in unstopped { e.recover_or_report(id, events) }
+    for chat in mut e.chats { if chat.late_deadline is .Some(end) && end <= now { chat.show_late(events) } }
     let unanswered: Vec<Card> = [card.clone() for card in e.cards if card.expires <= now]
     e.cards.retain { card => card.expires > now }
     for card in unanswered {

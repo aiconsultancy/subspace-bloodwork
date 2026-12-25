@@ -47,7 +47,7 @@ pub struct Row {
     pub asked: Option<Asked> = .None
     /// Whether the call ran when the person pressed Stop.
     pub was_stopped: bool = false
-    /// Whether the call still ran when the turn ended. The engine passes on nothing that comes after a turn.
+    /// Whether the call still ran when the turn ended. What the agent says about it later has a row of its own.
     pub was_left: bool = false
 }
 

@@ -22,6 +22,7 @@ The first word of a message chooses what it does:
 | `write` | Asks to write a new file |
 | `read` | Asks to read a file. Without the name of the tool, this card looks like one for a delete |
 | `unnamed` | The same, but the agent did not announce the call, so the card says that the tool is not known |
+| `background` | Ends its turn. Then a subagent asks to run a command, and its report comes when no turn runs |
 | `lines` | Asks to run a command of three lines |
 | `long` | Asks to run a script of 62 lines. The last line deletes a folder |
 | `nested` | Asks with lists and objects in the arguments, and a file change |
@@ -42,8 +43,9 @@ The first word of a message chooses what it does:
 ![A card with arguments, a file change and three answers](images/chat-card.png)
 
 - The card shows all text that the engine passes on. A line under it says if there is more below, and about how much.
-- *Tool, as the agent first named it* tells a read from a write or a delete. If the agent did not announce the call,
-  a yellow line says that the tool is not known.
+- *Tool, as the agent first named it*, *Tool, as the agent says* and *Kind of action, as the agent says* tell a read
+  from a write or a delete. They are claims of the agent: the app cannot check them, and they never make a request
+  possible that is not complete. If the agent sent none of them, a yellow line says that the tool is not known.
 - File changes come first. An argument that is exactly the new text of the file says so, and does not repeat it.
 - *Deny* works at once. *Allow once* works after 0.7 seconds.
 - *Always allow…* gives a standing permission. It first opens a question, and you answer that with a second press.
@@ -59,6 +61,9 @@ After your answer, the row of the call keeps the full request: open the row to r
 that the agent did it although you did not allow it. A restart of the app loses the request and these words; the row
 then shows what the agent reports, which is *Failed* for a call that you denied.
 
+What an agent sends after its turn, such as the report of a background subagent, gets rows of its own at the end of the
+chat. A report about a call of a finished turn is a new row, *After the turn: …*. The row of the call stays as it was.
+
 ## Use a real agent
 
 > **Warning.** An agent has your rights and its own permission rules. The app shows a request only when the
@@ -68,7 +73,7 @@ then shows what the agent reports, which is *Failed* for a call that you denied.
 These steps check the app with an installed OpenCode 2. They use your account and spend tokens.
 
 1. Sign in, if you did not do that: `opencode auth login`.
-2. Make OpenCode ask. The agent works in a folder of its own, and reads its configuration there:
+2. Make OpenCode ask for every action. The agent works in a folder of its own, and reads its configuration there:
 
    ```sh
    DIR="${XDG_STATE_HOME:-$HOME/.local/state}/bloodwork-demo/acp-workspace"
@@ -77,16 +82,16 @@ These steps check the app with an installed OpenCode 2. They use your account an
    {
      "$schema": "https://opencode.ai/config.json",
      "permissions": [
-       { "action": "shell", "resource": "*", "effect": "ask" },
-       { "action": "edit", "resource": "*", "effect": "ask" }
+       { "action": "*", "resource": "*", "effect": "ask" }
      ]
    }
    JSON
    ```
 
-   These rules cover only commands and file changes. OpenCode then reads, searches, fetches web pages and starts
-   subagents without a card. To see a card for these too, use `"action": "*"`, as the check below did.
-   Rules for one agent in your own configuration come after these and can allow more.
+   This is the rule that the check below used. You also get a card when OpenCode reads, searches, fetches a web page or
+   starts a subagent. The [last rule that matches](https://opencode.ai/docs/permissions) decides. So two things can
+   still allow an action without a card: a rule for one agent in your own configuration, which comes after this one, and
+   an *Always allow* that OpenCode saved for this folder.
 3. Run `./target/demo`. Open Settings with Ctrl+Shift+, and turn on *ACP agent chat* on the page
    *Experiments*. On the page *Chat*, choose *ACP agent (Experimental)* and *OpenCode*. Save.
 4. Close the app and run `./target/demo --space chat`. The status line says *OpenCode is starting*, then
@@ -100,9 +105,10 @@ These steps check the app with an installed OpenCode 2. They use your account an
    the date. Send it one more time: OpenCode must ask again.
 8. Press **Always allow…** on that card. A question must open, and nothing may run yet. Press **Back**, then **Deny**.
    Do not confirm a standing yes in this check: OpenCode saves it for the folder.
-9. Send `Create the file notes.txt with 60 numbered lines, then change line 30.` Each card must show a file change. The
-   first one has more text than fits: the line under the text must say *More below*, and *This is the end of the
-   text* when you scrolled down. The second one must show one removed and one added line.
+9. Send `Create the file notes.txt with 60 numbered lines, then change line 30.` Allow a card that only reads. Each
+   card for a write must show a file change. The first one has more text than fits: the line under the text must say
+   *More below*, and *This is the end of the text* when you scrolled down. The second one must show one removed and one
+   added line.
 10. Compare the card with what happened. Open the tool row: it must show the full request, and that must be what
     ran. If a card says that it is not complete, or that the agent sent only a title, write down for which action.
 11. Send `Run the shell command: sleep 60`, allow it once, and press **Stop**. The turn must end in a few seconds.
@@ -133,13 +139,13 @@ recorder beside the app noted each message of the protocol, and another one each
 | Files | A new file of 60 lines, one of 3 lines and a changed line were the same as on the card |
 | Requests that were not complete, or had only a title | None, for shell, write, edit, read, glob, grep, webfetch and subagent |
 
+Changed after this check, and tried only with the scripted agent: the card shows the name and the kind of a tool that
+OpenCode sends with a request, and the report of a background subagent shows without a restart.
+
 What this check showed about the engine and OpenCode, and is still so:
 
-- The engine does not pass on the kind of an action, which OpenCode sends. The card uses the first title of the call
-  instead.
-- A subagent of OpenCode works in the background and can ask after the turn ended. The card then comes without the name
-  of the tool. The engine shows nothing else that comes after a turn, such as the report of the subagent, until the
-  app starts again. There is also no Stop button then, because no turn runs.
+- A subagent of OpenCode works in the background and can ask after the turn ended. There is no Stop button then, because
+  no turn runs.
 - After a restart, a subagent that goes on with an old session did nothing: OpenCode sent no request for it, and the
   command did not run.
 
