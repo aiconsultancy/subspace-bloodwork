@@ -1,0 +1,81 @@
+/// The root words the shell answers at start-up, before a product's command runner sees the
+/// arguments. One table decides both the route and the names generated commands must not use, so
+/// the two cannot drift apart.
+namespace product
+
+/// The hidden word the command runner answers with completion candidates before it parses, when
+/// `--` follows it.
+pub const COMPLETE_WORD_COMMAND: str = "__complete-word"
+
+/// What start-up runs instead of the product's commands.
+@derive(Copy, Eq, Show)
+pub enum HostCommand {
+    Metadata
+    About
+    Version
+    Mcp
+    Upgrade
+}
+
+/// How much of the command line start-up claims with a word.
+@derive(Copy, Eq)
+priv enum Claim {
+    /// Only the word on its own, such as `example-app about`.
+    Alone
+    /// The word and whatever follows it, such as `example-app mcp --http`.
+    Leading
+}
+
+priv struct HostWord {
+    word: str
+    command: HostCommand
+    claim: Claim
+}
+
+const HOST_WORDS: [HostWord; 6] = [
+    HostWord { word: "__product_metadata", command: .Metadata, claim: .Alone },
+    HostWord { word: "about", command: .About, claim: .Alone },
+    HostWord { word: "--about", command: .About, claim: .Alone },
+    HostWord { word: "--version", command: .Version, claim: .Alone },
+    HostWord { word: MCP_COMMAND, command: .Mcp, claim: .Leading },
+    HostWord { word: UPGRADE_COMMAND, command: .Upgrade, claim: .Leading },
+]
+
+/// Whether start-up answers this entry: without an update source `upgrade` is not a start-up
+/// command.
+priv fn HostWord.is_offered(entry: HostWord, updates: bool) -> bool {
+    updates || entry.command != .Upgrade
+}
+
+/// The start-up command `args` (without the binary name) select. `updates` is whether the product
+/// has an update source.
+pub fn host_command(args: [str], updates: bool) -> Option<HostCommand> {
+    if args.is_empty() { return .None }
+    for entry in HOST_WORDS {
+        if entry.is_offered(updates) && entry.word == args[0] && (entry.claim == .Leading || args.len() == 1) {
+            return .Some(entry.command)
+        }
+    }
+    .None
+}
+
+/// Root words no generated leaf command or alias may use. A leaf can be invoked on its own, so
+/// this is every word start-up claims, and the completion word the command runner claims.
+pub fn reserved_leaf_words(updates: bool) -> Vec<str> {
+    let words: Vec<str> = []
+    for entry in HOST_WORDS { if entry.is_offered(updates) { words.push(entry.word.clone()) } }
+    words.push(COMPLETE_WORD_COMMAND.clone())
+    words
+}
+
+/// Root words no generated command group, and no Space id, may use: the words start-up or the
+/// command runner claim whatever follows them. A group needs a word after its name, so a word
+/// claimed only alone leaves the group reachable.
+pub fn reserved_group_words(updates: bool) -> Vec<str> {
+    let words: Vec<str> = []
+    for entry in HOST_WORDS {
+        if entry.is_offered(updates) && entry.claim == .Leading { words.push(entry.word.clone()) }
+    }
+    words.push(COMPLETE_WORD_COMMAND.clone())
+    words
+}

@@ -1,0 +1,21 @@
+/// Product context consumed by the shell and the headless commands.
+namespace product
+
+/// Validated current product, its build and injectable platform roots.
+@derive(Eq, Show)
+pub struct Context {
+    pub product: Product
+    pub version: str
+    pub subspace_version: str
+    pub build: BuildInfo
+    pub env: PlatformEnv
+}
+
+pub fn Context.new(move product: Product, move env: PlatformEnv) -> Context {
+    Context { product, version: SUBSPACE_VERSION, subspace_version: SUBSPACE_VERSION, build: BuildInfo.UNSTAMPED, env }
+}
+
+/// The config roots of the data directory, [[data_directory_name]], not of the binary name.
+pub fn Context.config_roots(context: Context) -> ConfigRoots needs { Naming } {
+    context.env.config_roots(data_directory_name())
+}

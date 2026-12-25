@@ -1,0 +1,14 @@
+namespace product
+
+test "a dirty checkout marks its commit" {
+    let clean = BuildInfo { commit: "abc1234", ..BuildInfo.UNSTAMPED }
+    assert clean.commit_label() == "abc1234"
+    let dirty = BuildInfo { dirty: true, ..clean }
+    assert dirty.commit_label() == "abc1234-dirty"
+}
+
+test "build kinds round trip and unknown values are local" {
+    let kinds: [BuildKind; 3] = [.Release, .Dev, .Test]
+    for kind in kinds { assert BuildKind.parse(kind.as_str()) == kind }
+    assert BuildKind.parse("nightly") == .Dev
+}

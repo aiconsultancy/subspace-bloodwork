@@ -1,0 +1,4 @@
+Workspace {
+    members: ["services/*", "clients/*", "board-kit/*", "runtimes/*", "host/*", "spaces/*", "apps/*"]
+    toolchain: "0.0.23"
+}

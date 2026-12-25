@@ -1,0 +1,223 @@
+/// Product and board descriptors. Validation is pure: it reads no files.
+namespace product
+
+/// Where a Space's command tree mounts on the product binary.
+@derive(Copy, Eq, Show, Default)
+pub enum CommandMount {
+    /// `<binary> <space> <command>`, the default for every product.
+    @std.Default(default)
+    Prefixed
+    /// `<binary> <command>`, valid only for a product with exactly one Space.
+    Root
+}
+
+/// Unvalidated board input supplied by a product package.
+@derive(Eq, Show)
+pub struct BoardDescriptor {
+    pub id: str
+    /// Extra command words for the Space; nothing else.
+    pub aliases: Vec<str> = []
+    /// Ids the Space had in earlier versions of the product. Settings and state saved under one
+    /// are read as the Space's own.
+    pub former_ids: Vec<str> = []
+    pub default_enabled: bool
+}
+
+/// Unvalidated product input supplied by a product package.
+@derive(Eq, Show)
+pub struct Descriptor {
+    pub id: str
+    pub binary_name: str
+    pub display_name: str
+    pub bundle_id: str
+    /// GitHub `owner/name` for releases, issue reports and bundled packages.
+    pub release_repository: str
+    pub icon_paths: Vec<str> = []
+    /// Verbatim attribution lines; an empty list omits the About credits.
+    pub credits: Vec<str> = []
+    /// Bundled theme document ids in the product's catalogue.
+    pub themes: Vec<str> = []
+    /// Display name of the default theme variant, such as `Cupertino Dark`. `.None` selects the
+    /// framework default and adds its document.
+    pub default_theme: Option<str> = .None
+    pub boards: Vec<BoardDescriptor> = []
+    pub command_mount: CommandMount = .Prefixed
+    /// Release stream for `upgrade` and update checks. `.None` disables them.
+    pub update: Option<UpdateSource> = .None
+}
+
+/// Default-theme override chosen when the app is built, by variant display name. The host checks
+/// that a declared theme document contains it.
+pub fn Descriptor.override_default_theme(mut descriptor: Descriptor, theme: Option<str>) fails { Error } {
+    if theme is .Some(name) { descriptor.default_theme = .Some(parse_theme_name(name)?) }
+}
+
+/// A board after identity and alias validation.
+@derive(Eq, Show)
+pub struct Board {
+    pub id: Identity
+    pub aliases: Vec<Identity>
+    pub former_ids: Vec<Identity>
+    pub default_enabled: bool
+}
+
+/// A product after identity, alias, theme and board validation.
+@derive(Eq, Show)
+pub struct Product {
+    pub id: Identity
+    pub binary_name: Identity
+    pub display_name: str
+    pub bundle_id: str
+    /// GitHub `owner/name` for releases, issue reports and bundled packages.
+    pub release_repository: str
+    pub icon_paths: Vec<str>
+    /// Verbatim attribution lines; an empty list omits the About credits.
+    pub credits: Vec<str>
+    pub themes: Vec<Identity>
+    pub default_theme: str
+    pub boards: Vec<Board>
+    pub command_mount: CommandMount
+    /// Each command name and the id of the board it reaches.
+    pub commands: std.BTreeMap<str, Identity>
+    pub update: Option<UpdateSource>
+}
+
+/// The board command `name` reaches, by the board's id or an alias.
+pub fn Product.board_for_command(product: Product, name: str) -> Option<view Board> {
+    let .Some(id) = product.commands.get_view(name) else { return .None }
+    for i in 0..product.boards.len() {
+        if product.boards[i].id == id { return .Some(product.boards[i]) }
+    }
+    .None
+}
+
+/// Validates one product descriptor. A duplicate or unsafe name is reported as the actual
+/// conflicting value.
+pub fn Descriptor.validate(descriptor: Descriptor) -> Product fails { Error } {
+    let id = Identity.parse(descriptor.id)?
+    let binary_name = Identity.parse(descriptor.binary_name)?
+    let display_name = parse_display_name(descriptor.display_name)?
+    let bundle_id = parse_bundle_id(descriptor.bundle_id)?
+    for path in descriptor.icon_paths { let _ = parse_asset_path(path)? }
+    let themes = parse_identities(descriptor.themes)?
+    let default_theme = resolve_default_theme(mut themes, descriptor.default_theme)?
+    let boards = parse_boards(descriptor.boards)?
+    check_former_ids(boards)?
+    if descriptor.command_mount == .Root && boards.len() != 1 { fail .RootMountConflict }
+    let commands = command_map(boards)?
+    if !repository_is_safe(descriptor.release_repository) {
+        fail .UnsafeReleaseRepository(descriptor.release_repository.clone())
+    }
+    if descriptor.update is .Some(source) {
+        source.validate()?
+        if source.repository != descriptor.release_repository {
+            fail .UpdateRepositoryMismatch {
+                repository: source.repository.clone(),
+                release_repository: descriptor.release_repository.clone(),
+            }
+        }
+    }
+    Product {
+        id,
+        binary_name,
+        display_name,
+        bundle_id,
+        release_repository: descriptor.release_repository.clone(),
+        icon_paths: descriptor.icon_paths.clone(),
+        credits: descriptor.credits.clone(),
+        themes,
+        default_theme,
+        boards,
+        command_mount: descriptor.command_mount,
+        commands,
+        update: descriptor.update.clone(),
+    }
+}
+
+/// Validates a declared known-product list. Duplicate product, binary or bundle identities fail
+/// with the conflicting name.
+pub fn Descriptor.validate_all(descriptors: [Descriptor]) -> Vec<Product> fails { Error } {
+    let products: Vec<Product> = []
+    for descriptor in descriptors { products.push(descriptor.validate()?) }
+    if first_duplicate(products, { p => p.id.as_str().to_owned() }) is .Some(name) {
+        fail .DuplicateIdentity(name.clone())
+    }
+    if first_duplicate(products, { p => p.binary_name.as_str().to_owned() }) is .Some(name) {
+        fail .DuplicateBinary(name.clone())
+    }
+    if first_duplicate(products, { p => p.bundle_id.clone() }) is .Some(name) {
+        fail .DuplicateBundle(name.clone())
+    }
+    products
+}
+
+priv fn parse_identities(values: [str]) -> Vec<Identity> fails { Error } {
+    let ids: Vec<Identity> = []
+    for value in values {
+        let id = Identity.parse(value)?
+        if ids.contains(id) { fail .DuplicateIdentity(value.clone()) }
+        ids.push(id)
+    }
+    ids
+}
+
+/// The default theme's display name. Without one, the framework's, whose document joins `themes`.
+priv fn resolve_default_theme(mut themes: Vec<Identity>, default_theme: Option<str>) -> str fails { Error } {
+    if default_theme is .Some(name) { return parse_theme_name(name)? }
+    let document = Identity.parse(DEFAULT_THEME_DOCUMENT)?
+    if !themes.contains(document) { themes.push(document) }
+    DEFAULT_THEME
+}
+
+priv fn parse_theme_name(name: str) -> str fails { Error } {
+    try { parse_display_name(name)? } catch { _ => fail .UnknownTheme(name.clone()) }
+}
+
+priv fn parse_boards(descriptors: [BoardDescriptor]) -> Vec<Board> fails { Error } {
+    let boards: Vec<Board> = []
+    for descriptor in descriptors {
+        let board = Board {
+            id: Identity.parse(descriptor.id)?,
+            aliases: parse_identities(descriptor.aliases)?,
+            former_ids: parse_identities(descriptor.former_ids)?,
+            default_enabled: descriptor.default_enabled,
+        }
+        for earlier in boards {
+            if earlier.id == board.id { fail .DuplicateIdentity(descriptor.id.clone()) }
+        }
+        boards.push(board)
+    }
+    boards
+}
+
+priv fn command_map(boards: [Board]) -> std.BTreeMap<str, Identity> fails { Error } {
+    let commands = std.BTreeMap.new<str, Identity>()
+    for board in boards {
+        insert_command(mut commands, board.id, board.id)?
+        for word in board.aliases { insert_command(mut commands, word, board.id)? }
+    }
+    commands
+}
+
+/// A Space id is a command group. Whether a product has an update source can change between
+/// builds, so `upgrade` is always reserved.
+priv fn insert_command(
+    mut commands: std.BTreeMap<str, Identity>,
+    word: Identity,
+    board: Identity,
+) fails { Error } {
+    let name = word.as_str().to_owned()
+    if reserved_group_words(true).contains(name) { fail .ReservedCommand(name) }
+    if commands.contains(name) { fail .DuplicateAlias(name) }
+    commands.insert(name, board.clone())
+}
+
+priv fn first_duplicate(products: [Product], field: Product -> str) -> Option<str> {
+    let seen: Vec<str> = []
+    for product in products {
+        let name = field(product)
+        if seen.contains(name) { return .Some(name) }
+        seen.push(name)
+    }
+    .None
+}

@@ -1,0 +1,86 @@
+/// Product, board, binary and command-alias identities.
+namespace product
+
+/// A validated product, board, binary, theme or command-alias name.
+@derive(Eq, Ord, Hash, Show)
+pub struct Identity {
+    priv raw: str
+}
+
+/// ASCII alphanumeric, hyphen or underscore; first character alphanumeric.
+pub fn Identity.parse(value: str) -> Identity fails { Error } {
+    if !identity_is_safe(value) { fail .UnsafeIdentity(value.clone()) }
+    Identity { raw: value.clone() }
+}
+
+pub fn Identity.as_str(id: Identity) -> view str { id.raw }
+
+/// Whether `c` is in Unicode's `Cc` category: C0, DEL and C1.
+priv fn is_control(c: u32) -> bool { c < 32 || (c >= 127 && c < 160) }
+
+priv fn has_control(value: str) -> bool {
+    for c in value.chars() { if is_control(c) { return true } }
+    false
+}
+
+/// Whether `value` starts or ends with Unicode white space. `str.trim` cuts only ASCII.
+priv fn is_padded(value: str) -> bool {
+    let at_start = true
+    let padded = false
+    let last_is_space = false
+    for c in value.chars() {
+        last_is_space = std.text.is_whitespace(c)
+        if at_start && last_is_space { padded = true }
+        at_start = false
+    }
+    padded || last_is_space
+}
+
+/// Whether `value` starts with an ASCII letter or digit and holds only those and bytes in `extra`.
+priv fn is_name(value: str, extra: [u8]) -> bool {
+    let bytes: [u8] = value
+    if bytes.is_empty() || !std.text.is_ascii_alnum(bytes[0]) { return false }
+    for b in bytes {
+        if !std.text.is_ascii_alnum(b) && std.bytes.find_byte_opt(extra, b) is .None { return false }
+    }
+    true
+}
+
+priv fn identity_is_safe(value: str) -> bool { is_name(value, b"-_") }
+
+/// Reverse-DNS bundle identity with at least two safe labels.
+pub fn parse_bundle_id(value: str) -> str fails { Error } {
+    let labels = std.text.split_views(value, ".")
+    if labels.len() < 2 { fail .UnsafeBundleId(value.clone()) }
+    for label in labels {
+        if !identity_is_safe(label) { fail .UnsafeBundleId(value.clone()) }
+    }
+    value.clone()
+}
+
+/// Display names may contain spaces. They are not path components.
+pub fn parse_display_name(value: str) -> str fails { Error } {
+    if value.is_empty() || is_padded(value) || has_control(value) {
+        fail .UnsafeDisplayName(value.clone())
+    }
+    value.clone()
+}
+
+/// Relative asset path with no empty, `.` or `..` components.
+pub fn parse_asset_path(value: str) -> str fails { Error } {
+    if !asset_path_is_safe(value) { fail .UnsafeAssetPath(value.clone()) }
+    value.clone()
+}
+
+priv fn asset_path_is_safe(value: str) -> bool {
+    if value.contains("\\") || has_control(value) || has_windows_drive_prefix(value) { return false }
+    // An empty path and a leading `/` both have an empty first component.
+    for part in std.text.split_views(value, "/") {
+        if part.is_empty() || part == "." || part == ".." { return false }
+    }
+    true
+}
+
+priv fn has_windows_drive_prefix(value: str) -> bool {
+    value.len() >= 2 && std.text.is_ascii_alpha(value.byte(0)) && value.byte(1) == ':'
+}

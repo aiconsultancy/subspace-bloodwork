@@ -1,0 +1,40 @@
+/// Download-only integration builds keep the stable product identity.
+namespace product
+
+const STAMP_LENGTH: u64 = 12
+const COMMIT_LENGTH: u64 = 8
+
+/// Whether a version has the branch pre-release shape emitted by the local release planner:
+/// `X.Y.Z-<branch>.<YYYYMMDDHHMM>.g<commit>`. Ordinary development versions keep their update
+/// policy.
+pub fn is_integration_version(value: str) -> bool {
+    let version = try { semver.Version.parse(value)? } catch { semver.Error { .. } => return false }
+    if !version.build.is_empty() { return false }
+    let parts = std.text.split(version.pre.as_str().to_owned(), ".")
+    parts.len() == 3 && is_branch_slug(parts[0]) && is_timestamp(parts[1]) && is_commit_id(parts[2])
+}
+
+priv fn is_branch_slug(slug: str) -> bool {
+    if Channel.parse(.Some(slug.clone())) is .Some { return false }
+    let bytes: [u8] = slug
+    for b in bytes {
+        if !(b >= 'a' && b <= 'z') && !(b >= '0' && b <= '9') && b != '-' { return false }
+    }
+    true
+}
+
+priv fn is_timestamp(value: str) -> bool {
+    if value.len() != STAMP_LENGTH || value.starts_with("0") { return false }
+    let bytes: [u8] = value
+    for b in bytes { if b < '0' || b > '9' { return false } }
+    true
+}
+
+priv fn is_commit_id(commit: str) -> bool {
+    if commit.len() != COMMIT_LENGTH || !commit.starts_with("g") { return false }
+    let bytes: [u8] = commit
+    for b in bytes[1..] {
+        if !(b >= '0' && b <= '9') && !(b >= 'a' && b <= 'f') { return false }
+    }
+    true
+}

@@ -1,0 +1,35 @@
+namespace product
+
+test "every reserved leaf word selects a start up command alone" {
+    let modes: [bool; 2] = [true, false]
+    for updates in modes {
+        for word in reserved_leaf_words(updates) {
+            assert word == COMPLETE_WORD_COMMAND || host_command([word.clone()], updates) is .Some
+        }
+    }
+    let every: Vec<str> = ["__product_metadata", "about", "--about", "--version", "mcp", "upgrade", "__complete-word"]
+    assert reserved_leaf_words(true) == every
+    assert !reserved_leaf_words(false).contains("upgrade")
+}
+
+test "reserved group words are the ones start up claims with arguments" {
+    let modes: [bool; 2] = [true, false]
+    for updates in modes {
+        for word in reserved_leaf_words(updates) {
+            let leading = word == COMPLETE_WORD_COMMAND || host_command([word.clone(), "x"], updates) is .Some
+            assert reserved_group_words(updates).contains(word) == leading
+        }
+    }
+    let with_updates: Vec<str> = ["mcp", "upgrade", "__complete-word"]
+    assert reserved_group_words(true) == with_updates
+    let without: Vec<str> = ["mcp", "__complete-word"]
+    assert reserved_group_words(false) == without
+}
+
+test "lone words only match alone and leading words take arguments" {
+    assert host_command(["about", "x"], true) == .None
+    assert host_command(["mcp", "--http"], false) == .Some(.Mcp)
+    assert host_command(["upgrade", "--check"], true) == .Some(.Upgrade)
+    assert host_command(["upgrade"], false) == .None
+    assert host_command([], true) == .None
+}

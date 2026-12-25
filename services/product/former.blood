@@ -1,0 +1,71 @@
+/// A Space's former ids: the ids it had in earlier versions of the product. Saved settings and
+/// state under a former id are read as the Space's own, so a former id must name nothing else.
+namespace product
+
+/// Names the Framework saves its own data under, which no Space ever had: the state file's
+/// top-level namespaces that are not a Space's (`app.*`, `board.*`, `notifications.*` and the
+/// rest), the config directory's folders that are not a Space's settings folder (`themes`), and
+/// the Application's shared MCP group in `mcp.groups` ([[MCP_APPLICATION_GROUP]]). The reader maps
+/// `<former id>.*` state keys, `mcp.groups.<former id>` and `<config dir>/<former id>/`, so a
+/// former id with one of these names would hand the Framework's data to a Space.
+pub const SAVED_NAMES: [str; 10] = [
+    "alerts",
+    "app",
+    MCP_APPLICATION_GROUP,
+    "appearance",
+    "board",
+    "chat",
+    "notifications",
+    "palette",
+    "terminal",
+    "themes",
+]
+
+/// What a product's own Spaces use an id for, which no configured Space may then take.
+@derive(Copy, Eq, Show)
+pub enum BoardIdUse {
+    /// A Space's id.
+    Id
+    /// A Space's former id, whose saved settings are read as that Space's.
+    FormerId
+}
+
+/// How the product's own Spaces use `id`, if at all.
+pub fn Product.board_id_use(product: Product, id: str) -> Option<BoardIdUse> {
+    for board in product.boards { if board.id.as_str() == id { return .Some(.Id) } }
+    for board in product.boards {
+        for former in board.former_ids { if former.as_str() == id { return .Some(.FormerId) } }
+    }
+    .None
+}
+
+/// Refuses a former id that is a Space's id in the product, one declared twice, or one of the
+/// [[SAVED_NAMES]], comparing ASCII case-insensitively: a former id names a settings folder, and
+/// macOS and Windows match folder names without regard to case. Refuses any former id of a Space
+/// whose own id is one of the [[SAVED_NAMES]]: what was saved under it would land among the
+/// Framework's own data, or, for the Application's MCP group, could not land at all.
+priv fn check_former_ids(boards: [Board]) fails { Error } {
+    let ids = Set.new<str>()
+    for board in boards {
+        let id = std.text.ascii_lower_str(board.id.raw)
+        if !board.former_ids.is_empty() && is_saved_name(id) {
+            fail .ReservedRenameTarget(board.id.as_str().to_owned())
+        }
+        let _ = ids.insert(move id)
+    }
+    let seen = Set.new<str>()
+    for board in boards {
+        for former in board.former_ids {
+            let name = former.as_str().to_owned()
+            let folded = std.text.ascii_lower_str(name)
+            if ids.contains(folded) { fail .FormerIdInUse(name) }
+            if is_saved_name(folded) { fail .ReservedFormerId(name) }
+            if !seen.insert(folded) { fail .DuplicateFormerId(name) }
+        }
+    }
+}
+
+priv fn is_saved_name(folded: str) -> bool {
+    for name in SAVED_NAMES { if name == folded { return true } }
+    false
+}

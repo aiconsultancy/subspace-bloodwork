@@ -1,0 +1,36 @@
+namespace product
+
+test "names that are not identities are refused before anything is set" {
+    provide { Naming.Live(.Stable) } {
+        let invalid: [str; 7] = ["", "..", "a/b", r"a\b", "/etc", "-x", "app name"]
+        for name in invalid {
+            let error = (try Naming.configure_data_name(name)).err()
+            assert error == .Some(.Invalid(.UnsafeIdentity(name.clone())))
+        }
+        Naming.configure_data_name("example-app")?
+        assert Naming.data_name() == "example-app"
+    }
+}
+
+test "the first name stays" {
+    provide { Naming.Live(.Stable) } {
+        Naming.configure_data_name("example-app")?
+        Naming.configure_data_name("example-app")?
+        assert (try Naming.configure_data_name("harbor")).err() == .Some(.Configured("example-app"))
+        assert Naming.data_name() == "example-app"
+    }
+    provide { Naming.Live(.Stable) } {
+        assert Naming.data_name() == "subspace"
+        assert (try Naming.configure_data_name("harbor")).err() == .Some(.Resolved("subspace"))
+        Naming.configure_data_name("subspace")?
+        // Naming the name in use after a read is the app's choice.
+        assert (try Naming.configure_data_name("harbor")).err() == .Some(.Configured("subspace"))
+    }
+}
+
+test "data name errors say what to do" {
+    let resolved = DataNameError.Resolved("subspace")
+    assert "$resolved" == "a data path was read under 'subspace' before the app named its data directory; call configure_data_name before anything reads a path"
+    let invalid = DataNameError.Invalid(.UnsafeIdentity("a/b"))
+    assert "$invalid" == "the data directory name is not valid: unsafe identity 'a/b'"
+}

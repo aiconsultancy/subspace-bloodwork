@@ -1,0 +1,80 @@
+namespace product
+
+/// A board named `id` that had the ids in `former_ids`.
+priv fn renamed(id: str, former_ids: Vec<str>) -> BoardDescriptor {
+    BoardDescriptor { id: id.clone(), former_ids: former_ids.clone(), default_enabled: true }
+}
+
+priv fn former_error(boards: Vec<BoardDescriptor>) -> Option<Error> {
+    let descriptor = Descriptor { boards: boards.clone(), ..product.fixture.descriptor(.Stable) }
+    (try descriptor.validate()).err()
+}
+
+priv fn renamed_product() -> Product fails { Error } {
+    let descriptor = product.fixture.descriptor(.Stable)
+    descriptor.boards[0].former_ids = ["example-old"]
+    descriptor.validate()?
+}
+
+test "a product says how its spaces use an id" {
+    let product = renamed_product()?
+    assert product.board_id_use(product.boards[0].id.as_str()) == .Some(.Id)
+    assert product.board_id_use("example-old") == .Some(.FormerId)
+    assert product.board_id_use("example-other") == .None
+}
+
+test "a former id is kept on the validated space" {
+    let product = renamed_product()?
+    assert product.boards[0].former_ids[0].as_str() == "example-old"
+    assert product.board_for_command("example-old") is .None
+}
+
+test "a former id must be a safe identity" {
+    assert former_error([renamed("example-new", ["../old"])]) == .Some(.UnsafeIdentity("../old"))
+}
+
+test "a former id never names a space of the product" {
+    assert former_error([renamed("example-new", ["example-new"])]) == .Some(.FormerIdInUse("example-new"))
+    let boards: Vec<BoardDescriptor> = [renamed("example-new", ["example-two"]), renamed("example-two", [])]
+    assert former_error(boards) == .Some(.FormerIdInUse("example-two"))
+}
+
+test "a former id belongs to one space once" {
+    let twice: Vec<BoardDescriptor> = [renamed("example-new", ["example-old", "example-old"])]
+    assert former_error(twice) == .Some(.DuplicateIdentity("example-old"))
+    let shared: Vec<BoardDescriptor> = [renamed("example-new", ["example-old"]), renamed("example-two", ["example-old"])]
+    assert former_error(shared) == .Some(.DuplicateFormerId("example-old"))
+}
+
+test "a name the framework saves under is never a former id" {
+    for name in SAVED_NAMES {
+        assert former_error([renamed("example-new", [name.clone()])]) == .Some(.ReservedFormerId(name.clone()))
+    }
+    assert former_error([renamed("example-new", ["example-old"])]) == .None
+}
+
+// Former ids name folders, which macOS and Windows match without case.
+test "former ids collide without regard to ascii case" {
+    let in_use: Vec<BoardDescriptor> = [renamed("example-new", ["example-old"]), renamed("Example-Old", [])]
+    assert former_error(in_use) == .Some(.FormerIdInUse("example-old"))
+    let one_space: Vec<BoardDescriptor> = [renamed("example-new", ["example-old", "EXAMPLE-OLD"])]
+    assert former_error(one_space) == .Some(.DuplicateFormerId("EXAMPLE-OLD"))
+    let two_spaces: Vec<BoardDescriptor> = [renamed("example-new", ["example-old"]), renamed("example-two", ["Example-Old"])]
+    assert former_error(two_spaces) == .Some(.DuplicateFormerId("Example-Old"))
+    assert former_error([renamed("example-new", ["Themes"])]) == .Some(.ReservedFormerId("Themes"))
+}
+
+// Data saved under a former id would land in the Framework's own namespace, and
+// `mcp.groups.application` never takes a moved choice.
+test "a space under a name the framework saves under has no former ids" {
+    let ids: [str; 2] = [MCP_APPLICATION_GROUP, "App"]
+    for id in ids {
+        assert former_error([renamed(id, ["example-old"])]) == .Some(.ReservedRenameTarget(id.clone()))
+    }
+    assert former_error([renamed(MCP_APPLICATION_GROUP, [])]) == .None
+}
+
+test "the application mcp group is never a former id" {
+    let boards: Vec<BoardDescriptor> = [renamed("example-new", [MCP_APPLICATION_GROUP])]
+    assert former_error(boards) == .Some(.ReservedFormerId(MCP_APPLICATION_GROUP))
+}

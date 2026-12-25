@@ -1,0 +1,59 @@
+namespace product
+
+priv fn env_on(os: OsKind, home: str) -> PlatformEnv { PlatformEnv { os, home: path(home) } }
+
+test "linux uses xdg config home when set" {
+    let linux = PlatformEnv {
+        xdg_config_home: .Some(path("/custom/config")),
+        ..env_on(.Linux, "/no-such-home/fixture")
+    }
+    let roots = linux.config_roots("subspace")
+    assert roots.cross_platform == path("/custom/config/subspace")
+    assert roots.native == .None
+}
+
+test "linux falls back to home config" {
+    let roots = env_on(.Linux, "/no-such-home/fixture").config_roots("subspace")
+    assert roots.cross_platform == path("/no-such-home/fixture/.config/subspace")
+    assert roots.in_order() == [path("/no-such-home/fixture/.config/subspace")]
+}
+
+test "macos keeps literal xdg and native roots" {
+    let roots = env_on(.Macos, "/no-such-home/fixture").config_roots("subspace")
+    let want: Vec<std.path.OsPath> = [
+        path("/no-such-home/fixture/.config/subspace"),
+        path("/no-such-home/fixture/Library/Application Support/subspace"),
+    ]
+    assert roots.in_order() == want
+}
+
+test "windows uses home config and appdata" {
+    let home = path(r"C:\Users\fixture")
+    let app = path(r"C:\Users\fixture\AppData\Roaming")
+    let windows = PlatformEnv { app_data: .Some(app.clone()), ..env_on(.Windows, r"C:\Users\fixture") }
+    let want: Vec<std.path.OsPath> = [home.join_str(".config").join_str("subspace"), app.join_str("subspace")]
+    assert windows.config_roots("subspace").in_order() == want
+}
+
+test "board root is a generic child of the product root" {
+    let root = path("/no-such-home/fixture/.config/subspace")
+    assert board_root(root, "github") == path("/no-such-home/fixture/.config/subspace/github")
+}
+
+test "each type has its own config directory" {
+    let mac = env_on(.Macos, "/no-such-home/fixture")
+    let seen: Vec<Option<std.path.OsPath>> = []
+    for channel in Channel.ALL {
+        let roots = mac.config_roots(channel.name("subspace"))
+        assert !seen.contains(roots.native)
+        seen.push(roots.native.clone())
+    }
+    let nightly = mac.config_roots(Channel.Nightly.name("subspace"))
+    assert nightly.native == .Some(path("/no-such-home/fixture/Library/Application Support/subspace-nightly"))
+    provide { Naming.Live(.Nightly) } { assert data_directory_name() == "subspace-nightly" }
+}
+
+test "product roots skip native when it matches cross platform" {
+    let roots = ConfigRoots { cross_platform: path("/same"), native: .Some(path("/same")) }
+    assert roots.in_order() == [path("/same")]
+}

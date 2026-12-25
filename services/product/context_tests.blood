@@ -1,0 +1,10 @@
+namespace product
+
+test "the product roots follow the data name" {
+    provide { Naming.Live(.Beta) } {
+        Naming.configure_data_name("example-app")?
+        let context = Context.new(product.fixture.product(.Beta)?, env_on(.Macos, "/no-such-home/fixture"))
+        assert context.config_roots().cross_platform == path("/no-such-home/fixture/.config/example-app-beta")
+        assert context.version == SUBSPACE_VERSION
+    }
+}

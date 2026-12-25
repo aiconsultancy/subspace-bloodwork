@@ -1,0 +1,47 @@
+namespace product
+
+test "parse identity accepts product and board names" {
+    assert Identity.parse("space-lab")?.as_str() == "space-lab"
+}
+
+test "parse identity rejects unsafe values" {
+    let unsafe_names: [str; 7] = ["", "space lab", "../etc", "foo/bar", r"foo\bar", "-lead", "_x"]
+    for name in unsafe_names {
+        assert (try Identity.parse(name)).err() == .Some(.UnsafeIdentity(name.clone()))
+    }
+}
+
+test "parse bundle id requires two labels" {
+    assert parse_bundle_id("com.example.subspace")? == "com.example.subspace"
+    assert (try parse_bundle_id("subspace")).err() == .Some(.UnsafeBundleId("subspace"))
+}
+
+test "parse display name rejects blank or control text" {
+    assert parse_display_name("Space Lab")? == "Space Lab"
+    assert (try parse_display_name(" Subspace")).err() == .Some(.UnsafeDisplayName(" Subspace"))
+    assert (try parse_display_name("a\nb")).err() == .Some(.UnsafeDisplayName("a\nb"))
+}
+
+test "a display name is trimmed and checked as Unicode text" {
+    let padded: [str; 3] = ["Subspace\u{a0}", "\u{2003}Subspace", "a\u{85}b"]
+    for name in padded {
+        assert (try parse_display_name(name)).err() == .Some(.UnsafeDisplayName(name.clone()))
+    }
+    assert parse_display_name("Café 宇宙")? == "Café 宇宙"
+}
+
+test "parse asset path rejects escape and absolute paths" {
+    assert parse_asset_path("assets/subspace.icns")? == "assets/subspace.icns"
+    let unsafe_paths: [str; 6] = ["", "/tmp/x", "foo/../x", "foo//bar", r"foo\bar", "./x"]
+    for path in unsafe_paths {
+        assert (try parse_asset_path(path)).err() == .Some(.UnsafeAssetPath(path.clone()))
+    }
+}
+
+test "parse asset path rejects windows drive nul and newline" {
+    let unsafe_paths: [str; 4] = ["C:/windows/x", "C:foo", "foo\0bar", "foo\nbar"]
+    for path in unsafe_paths {
+        assert (try parse_asset_path(path)).err() == .Some(.UnsafeAssetPath(path.clone()))
+    }
+    assert parse_asset_path("assets/subspace.icns")? == "assets/subspace.icns"
+}

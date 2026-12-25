@@ -1,0 +1,133 @@
+# Agent instructions for Subspace Bloodwork
+
+This repository is a port of the Rust workspace `subspace-framework` to Blood.
+The source is commit `411dc5ea`, under Apache-2.0. Never read or copy from
+`subspace-internal` or `subspace-archive`.
+
+## Layout
+
+One Blood package replaces one Rust crate, at the same path. The package name is
+the crate name without `subspace-`: `subspace-product` in `services/product` is
+the package `product` in `services/product`, with `namespace product`.
+
+| Folder | Holds |
+| --- | --- |
+| `services/` | Domain logic with no user interface |
+| `clients/` | Clients for remote services |
+| `board-kit/` | Shared interface components for Spaces |
+| `runtimes/` | Agent runtimes |
+| `host/` | The app shell |
+| `spaces/` | Spaces, one folder each |
+| `apps/` | Programs and repository tools |
+| `abilities/` | Files for suco; not Blood packages |
+| `site/`, `docs/` | GitHub Pages source; documentation |
+
+`workspace.blood` finds each package by folder. Do not edit it to add one.
+
+Vendored `gpui-base` and `markdown` are not ported. Use Blood's `ui` and `md`.
+
+## Layer rules
+
+These come from the Rust `AGENTS.md`. They cover `deps` and `test_deps`.
+
+- `services` may depend only on `services`.
+- `clients` may depend on `clients` and `services`.
+- `board-kit` may depend on `board-kit` and `services`.
+- `runtimes` may depend on `runtimes`, `board-kit`, `services` and `clients`.
+- `host` may depend on `host`, `board-kit`, `services`, `runtimes` and `clients`.
+- `spaces` may depend on `board-kit`, `services`, `runtimes`, `clients` and
+  their own packages, not on `host` or another Space.
+- `clients/test-support` is a test dependency only.
+- `services/agent-tools` and `services/agent-model` do not depend on `ui`.
+- No path dependency leaves this repository.
+
+## Commands
+
+```sh
+export PATH="$HOME/.blood/bin:$PATH"
+blood test services/product   # inner loop
+blood check                   # the three checks CI runs
+blood lint
+blood test
+```
+
+`blood lint` exits 1 on a warning. Fix the code; do not add an `allow` entry.
+
+`package.lock` is one file for the workspace. After you add an external
+dependency, run `blood pkg lock`. On a merge conflict in the lock, take either
+side and run `blood pkg lock` again. Commit the result.
+
+## Port rules
+
+1. Read the Rust module and its tests before you write Blood.
+2. Do not invent behaviour. Port what the Rust code does, with the same error
+   text, JSON names, file names and limits.
+3. Title a ported test with the Rust test name, `_` replaced by a space:
+   `fn stable_names_are_unchanged` becomes `test "stable names are unchanged"`.
+   This lets a tool match the two lists. Extra tests may have any other title.
+4. Keep every assertion of a ported test. If one cannot apply, say why in the
+   package README.
+5. Record each deliberate difference from Rust in the package README.
+6. Never report a test as ported when it is skipped or has no assertion.
+7. Use fictional values in tests, such as `example-org/example-app`.
+8. Never commit a secret, a token or a copied API response.
+
+## From Rust to Blood
+
+| Rust | Blood |
+| --- | --- |
+| `ProductError` in `subspace-product` | `product.Error`: drop the crate name |
+| `parse_identity(s) -> Result<Identity, E>` | `Identity.parse(s) -> Identity fails { Error }` |
+| `thiserror` messages | `impl std.Show for Error` |
+| `OnceLock`, `static`, thread locals | a `service` with a `layer` that holds the state |
+| A trait object | an `enum`, or a `service` with one `layer` for each case |
+| Reads of the environment, clock, files | `needs { std.sys.Env }`, `Clock`, `Fs` |
+| `Arc<Mutex<T>>` | `Shared<Mutex<T>>`, which is linear |
+| `PathBuf` | `std.path.OsPath` |
+| `BTreeMap` / insertion-ordered map | `std.BTreeMap` / `std.OrderedMap` |
+| A map with keys from outside | `std.SecureMap` or `std.BTreeMap`; `Map` can be flooded |
+| `serde` derive | `@derive(std.Json)`, `@std.Json(..)` |
+| `serde_json::Value` | `std.json.Value`, only when the shape is open |
+| `test-support` feature | a `<package>.fixture` namespace in the same package |
+| `option_env!`, `cfg!(debug_assertions)` | no equivalent; take the value as a parameter |
+
+Before you write a helper, look for it: `blood guide std`,
+`blood map --sig 'std.text.*'`, `blood guide packages`.
+
+## Blood idioms
+
+- Follow `blood guide style` and `blood guide naming`. `blood-lint.json` turns
+  the naming rules on.
+- Write `pub` or `priv` on every item. A bare item is public today.
+- Keep logic pure. Put `provide` only in `main` and in tests.
+- Set `caps` in every `package.blood`. Pure packages use `caps: []`. A function
+  can still declare `needs`; its caller provides the service.
+- Give external dependencies `source: .Blood` and their own `caps`. Name a
+  workspace member with `Dep { name: "product" }`.
+- Put tests in `<file>_tests.blood` beside the file they test.
+- Add a `///` comment only for a contract the signature does not show.
+- Mark a deliberate simplification with `greybeard:` and state its limit.
+
+## Traps found in this port
+
+- `str.trim` cuts ASCII white space only. Rust's `trim` is Unicode; use
+  `std.text.is_whitespace` when input can hold other text.
+- `let xs = [a, b]` is an array. Write `let xs: Vec<T> = [a, b]` to pass it as a
+  `Vec<T>`.
+- A `view str` from a method, given straight to a `std.text` function that
+  returns `str`, can fail with `view_escapes`. Add `.to_owned()` to the
+  argument.
+- A `let` step in a `layer` refuses a struct literal inside its call
+  (`layer_step`). Build the state in a helper function.
+- An uncaught failure in `main` prints only the type name. Catch it and print
+  `$e` in a program people run.
+- An enum variant's default is `@std.Default(default)`.
+
+## Git
+
+- Use one worktree for each branch, beside this folder. Never commit on `main`.
+- Use conventional commits. The author must be a GitHub noreply address.
+- A pull request states what changed, the exact commands run with their results,
+  and the known gaps. Add an image when the change is visible. Never invent
+  output.
+- Squash-merge when the checks pass.
