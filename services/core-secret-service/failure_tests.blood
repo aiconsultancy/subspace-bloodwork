@@ -109,7 +109,7 @@ test "an answer that is not a secret of the session is an error" {
     }
 }
 
-/// What fails when the keyring stops or hangs in `method`.
+/// The operation that a keyring interrupts.
 @derive(Copy)
 priv enum Step {
     Load
@@ -135,14 +135,14 @@ priv struct Stop {
     options: Vec<str>
 }
 
-/// Each method of the service that an operation needs.
+/// Each method of the service that an operation needs, without those of a prompt: libsecret never
+/// returns when the keyring ends while a prompt is open. The README has this limit.
 priv fn stops() -> Vec<Stop> {
     [
         Stop { step: .Load, method: "OpenSession", options: [] },
         Stop { step: .Load, method: "SearchItems", options: [] },
         Stop { step: .Load, method: "GetSecret", options: [] },
         Stop { step: .Load, method: "Unlock", options: ["locked=1"] },
-        Stop { step: .Load, method: "Prompt", options: ["locked=1", "prompt=unlock"] },
         Stop { step: .Save, method: "SetSecret", options: [] },
         Stop { step: .Save, method: "CreateItem", options: ["items=0"] },
         Stop { step: .Forget, method: "Delete", options: [] },
@@ -157,9 +157,19 @@ test "a keyring that ends in the middle is an error" {
             let .Some(session) = start_session(arguments)? else { return }
             defer stop(move session)
             provide { std.sys.Env.Fixed(session_env(session.address)?), LibSecret } {
-                let error = attempt(stop_at.step)
-                assert error is .Some(.Unavailable) || (stop_at.method == "Prompt" && error is .Some(_))
+                assert attempt(stop_at.step) is .Some(.Unavailable)
             }
+        }
+    }
+}
+
+test "a session bus that ends in the middle is an error and not the end of the program" {
+    provide { std.sys.Host, TestProcess } {
+        let .Some(session) = start_session(["fake", "end=GetSecret"])? else { return }
+        defer stop(move session)
+        provide { std.sys.Env.Fixed(session_env(session.address)?), LibSecret, Live } {
+            assert first_error() == .Some(.Unavailable)
+            assert first_error() == .Some(.NoService)
         }
     }
 }
