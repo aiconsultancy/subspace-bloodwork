@@ -1,0 +1,252 @@
+/// The tools that a product serves, grouped by who provides them. Settings lists the groups, and the MCP
+/// server serves the same ones.
+namespace mcp_server
+
+/// What the tools of a catalog need. The program provides the tools of its boards; this package adds the
+/// tools that every board shares.
+pub bundle ToolHost = {
+    agent_tools.Tools, agent_tools.Approval, agent_tools.CallMonitor, agent_tools.WebReader, SearchTools,
+}
+
+/// One selected board. Its tools are those of [[agent_tools.Tools]] that name it as their owner.
+@derive(Eq)
+pub struct Board {
+    pub id: str
+    pub title: str
+    /// One line on what the board shows, empty when it has none.
+    pub description: str = ""
+    /// The board's Markdown help, empty when it has none.
+    pub help: str = ""
+    pub help_images: Vec<agent_tools.HelpImage> = []
+}
+
+/// Who provides a group's tools. Read this and not the id: a board may have any valid id, `application`
+/// included.
+@derive(Copy, Eq, Show)
+pub enum GroupKind {
+    Board
+    /// The tools that every board shares, such as help and search.
+    Application
+}
+
+@derive(Eq)
+pub struct GroupTool {
+    pub name: str
+    pub access: agent_tools.Access
+    pub actions: Vec<str>
+    pub served: bool
+}
+
+@derive(Eq)
+pub struct ToolGroup {
+    pub id: str
+    pub kind: GroupKind
+    pub title: str
+    /// The board's one-line purpose; empty for the Application group.
+    pub description: str
+    pub tools: Vec<GroupTool>
+    pub served: bool
+}
+
+/// Why there is no catalog. `"$e"` is the text for the person.
+@derive(Eq)
+pub enum CatalogError {
+    UnknownBoard { id: str, known: Vec<str> }
+    GroupDisabled { id: str }
+    NoTools
+    Tools { error: agent_tools.Catalog.Error }
+}
+
+impl std.Show for CatalogError {
+    fn show(e: Self, mut out: str) {
+        match e {
+            .UnknownBoard { id, known } => out.push(
+                "This product has no active board $id; it is not built in, or the config file turned it off. Choose from: ${std.text.join(known, ", ")}.",
+            ),
+            .GroupDisabled { id } => out.push("The MCP group is disabled by mcp.groups.$id."),
+            .NoTools => out.push("The selected boards advertise no agent tools."),
+            .Tools { error } => out.push("$error"),
+        }
+    }
+}
+
+/// Every group of the selected boards, and what is served of them.
+@derive(Eq)
+pub struct GroupedCatalog {
+    priv groups: Vec<ToolGroup>
+    priv served: ServedCatalog
+}
+
+/// The tools that a server lists and runs. A name that it does not list cannot be called.
+@derive(Eq)
+pub struct ServedCatalog {
+    priv tools: agent_tools.Catalog
+    /// Every group, served or not, which the instructions describe.
+    priv groups: Vec<ToolGroup>
+    /// Absent for a bare catalog, whose shared tools are already in the layers in scope.
+    priv application: Option<Application>
+    priv has_cache: bool
+}
+
+/// What the shared tools of a catalog show and search.
+@derive(Eq)
+priv struct Application {
+    boards: Vec<str>
+    docs: Vec<agent_tools.BoardDoc>
+    /// The boards whose cached content may be read: those that are served.
+    searchable: Vec<str>
+}
+
+/// Builds the catalog for `requested` boards, or for all `boards` when it is empty. A group that
+/// `settings` turns off is listed and not served.
+pub fn GroupedCatalog.build(boards: [Board], requested: [str], settings: core.config.McpSettings) -> GroupedCatalog
+    needs { ToolHost } fails { CatalogError } {
+    let selected = requested_boards(boards, requested)?
+    for id in requested { if !settings.group_enabled(id) { fail .GroupDisabled { id: id.clone() } } }
+    let ids: Vec<str> = [board.id.clone() for board in selected]
+    let application = Application {
+        boards: ids.clone(),
+        docs: [board_doc(board) for board in selected],
+        searchable: ids.filter { id => settings.group_enabled(id) },
+    }
+    let below = agent_tools.Tools.specs()
+    refuse_shared_names(below.view_of())?
+    let shared = application.specs()
+    let groups: Vec<ToolGroup> = []
+    let served: Vec<agent_tools.ToolSpec> = []
+    for board in selected {
+        let own: Vec<agent_tools.ToolSpec> = [spec.clone() for spec in below if is_owned_by(spec, board.id)]
+        let on = settings.group_enabled(board.id)
+        groups.push(tool_group(board.id, .Board, board.title, board.description, own.view_of(), on))
+        if on { served.append_move(move own) }
+    }
+    let on = settings.group_enabled(product.MCP_APPLICATION_GROUP)
+    groups.push(tool_group(product.MCP_APPLICATION_GROUP, .Application, "Application", "", shared.view_of(), on))
+    if groups.all({ group => group.tools.is_empty() }) { fail .NoTools }
+    let has_cache = !application.searchable.is_empty() && shared.any { spec => spec.name == agent_tools.READ_RESULT_TOOL }
+    if on { served.append_move(move shared) }
+    let tools = agent_tools.Catalog.new(move served) catch { error => fail .Tools { error } }
+    GroupedCatalog {
+        groups: groups.clone(),
+        served: ServedCatalog { tools, groups, application: .Some(application), has_cache },
+    }
+}
+
+pub fn GroupedCatalog.groups(catalog: GroupedCatalog) -> [ToolGroup] from { catalog } { catalog.groups.view_of() }
+
+pub fn GroupedCatalog.served_catalog(catalog: GroupedCatalog) -> ServedCatalog { catalog.served.clone() }
+
+/// The catalog for generated commands. It ignores the MCP switches, so that they do not remove the
+/// product's commands.
+pub fn served_catalog(boards: [Board], requested: [str]) -> GroupedCatalog needs { ToolHost } fails { CatalogError } {
+    let grouped = GroupedCatalog.build(boards, requested, core.config.McpSettings.new())?
+    if grouped.served.tools.is_empty() { fail .NoTools }
+    grouped
+}
+
+/// A catalog without boards, whose instructions give only the rules. Its tools are the layers in scope.
+pub fn ServedCatalog.of(move tools: agent_tools.Catalog) -> ServedCatalog {
+    let has_cache = tools.contains(agent_tools.READ_RESULT_TOOL)
+    ServedCatalog { tools, groups: [], application: .None, has_cache }
+}
+
+pub fn ServedCatalog.tools(catalog: ServedCatalog) -> view agent_tools.Catalog from { catalog } { catalog.tools }
+
+/// The enabled boards, the tools served for them and the rules, for MCP `instructions` and for the
+/// context of an ACP session.
+pub fn ServedCatalog.instructions(catalog: ServedCatalog, product_name: str) -> str {
+    instructions(product_name, catalog.groups.view_of())
+}
+
+/// Runs a tool that the catalog lists. A tool of a board goes to that board, and a shared tool gets only
+/// the boards of this catalog.
+pub fn ServedCatalog.call(catalog: ServedCatalog, name: str, invocation: agent_tools.Invocation) -> std.json.Value
+    needs { ToolHost } fails { agent_tools.Error } {
+    let .Some(spec) = catalog.tools.get(name) else { fail .UnknownTool { name: name.clone() } }
+    match catalog.application {
+        .Some(application) => match spec.owner {
+            .Board { .. } => agent_tools.Tools.call(name, invocation)?,
+            .Application => application.call(name, invocation)?,
+        },
+        .None => agent_tools.Tools.call(name, invocation)?,
+    }
+}
+
+/// Adds the search tools of [[SearchTools]] for `boards`.
+priv layer SearchLayer(boards: Vec<str>, searchable: Vec<str>): agent_tools.Tools needs { agent_tools.Tools, SearchTools } {
+    fn specs() -> Vec<agent_tools.ToolSpec> { agent_tools.listed(agent_tools.Tools.specs(), SearchTools.specs(boards.view_of())) }
+    fn call(name: str, invocation: agent_tools.Invocation) -> std.json.Value fails { agent_tools.Error } {
+        if SearchTools.specs(boards.view_of()).any({ spec => spec.name == name }) {
+            SearchTools.call(boards.view_of(), searchable.view_of(), name, invocation)?
+        } else {
+            agent_tools.Tools.call(name, invocation)?
+        }
+    }
+}
+
+priv fn Application.specs(a: Application) -> Vec<agent_tools.ToolSpec> needs { ToolHost } {
+    provide {
+        agent_tools.Tools.Only(a.boards.clone()), agent_tools.Tools.Help(a.docs.clone()),
+        SearchLayer(a.boards.clone(), a.searchable.clone()), agent_tools.Tools.Web,
+    } {
+        agent_tools.Tools.specs().filter { spec => spec.owner is .Application }
+    }
+}
+
+priv fn Application.call(a: Application, name: str, invocation: agent_tools.Invocation) -> std.json.Value
+    needs { ToolHost } fails { agent_tools.Error } {
+    provide {
+        agent_tools.Tools.Only(a.boards.clone()), agent_tools.Tools.Help(a.docs.clone()),
+        SearchLayer(a.boards.clone(), a.searchable.clone()), agent_tools.Tools.Web,
+    } {
+        agent_tools.Tools.call(name, invocation)?
+    }
+}
+
+priv fn board_doc(board: Board) -> agent_tools.BoardDoc {
+    agent_tools.BoardDoc {
+        id: board.id.clone(),
+        title: board.title.clone(),
+        markdown: board.help.clone(),
+        images: board.help_images.clone(),
+    }
+}
+
+/// Only active boards can be asked for: a board that the config file turns off is not in `boards`.
+priv fn requested_boards(boards: [Board], requested: [str]) -> Vec<Board> fails { CatalogError } {
+    for id in requested {
+        if !boards.any({ board => board.id == id }) {
+            fail .UnknownBoard { id: id.clone(), known: [board.id.clone() for board in boards] }
+        }
+    }
+    [board.clone() for board in boards if requested.is_empty() || requested.any({ id => id == board.id })]
+}
+
+/// A call finds its tool by name, so two boards with one name could run the wrong one, also when only one
+/// of them is served.
+priv fn refuse_shared_names(specs: [agent_tools.ToolSpec]) fails { CatalogError } {
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    for spec in specs {
+        if !seen.insert(spec.name.clone()) { fail .Tools { error: .Duplicate { tool: spec.name.clone() } } }
+    }
+}
+
+priv fn is_owned_by(spec: agent_tools.ToolSpec, board: str) -> bool {
+    match spec.owner {
+        .Board { id } => id == board,
+        .Application => false,
+    }
+}
+
+priv fn tool_group(id: str, kind: GroupKind, title: str, description: str, specs: [agent_tools.ToolSpec], served: bool) -> ToolGroup {
+    ToolGroup {
+        id: id.clone(),
+        kind,
+        title: title.clone(),
+        description: description.clone(),
+        tools: [
+            GroupTool { name: spec.name.clone(), access: spec.access, actions: spec.arguments.action_names(), served } for spec in specs
+        ],
+        served,
+    }
+}

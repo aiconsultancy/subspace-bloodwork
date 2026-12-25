@@ -1,0 +1,18 @@
+/// `mcp_server`: the app's agent tools for other programs, over the Model Context Protocol (MCP).
+///
+/// The name differs from the folder, because `mcp` is Blood's own protocol library.
+/// `services/web`, below the shared tools, uses TLS that is early pre-alpha and unaudited.
+Package {
+    name: "mcp-server"
+    // The ceiling for `agent-tools`, whose web reader needs them.
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "agent-tools", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "core" }
+        Dep { name: "jsonrpc", source: .Blood, caps: [] }
+        Dep { name: "mcp", source: .Blood, caps: [] }
+        Dep { name: "product", caps: [] }
+        Dep { name: "search", caps: [.Clock, .Fs, .Stdio] }
+    ]
+}

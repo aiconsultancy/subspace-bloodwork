@@ -1,0 +1,170 @@
+/// MCP on standard input and output. Each call runs on a task of its own, so the server still reads while a
+/// tool runs, and a client can cancel it. `mcp.stdio.Runner` answers one request at a time.
+namespace mcp_server
+
+/// The most steps that wait. A tool that reports more progress waits for the client.
+priv const STEP_LIMIT: u64 = 64
+priv const READ_BYTES: u64 = 65_536
+
+/// What the server needs besides the tools.
+pub bundle ServerHost = { ToolHost, CallWatch, std.tasks.Tasks }
+
+/// Why MCP over stdio ended early.
+@derive(Eq)
+pub struct StdioError {
+    pub message: str
+}
+
+impl std.Show for StdioError {
+    fn show(e: Self, mut out: str) { out.push("MCP over stdio failed: ${e.message}") }
+}
+
+/// Serves until standard input closes. Standard output carries only MCP messages.
+pub fn serve_stdio(server: ToolServer) needs { ServerHost, std.sys.Stdio } fails { StdioError } {
+    let session = new_session(server) catch { error => fail StdioError { message: error.message } }
+    let steps = std.sync.Channel.new<Step>(STEP_LIMIT)
+    let failure = scope {
+        let reader = fork { read_lines(steps) }
+        let failure = provide { StdioOutput } { serve_steps(server, mut session, steps) }
+        reader.join_ok()
+        failure
+    }
+    std.sync.Channel.release(move steps)
+    if failure is .Some(message) { fail StdioError { message } }
+}
+
+/// Where the messages for one client go.
+priv shareable service ClientOutput {
+    /// Sends one message. False when the client is gone.
+    fn write(message: [u8]) -> bool
+}
+
+/// Standard output, one message on each line.
+priv layer StdioOutput: ClientOutput needs { std.sys.Stdio } {
+    fn write(message: [u8]) -> bool {
+        let line = std.bytes.Bytes.with_capacity(message.len() + 1)
+        line.push_bytes(message)
+        line.push_byte('\n')
+        (try std.sys.Stdio.write_out_no_sigpipe(line.view_of())) is .Ok(_)
+    }
+}
+
+/// Serves one client until [[Step.End]]. Answers with the failure that ended the input.
+priv fn serve_steps(server: ToolServer, mut session: mcp.Session, steps: std.sync.Channel<Step>) -> Option<str>
+    needs { ServerHost, ClientOutput } {
+    // The channel closes with its last sink, so one stays open between calls.
+    let kept = steps.sink()
+    defer std.sync.Sink.release(move kept)
+    let jobs = std.sync.Channel.new<Job>(mcp.DEFAULT_MAX_IN_FLIGHT)
+    let failure = scope {
+        let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        let running: Vec<(mcp.CallId, agent_tools.CallId)> = []
+        let revision = catalog_revision(server)
+        let is_open = true
+        let has_client = true
+        let failure: Option<str> = .None
+        while is_open || !running.is_empty() {
+            match try steps.recv() {
+                .Ok(.Line { bytes }) => if has_client {
+                    refresh_session(server, mut session, mut revision)
+                    if session.feed(bytes.view_of()) is .Some(event) {
+                        if event is .Cancelled { call: .Some(request), .. } { cancel_request(running.view_of(), request) }
+                        if job_of(event) is .Some(job) {
+                            // A cancelled call can still run, and `session` does not count it.
+                            if running.len() >= mcp.DEFAULT_MAX_IN_FLIGHT {
+                                answer(mut session, job.request, .Failed { error: jsonrpc.RpcError.internal_error("too many in-flight requests") })
+                            } else {
+                                running.push((job.request, job.call))
+                                CallWatch.begin(job.call, job.request, steps.sink())
+                                if running.len() > workers.len() { workers.push_linear(fork { work(server, jobs, steps) }) }
+                                let _ = jobs.send(job)
+                            }
+                        }
+                    }
+                },
+                .Ok(.TooLong) => session.reject_oversized(),
+                .Ok(.End { failure: reason }) => {
+                    is_open = false
+                    failure = reason
+                    for pair in running { CallWatch.cancel(pair.1) }
+                },
+                .Ok(.Progress { request, done, total, message }) => {
+                    let report = mcp.Progress { progress: done.to_f64(), total: .Some(total.to_f64()), message: .Some(message) }
+                    let _ = session.notify_progress(request, report)
+                },
+                .Ok(.Done { request, call, reply }) => {
+                    CallWatch.end(call)
+                    running.retain { pair => pair.1 != call }
+                    answer(mut session, request, reply)
+                },
+                .Err(_) => break,
+            }
+            for message in session.take_outbound() {
+                if has_client && !ClientOutput.write(message.bytes.view_of()) {
+                    // Nobody sees a result any more, so nothing else starts.
+                    has_client = false
+                    for pair in running { CallWatch.cancel(pair.1) }
+                }
+            }
+        }
+        jobs.close()
+        Vec.drain_with(move workers) { move worker => worker.join_ok() }
+        failure
+    }
+    std.sync.Channel.release(move jobs)
+    failure
+}
+
+priv fn cancel_request(running: [(mcp.CallId, agent_tools.CallId)], request: mcp.CallId) needs { CallWatch } {
+    for pair in running { if pair.0 == request { CallWatch.cancel(pair.1) } }
+}
+
+/// Runs jobs until there are no more. The answer comes after each report of the call, in the same channel.
+priv fn work(server: ToolServer, jobs: std.sync.Channel<Job>, steps: std.sync.Channel<Step>) needs { ToolHost } {
+    while (try jobs.recv()) is .Ok(job) {
+        let _ = steps.send(.Done { request: job.request, call: job.call, reply: run_job(server, job) })
+    }
+}
+
+/// Splits standard input into messages. The last step is always [[Step.End]].
+priv fn read_lines(steps: std.sync.Channel<Step>) needs { std.sys.Stdio } {
+    let failure: Option<str> = match try mcp.LineFramer.new(mcp.DEFAULT_MAX_MESSAGE_BYTES) {
+        .Ok(framer) => {
+            let lines = framer.clone()
+            read_with(mut lines, steps)
+        },
+        .Err(error) => .Some(error.message),
+    }
+    let _ = steps.send(.End { failure })
+}
+
+priv fn read_with(mut framer: mcp.LineFramer, steps: std.sync.Channel<Step>) -> Option<str> needs { std.sys.Stdio } {
+    let chunk = std.bytes.Bytes.new()
+    loop {
+        chunk.clear()
+        let count = std.sys.Stdio.read_in_max(mut chunk, READ_BYTES) catch { error => return .Some("$error") }
+        if count == 0 { break }
+        let at: u64 = 0
+        loop {
+            let line = std.bytes.Bytes.new()
+            match framer.feed(chunk.view_of()[at..], mut line) {
+                .Line { consumed } => {
+                    at += consumed
+                    if steps.send(.Line { bytes: line }) is .Err(_) { return .None }
+                },
+                .TooLong { consumed } => {
+                    at += consumed
+                    if steps.send(.TooLong) is .Err(_) { return .None }
+                },
+                .NeedMore => break,
+            }
+        }
+    }
+    let last = std.bytes.Bytes.new()
+    match framer.finish_into(mut last) {
+        .Line => { let _ = steps.send(.Line { bytes: last }) },
+        .TooLong => { let _ = steps.send(.TooLong) },
+        .Empty => (),
+    }
+    .None
+}

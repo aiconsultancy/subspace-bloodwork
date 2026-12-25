@@ -1,0 +1,33 @@
+namespace mcp_server
+
+/// What [[agent_prompt]] tells an agent. Only paths and public addresses: there is no field for a token.
+@derive(Eq)
+pub struct PromptInput {
+    pub binary_name: str
+    pub display_name: str
+    pub executable: str
+    /// Where the HTTP server listens, when it runs.
+    pub listening_url: Option<str> = .None
+    pub token_file: Option<str> = .None
+}
+
+/// A text to paste into another agent, so that it adds this server to its own configuration.
+pub fn agent_prompt(input: PromptInput) -> str {
+    let out = "Add ${input.display_name} as an MCP server named `${input.binary_name}` in your own harness configuration.\n"
+    let use_of_stdio = match input.listening_url {
+        .Some(url) => {
+            out.push("Use Streamable HTTP at `$url`.\n")
+            " alternative"
+        },
+        .None => {
+            out.push("HTTP is off. Use stdio only.\n")
+            " setup"
+        },
+    }
+    out.push("Stdio$use_of_stdio: executable `${input.executable}`, argument `mcp`.\n")
+    if input.listening_url is .Some(_) && input.token_file is .Some(file) {
+        out.push("For HTTP authentication, read the token from `$file` and send `Authorization: Bearer <token>` with that file content. For a launched `mcp --http` process, set `SUBSPACE_MCP_TOKEN` from the file. Never print the token or store it in your transcript. Stdio itself needs no HTTP token.\n")
+    }
+    out.push("After setup, list the tools and report them to the user. Write tools run without a Subspace prompt: ask the user before calling a write tool.\n")
+    out
+}

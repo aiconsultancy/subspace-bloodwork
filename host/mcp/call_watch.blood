@@ -1,0 +1,93 @@
+namespace mcp_server
+
+/// What happens on the connection of one client, in order.
+pub enum Step {
+    /// One message, without its line end.
+    Line { bytes: std.bytes.Bytes }
+    /// A message over the size limit, which was not kept.
+    TooLong
+    /// Nothing more comes. `failure` says why, when it was not the end of the input.
+    End { failure: Option<str> }
+    Progress { request: mcp.CallId, done: u64, total: u64, message: str }
+    Done { request: mcp.CallId, call: agent_tools.CallId, reply: Reply }
+}
+
+/// The calls that run for clients: where their progress goes, and which ones are cancelled. The program
+/// provides [[CallWatch.Live]] one time, below the tools, because a tool asks [[agent_tools.CallMonitor]].
+pub shareable service CallWatch {
+    fn begin(call: agent_tools.CallId, request: mcp.CallId, move steps: std.sync.Sink<Step>)
+    fn cancel(call: agent_tools.CallId)
+    fn end(call: agent_tools.CallId)
+}
+
+priv struct WatchedCall {
+    call: agent_tools.CallId
+    request: mcp.CallId
+    steps: std.sync.Sink<Step>
+    is_cancelled: bool
+}
+
+priv fn no_calls() -> std.sync.Mutex<Vec<WatchedCall>> { std.sync.Mutex.new(Vec.new_linear<WatchedCall>()) }
+
+priv fn close_calls(move calls: std.sync.Mutex<Vec<WatchedCall>>) {
+    Vec.drain_with(std.sync.Mutex.into_inner(move calls)) { move left => close_call(move left) }
+}
+
+priv fn close_call(move watched: WatchedCall) {
+    let WatchedCall { steps, .. } = move watched
+    std.sync.Sink.release(move steps)
+}
+
+priv fn position_of(calls: [WatchedCall], call: agent_tools.CallId) -> Option<u64> { calls.find_index { watched => watched.call == call } }
+
+pub layer CallWatch.Live: CallWatch, agent_tools.CallMonitor {
+    let calls: std.sync.Mutex<Vec<WatchedCall>> = no_calls()
+    defer close_calls(move calls)
+
+    fn begin(call: agent_tools.CallId, request: mcp.CallId, move steps: std.sync.Sink<Step>) {
+        calls.with { mut all => all.push_linear(WatchedCall { call, request, steps, is_cancelled: false }) }
+    }
+    fn cancel(call: agent_tools.CallId) {
+        calls.with { mut all => if position_of(all.view_of(), call) is .Some(at) { all[at].is_cancelled = true } }
+    }
+    fn end(call: agent_tools.CallId) {
+        let removed = calls.with { mut all => take_watched(mut all, call) }
+        match move removed {
+            .Some(watched) => close_call(move watched),
+            .None => (),
+        }
+    }
+    fn progress(call: agent_tools.CallId, done: u64, total: u64, message: str) {
+        // The send can wait for the client, so it is outside the lock.
+        let found = calls.with { mut all =>
+            let target: Option<(mcp.CallId, std.sync.Sink<Step>)> = match position_of(all.view_of(), call) {
+                .Some(at) => .Some((all[at].request, all[at].steps.share())),
+                .None => .None,
+            }
+            target
+        }
+        match move found {
+            .Some((request, steps)) => {
+                let _ = steps.send(.Progress { request, done, total, message: message.clone() })
+                std.sync.Sink.release(move steps)
+            },
+            .None => (),
+        }
+    }
+    fn cancelled(call: agent_tools.CallId) -> bool {
+        calls.with { mut all =>
+            match position_of(all.view_of(), call) {
+                .Some(at) => all[at].is_cancelled,
+                .None => false,
+            }
+        }
+    }
+}
+
+priv fn take_watched(mut calls: Vec<WatchedCall>, call: agent_tools.CallId) -> Option<WatchedCall> {
+    let at = position_of(calls.view_of(), call) ?? return .None
+    match try calls.swap_remove(at) {
+        .Ok(watched) => .Some(move watched),
+        .Err(_) => .None,
+    }
+}

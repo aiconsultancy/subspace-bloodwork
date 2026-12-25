@@ -1,0 +1,61 @@
+/// Resources: board help and cached content, read through the tool with the same content.
+namespace mcp_server
+
+priv const HELP_RESOURCE: str = "subspace://help"
+priv const JSON_TYPE: str = "application/json"
+
+priv fn resource_list(has_help: bool) -> Vec<mcp.Resource> {
+    if !has_help { return [] }
+    [mcp.Resource {
+        uri: HELP_RESOURCE.clone(),
+        name: "help",
+        title: .Some("Active board help"),
+        mime_type: .Some(JSON_TYPE.clone()),
+    }]
+}
+
+priv fn resource_templates(has_search: bool, has_cache: bool) -> Vec<mcp.Resource.Template> {
+    let out: Vec<mcp.Resource.Template> = []
+    if has_search {
+        out.push(resource_template(
+            "subspace://search{?q,boards}", "search", "Cached search", "Search cached board content with query and board filters.",
+        ))
+    }
+    if has_cache {
+        out.push(resource_template(
+            "subspace://cache/{board}/{account}/{id}",
+            "cached-document",
+            "Cached document",
+            "Read a cached search document by board, account and result id.",
+        ))
+    }
+    out
+}
+
+priv fn resource_template(uri_template: str, name: str, title: str, description: str) -> mcp.Resource.Template {
+    mcp.Resource.Template {
+        uri_template: uri_template.clone(),
+        name: name.clone(),
+        title: .Some(title.clone()),
+        description: .Some(description.clone()),
+        mime_type: .Some(JSON_TYPE.clone()),
+    }
+}
+
+/// The tool and the arguments that read `uri`.
+priv fn resource_call(uri: str) -> Option<(str, std.json.Value)> {
+    if uri == HELP_RESOURCE {
+        return .Some((agent_tools.HELP_TOOL, agent_tools.schema.object_of([("action", agent_tools.schema.string("list"))])))
+    }
+    let prefix = "subspace://search?q="
+    if !uri.starts_with(prefix) { return .None }
+    let rest = uri[prefix.len()..].clone()
+    let split = rest.find("&boards=") ?? return .None
+    let query = rest[0..split].clone()
+    let list = rest[split + "&boards=".len()..].clone()
+    let boards: Vec<str> = list.split(",").filter { board => !board.is_empty() }
+    .Some((agent_tools.SEARCH_TOOL, agent_tools.schema.object_of([
+        ("query", agent_tools.schema.string(query)),
+        ("boards", agent_tools.schema.strings(boards.view_of())),
+    ])))
+}

@@ -1,0 +1,331 @@
+namespace mcp_server
+
+/// All that a server needs, with the tools of the fixture.
+priv bundle PipeHost = {
+    agent_tools.Approval.Unattended, agent_tools.WebReader.Denied, SearchTools.None, CallWatch.Live, agent_tools.Tools.None,
+    PipeOutput,
+}
+
+/// A client that closed its end.
+priv layer GoneOutput: ClientOutput {
+    fn write(_message: [u8]) -> bool { false }
+}
+
+/// The params of a modern call that echoes `text`.
+priv fn echo_call(text: str) -> str {
+    "${meta()},\"name\":\"echo_read\",\"arguments\":{\"action\":\"echo\",\"text\":\"$text\"}"
+}
+
+priv fn fixture_server() -> ToolServer needs { agent_tools.Tools } fails { agent_tools.Catalog.Error } {
+    ToolServer.new(ServedCatalog.of(agent_tools.Catalog.current()?), identity(), .External)
+}
+
+test "a modern stdio client discovers lists and calls without initialize" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, PipeHost } { provide { OpenGate(true), FixtureTools } {
+        let server = fixture_server()?
+        defer server.close()
+        let got = with_client(server, { pipe => [
+            pipe.call(1, "server/discover", meta()),
+            pipe.call(2, "tools/list", meta()),
+            pipe.call(3, "tools/call", echo_call("hi")),
+        ] })
+        let versions = at(got[0], "result/supportedVersions").encode()
+        assert versions.contains(MODERN) && versions.contains(LEGACY)
+        assert at(got[0], "result/capabilities/tools").is_object()
+        assert at(got[0], "result/capabilities/resources").is_object()
+        assert at(got[0], "result/_meta").encode().contains(r#""io.modelcontextprotocol/serverInfo":{"name":"subspace""#)
+
+        assert at(got[1], "result/tools").len() == 2
+        assert text_at(got[1], "result/tools/0/name") == "echo_read"
+        assert at(got[1], "result/tools/0/annotations/readOnlyHint").encode() == "true"
+        assert at(got[1], "result/tools/1/annotations/readOnlyHint").encode() == "false"
+        assert at(got[1], "result/tools/1/annotations/destructiveHint").encode() == "true"
+        assert text_at(got[1], "result/tools/1/title") == "Notes"
+
+        assert text_at(got[2], "result/structuredContent/text") == "hi"
+        assert at(got[2], "result/isError").is_null()
+    } }
+}
+
+test "stdio lists concrete resources separately from templates" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, PipeHost } { provide { OpenGate(true), FixtureTools } {
+        let server = fixture_server()?
+        defer server.close()
+        let got = with_client(server, { pipe => [
+            pipe.call(1, "resources/list", meta()), pipe.call(2, "resources/templates/list", meta()),
+        ] })
+        assert at(got[0], "result/resources").encode() == "[]"
+        assert at(got[1], "result/resourceTemplates").encode() == "[]"
+    } }
+}
+
+test "progress reaches a stdio client before the write result" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, PipeHost } { provide { OpenGate(true), FixtureTools } {
+        let server = fixture_server()?
+        defer server.close()
+        let messages = with_client(server, { pipe =>
+            pipe.send(request(4, "tools/call", "${meta(",\"progressToken\":\"notes-1\"")},$TWO_NOTES"))
+            pipe.until_response(4)
+        })
+        assert messages.len() == 3
+        assert text_at(messages[0], "method") == "notifications/progress"
+        assert text_at(messages[1], "method") == "notifications/progress"
+        assert text_at(messages[0], "params/progressToken") == "notes-1"
+        assert number_at(messages[0], "params/total") == 2.0
+        assert number_at(messages[1], "params/progress") == 1.0
+        assert at(messages[2], "result/structuredContent/approved").encode() == "true"
+        assert text_at(messages[2], "result/structuredContent/results/1/value/body") == "second"
+    } }
+}
+
+test "an unattended write with a credential preview is refused" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, PipeHost } { provide { OpenGate(true), FixtureTools } {
+        let server = fixture_server()?
+        defer server.close()
+        // Built here, so that secret scanners do not flag a fixture token.
+        let token_shaped = "ghp_${"1".repeat(36)}"
+        let got = with_client(server, { pipe =>
+            let call = "${meta()},\"name\":\"notes_write\",\"arguments\":{\"operations\":[{\"action\":\"note\",\"body\":\"$token_shaped\"}]}"
+            [pipe.call(40, "tools/call", call)]
+        })
+        assert at(got[0], "result/isError").encode() == "true"
+        assert text_at(got[0], "result/content/0/text").contains("credential")
+        assert Gate.arrived() == 0
+    } }
+}
+
+test "stdio errors name versions tools and bad arguments" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, PipeHost } { provide { OpenGate(true), FixtureTools } {
+        let server = fixture_server()?
+        defer server.close()
+        let got = with_client(server, { pipe => [
+            pipe.call(5, "tools/list", meta().replace(MODERN, "1900-01-01")),
+            pipe.call(6, "tools/call", "${meta()},\"name\":\"missing\""),
+            pipe.call(7, "tools/call", "${meta()},\"name\":\"echo_read\",\"arguments\":{\"action\":\"raw_http\"}"),
+        ] })
+        assert number_at(got[0], "error/code") == -32022.0
+        assert at(got[0], "error/data/supported").encode().contains(MODERN)
+        assert number_at(got[1], "error/code") == -32602.0
+        assert at(got[2], "result/isError").encode() == "true"
+    } }
+}
+
+test "a legacy stdio client initializes and calls" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, PipeHost } { provide { OpenGate(true), FixtureTools } {
+        let server = fixture_server()?
+        defer server.close()
+        let got = with_client(server, { pipe =>
+            pipe.send(initialize(1))
+            let initialized = pipe.last(1)
+            pipe.send(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+            [
+                initialized,
+                pipe.call(2, "tools/list", ""),
+                pipe.call(3, "tools/call", "\"name\":\"echo_read\",\"arguments\":{\"action\":\"echo\",\"text\":\"old\"}"),
+            ]
+        })
+        assert text_at(got[0], "result/protocolVersion") == LEGACY
+        assert at(got[1], "result/tools").len() == 2
+        assert text_at(got[2], "result/structuredContent/text") == "old"
+    } }
+}
+
+// --- Cancellation ---
+
+/// Waits until `count` operations started, for at most ten seconds.
+priv fn wait_for_operations(count: u64) needs { Gate } {
+    for _ in 0..10_000 {
+        if Gate.arrived() >= count { return }
+        nap()
+    }
+}
+
+test "host cancellation reaches the inflight write monitor" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, PipeHost } { provide { OpenGate(false), FixtureTools } {
+        let server = fixture_server()?
+        defer server.close()
+        let got = with_client(server, { pipe =>
+            pipe.send(request(1, "tools/call", "${meta()},$TWO_NOTES"))
+            wait_for_operations(1)
+            // The input ends while the first operation runs. The probe shows that the server saw it.
+            let _ = pipe.steps.send(.End { failure: .None })
+            let probe = pipe.call(2, "tools/list", meta())
+            Gate.open()
+            [probe, pipe.last(1)]
+        })
+        assert at(got[0], "result/tools").len() == 2
+        // The operation that ran is finished, and the next one never starts.
+        assert Gate.arrived() == 1
+        assert at(got[1], "result/structuredContent/results/0/success").encode() == "true"
+        assert at(got[1], "result/structuredContent/results/1/started").encode() == "false"
+    } }
+}
+
+test "a client cancels a write while the server still answers others" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, PipeHost } { provide { OpenGate(false), FixtureTools } {
+        let server = fixture_server()?
+        defer server.close()
+        let got = with_client(server, { pipe =>
+            pipe.send(request(1, "tools/call", "${meta()},$TWO_NOTES"))
+            wait_for_operations(1)
+            let echoed = pipe.call(2, "tools/call", echo_call("during"))
+            pipe.send(r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1,"reason":"stop"}}"#)
+            let listed = pipe.call(3, "tools/list", meta())
+            Gate.open()
+            pipe.send(request(4, "tools/list", meta()))
+            let kept: Vec<std.json.Value> = [echoed, listed]
+            kept.append_move(pipe.until_response(4))
+            kept
+        })
+        assert text_at(got[0], "result/structuredContent/text") == "during"
+        assert at(got[1], "result/tools").len() == 2
+        // A cancelled request gets no answer, so the next message is that of request 4.
+        assert got.len() == 3
+        assert Gate.arrived() == 1
+    } }
+}
+
+test "a client that is gone starts nothing more" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, PipeHost } { provide { OpenGate(true), FixtureTools } {
+        let server = fixture_server()?
+        defer server.close()
+        let session = new_session(server)?
+        let steps = std.sync.Channel.new<Step>(0)
+        for id in 1..=2u64 {
+            let line = if id == 1 { request(id, "tools/list", meta()) } else { request(id, "tools/call", "${meta()},$TWO_NOTES") }
+            let _ = steps.send(.Line { bytes: bytes_of(line) })
+        }
+        let _ = steps.send(.End { failure: .None })
+        let failure = provide { GoneOutput } { serve_steps(server, mut session, steps) }
+        assert failure is .None
+        assert Gate.arrived() == 0
+        std.sync.Channel.release(move steps)
+    } }
+}
+
+test "standard input and output carry messages and nothing else" {
+    provide { std.sys.Stdio.Capture, std.tasks.Tasks = std.tasks.PoolTasks, PipeHost } { provide { OpenGate(true), FixtureTools } {
+        let server = fixture_server()?
+        defer server.close()
+        std.sys.Stdio.Capture.feed_text("${request(1, "tools/list", meta())}\r\n\n")
+        std.sys.Stdio.Capture.feed_text("not json\n")
+        std.sys.Stdio.Capture.feed_text(request(2, "resources/list", meta()))
+        serve_stdio(server)?
+        let lines = std.sys.Stdio.Capture.stdout_text()?.lines()
+        assert lines.len() == 3
+        assert number_at(json(lines[0]), "id") == 1.0
+        assert number_at(json(lines[1]), "error/code") == -32700.0
+        assert number_at(json(lines[2]), "id") == 2.0
+        assert std.sys.Stdio.Capture.stderr_bytes().is_empty()
+    } }
+}
+
+// --- Groups ---
+
+priv fn grouped_server(settings: core.config.McpSettings) -> ToolServer needs { ToolHost } fails { CatalogError } {
+    ToolServer.new(grouped(settings)?.served_catalog(), identity(), .External)
+}
+
+priv fn grouped(settings: core.config.McpSettings) -> GroupedCatalog needs { ToolHost } fails { CatalogError } {
+    GroupedCatalog.build([Board { id: "test", title: "Test board", description: "Fixture notes", help: "# Test help" }], [], settings)?
+}
+
+priv fn instructions_of(server: ToolServer) -> str needs { ServerHost, ClientOutput, Received } {
+    let got = with_client(server, { pipe =>
+        pipe.send(initialize(1))
+        [pipe.last(1)]
+    })
+    text_at(got[0], "result/instructions")
+}
+
+test "initialize describes the served boards and follows a group switch" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, PipeHost } { provide { OpenGate(true), FixtureTools } {
+        let server = grouped_server(core.config.McpSettings.new())?
+        defer server.close()
+        let text = instructions_of(server)
+        assert text.starts_with("Subspace is the user's desktop work dashboard.")
+        assert text.contains("- Test board (test): Fixture notes. Tools: echo_read (read), notes_write (write).")
+        assert text.contains("Shared tools: board_help (read")
+        assert text.contains("wait for the user's confirmation")
+        server.replace_catalog(grouped(turned_off("test"))?.served_catalog())
+        let after = instructions_of(server)
+        assert after.contains("- Test board (test): Fixture notes. Its tools are turned off")
+        assert !after.contains("echo_read")
+    } }
+}
+
+test "disabled groups remove tools calls and application resources over stdio" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, PipeHost } { provide { OpenGate(true), FixtureTools } {
+        let settings = turned_off("test")
+        settings.groups.insert("application", false)
+        let catalog = grouped(settings)?
+        assert catalog.groups()[0].tools.len() == 2
+        assert catalog.groups()[0].tools.all { tool => !tool.served }
+        let server = ToolServer.new(catalog.served_catalog(), identity(), .External)
+        defer server.close()
+        let got = with_client(server, { pipe => [
+            pipe.call(1, "tools/list", meta()),
+            pipe.call(2, "tools/call", "${meta()},\"name\":\"echo_read\""),
+            pipe.call(3, "resources/list", meta()),
+            pipe.call(4, "resources/templates/list", meta()),
+        ] })
+        assert at(got[0], "result/tools").encode() == "[]"
+        assert number_at(got[1], "error/code") == -32602.0
+        assert at(got[2], "result/resources").encode() == "[]"
+        assert at(got[3], "result/resourceTemplates").encode() == "[]"
+    } }
+}
+
+test "a switch reaches a client that is connected" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, PipeHost } { provide { OpenGate(true), FixtureTools } {
+        let server = grouped_server(core.config.McpSettings.new())?
+        defer server.close()
+        let off = grouped(turned_off("test"))?.served_catalog()
+        let got = with_client(server, { pipe =>
+            let before = pipe.call(1, "tools/list", meta())
+            server.replace_catalog(off.clone())
+            [before, pipe.call(2, "tools/list", meta()), pipe.call(3, "tools/call", "${meta()},$TWO_NOTES")]
+        })
+        assert at(got[0], "result/tools").len() == 4
+        assert at(got[1], "result/tools").len() == 2
+        assert number_at(got[2], "error/code") == -32602.0
+    } }
+}
+
+test "application off removes help and search but cache follows its board" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, search.Visibility.None, search.Reranker.None, search.ReferenceKinds.Live, CallWatch.Live, agent_tools.Approval.Unattended, agent_tools.WebReader.Denied, PipeOutput } {
+        provide { search.Index.Live("/index", "test", ["test"]), SearchTools.Indexed, agent_tools.Tools.None, OpenGate(true), FixtureTools } {
+            let settings = turned_off("application")
+            let server = grouped_server(settings)?
+            defer server.close()
+            settings.groups.insert("test", false)
+            let off = grouped(settings)?.served_catalog()
+            let got = with_client(server, { pipe =>
+                let resources = pipe.call(1, "resources/list", meta())
+                let templates = pipe.call(2, "resources/templates/list", meta())
+                server.replace_catalog(off.clone())
+                [resources, templates, pipe.call(3, "resources/templates/list", meta())]
+            })
+            assert at(got[0], "result/resources").encode() == "[]"
+            assert at(got[1], "result/resourceTemplates").len() == 1
+            assert text_at(got[1], "result/resourceTemplates/0/uriTemplate") == "subspace://cache/{board}/{account}/{id}"
+            assert at(got[2], "result/resourceTemplates").encode() == "[]"
+        }
+    }
+}
+
+test "resources are read through their tool" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, PipeHost } { provide { OpenGate(true), FixtureTools } {
+        let server = grouped_server(core.config.McpSettings.new())?
+        defer server.close()
+        let got = with_client(server, { pipe => [
+            pipe.call(1, "resources/read", "${meta()},\"uri\":\"subspace://help\""),
+            pipe.call(2, "resources/read", "${meta()},\"uri\":\"file:///etc/hosts\""),
+            pipe.call(3, "resources/read", "${meta()},\"uri\":\"subspace://search?q=a&boards=test\""),
+        ] })
+        assert text_at(got[0], "result/contents/0/text") == r#"{"boards":[{"board_id":"test","title":"Test board"}]}"#
+        assert number_at(got[1], "error/code") == -32602.0
+        assert text_at(got[1], "error/message") == "Unknown resource: file:///etc/hosts"
+        assert text_at(got[2], "error/message") == "Resource capability is unavailable: search_content"
+    } }
+}
