@@ -1,0 +1,481 @@
+namespace core.settings
+
+priv const FILE: str = "/d/config.json"
+
+priv fn values() -> Values {
+    Values {
+        mcp: core.config.McpSettings.new(),
+        chat_engine: .Copilot,
+        acp_agent: .OpenCode,
+        board_order: [],
+        auto_refresh: true,
+        terminal: std.json.Value.parse("{}") ?? std.json.Value.Null,
+        boards: std.BTreeMap.new<str, bool>(),
+        features: std.BTreeMap.new<str, bool>(),
+        repos: ["owner/repo"],
+        github_token: .Keep,
+        board_fields: [],
+        board_files: std.BTreeMap.new<str, std.json.Value>(),
+    }
+}
+
+priv fn source() -> str {
+    r#"{
+      "unknown": {"keep": true, "nested": {"value": 7}},
+      "github": {"token":"gh", "other": {"keep": "yes"}},
+      "terminal": {"fontSize": 13, "extension": {"keep": 7}},
+      "repos": ["owner/repo"]
+    }"#
+}
+
+priv fn put(file: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(file, text)?
+}
+
+priv fn text_of(file: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(file)?
+}
+
+priv fn parsed(text: str) -> std.json.Value fails { std.json.Bad } { std.json.Value.parse(text)? }
+
+priv fn json(file: str) -> std.json.Value needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    parsed(text_of(file)?)?
+}
+
+/// The member at the dot-separated `path`.
+priv fn at(value: std.json.Value, path: str) -> Option<std.json.Value> {
+    let found = value.clone()
+    for key in path.split(".") {
+        let .Some(object) = object_from(found) else { return .None }
+        let .Some(next) = object_get(object, key) else { return .None }
+        found = next.clone()
+    }
+    .Some(found)
+}
+
+/// Whether `value` is the document `text`, at any member order.
+priv fn same(value: std.json.Value, text: str) -> bool fails { std.json.Bad } {
+    in_name_order(value) == in_name_order(parsed(text)?)
+}
+
+priv fn holds(value: std.json.Value, path: str, text: str) -> bool fails { std.json.Bad } {
+    let .Some(found) = at(value, path) else { return false }
+    same(found, text)?
+}
+
+priv fn open(file: str) -> File
+    needs { std.sys.Fs, std.sys.Env, core.former_ids.Installed, core.config.ChatDefault } fails { Error } {
+    File.open(file)?
+}
+
+priv fn loaded(file: str) -> core.config.Config
+    needs { std.sys.Fs, std.sys.Env, core.former_ids.Installed, core.config.ChatDefault } {
+    core.config.load(file).0
+}
+
+priv fn refused(result: Result<(), Error>) -> str {
+    match result {
+        .Ok(_) => "",
+        .Err(error) => "$error",
+    }
+}
+
+priv const STALE: str = "settings file changed externally; reopen it before saving"
+
+priv fn set_mode(path: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlock)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, mode)?
+}
+
+priv fn mode_of(path: str) -> u32 needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.stat(path)?.mode.to_u32() & 0o777
+}
+
+test "board fields are saved in the same write" {
+    provide { std.sys.MemFs, std.sys.Env.Test, core.former_ids.Installed.Live, core.config.ChatDefault.Live } {
+        std.sys.Fs.make_dir_all("/d")?
+        put(FILE, r#"{"webBoards": {"notes": {"url": "https://notes.example"}}}"#)?
+        let file = open(FILE)?
+        let section: Vec<str> = ["webBoards", "notes"]
+        let settings = values()
+        let edit = BoardFieldEdits { section: section.clone() }
+        edit.values.insert("limit", .Some(std.json.Value.from_u64(5)))
+        edit.secrets.insert("token", .Replace(core.Secret.new("t")))
+        settings.board_fields = [edit.clone()]
+        file.save(settings)?
+        assert at(file.board_values(section), "limit") == .Some(std.json.Value.from_u64(5))
+        assert file.board_secret_present(section, "token")
+        let (config, notices) = core.config.load(FILE)
+        assert notices.is_empty()
+        let .Some(token) = config.web_boards[0].secrets.get_cloned("token") else {
+            assert false
+            return
+        }
+        assert token.expose() == "t"
+        assert file.values().board_fields.is_empty()
+    }
+}
+
+test "mcp round trips every key and preserves extensions" {
+    provide { std.sys.MemFs, std.sys.Env.Test, core.former_ids.Installed.Live, core.config.ChatDefault.Live } {
+        std.sys.Fs.make_dir_all("/d")?
+        put(FILE, r#"{"mcp":{"extension":7},"unknown":true}"#)?
+        let file = open(FILE)?
+        let settings = file.values()
+        settings.mcp.enabled = true
+        settings.mcp.bind = std.sys.IpAddr.parse("::1")?
+        settings.mcp.port = 7400
+        settings.mcp.require_token = true
+        settings.mcp.groups.insert("github", false)
+        file.save(settings)?
+        let reopened = open(FILE)?
+        assert reopened.values().mcp == settings.mcp
+        assert holds(json(FILE)?, "mcp.extension", "7")?
+        assert holds(json(FILE)?, "unknown", "true")?
+        let before = text_of(FILE)?
+        settings.mcp.bind = std.sys.IpAddr.parse("0.0.0.0")?
+        settings.mcp.require_token = false
+        assert (try file.save(settings)) is .Err(_)
+        assert text_of(FILE)? == before
+    }
+}
+
+test "board order refresh and terminal settings round trip" {
+    provide { std.sys.MemFs, std.sys.Env.Test, core.former_ids.Installed.Live, core.config.ChatDefault.Live } {
+        std.sys.Fs.make_dir_all("/d")?
+        put(FILE, "{}\n")?
+        let settings = open(FILE)?
+        let edited = settings.values()
+        edited.board_order = ["irc", "github"]
+        edited.auto_refresh = false
+        edited.terminal = parsed(r#"{"fontFamily": "Menlo", "fontSize": null}"#)?
+        settings.save(edited)?
+
+        let reopened = open(FILE)?
+        let order: Vec<str> = ["irc", "github"]
+        assert reopened.values().board_order == order
+        assert !reopened.values().auto_refresh
+        assert same(reopened.values().terminal, r#"{"fontFamily": "Menlo"}"#)?
+    }
+}
+
+test "board choices save alone and match a full save" {
+    provide { std.sys.MemFs, std.sys.Env.Test, core.former_ids.Installed.Live, core.config.ChatDefault.Live } {
+        std.sys.Fs.make_dir_all("/d")?
+        put(FILE, r#"{"boards": {"irc": true}, "autoRefresh": false}"#)?
+        let alone = open(FILE)?
+        let boards = alone.values().boards.clone()
+        boards.insert("github", false)
+        alone.save_board_choices(boards)?
+        assert same(json(FILE)?, r#"{"boards": {"github": false, "irc": true}, "autoRefresh": false}"#)?
+
+        let full = "/d/full.json"
+        put(full, r#"{"boards": {"irc": true}, "autoRefresh": false}"#)?
+        let saved = open(full)?
+        let edited = saved.values()
+        edited.boards = boards.clone()
+        saved.save(edited)?
+        assert at(json(full)?, "boards") == at(json(FILE)?, "boards")
+        assert alone.values().boards.entries_cloned() == saved.values().boards.entries_cloned()
+
+        alone.save_board_choices(std.BTreeMap.new<str, bool>())?
+        assert at(json(FILE)?, "boards") == .None
+    }
+}
+
+test "preserves unknown properties and all kept tokens" {
+    provide { std.sys.MemFs, std.sys.Env.Test, core.former_ids.Installed.Live, core.config.ChatDefault.Live } {
+        std.sys.Fs.make_dir_all("/d")?
+        put(FILE, source())?
+        let editor = open(FILE)?
+        let kept = editor.values()
+        editor.save(kept)?
+        let saved = json(FILE)?
+        assert holds(saved, "unknown", r#"{"keep":true,"nested":{"value":7}}"#)?
+        assert holds(saved, "github.other", r#"{"keep":"yes"}"#)?
+        assert holds(saved, "github.token", r#""gh""#)?
+        assert holds(saved, "terminal.fontSize", "13")?
+        assert holds(saved, "terminal.extension", r#"{"keep":7}"#)?
+        assert holds(saved, "repos", r#"["owner/repo"]"#)?
+        assert editor.values().github_token is .Keep
+    }
+}
+
+test "chat engine saves without replacing unknown chat settings" {
+    provide { std.sys.MemFs, std.sys.Env.Test, core.former_ids.Installed.Live, core.config.ChatDefault.Live } {
+        std.sys.Fs.make_dir_all("/d")?
+        put(FILE, r#"{"chat":{"engine":"copilot","extension":{"keep":true}},"other":7}"#)?
+        let editor = open(FILE)?
+        let edited = editor.values()
+        edited.chat_engine = .Pi
+        editor.save(edited)?
+
+        let saved = json(FILE)?
+        assert holds(saved, "chat.engine", r#""pi""#)?
+        assert holds(saved, "chat.extension", r#"{"keep":true}"#)?
+        assert holds(saved, "other", "7")?
+        assert loaded(FILE).chat.engine == .Pi
+    }
+}
+
+test "acp agent saves without replacing its command overrides" {
+    provide { std.sys.MemFs, std.sys.Env.Test, core.former_ids.Installed.Live, core.config.ChatDefault.Live } {
+        std.sys.Fs.make_dir_all("/d")?
+        put(FILE, r#"{"chat":{"engine":"copilot","acp":{"agent":"opencode","command":"/opt/agent","args":["acp"]}}}"#)?
+        let editor = open(FILE)?
+        let edited = editor.values()
+        edited.chat_engine = .Acp
+        edited.acp_agent = .Claude
+        editor.save(edited)?
+
+        let saved = json(FILE)?
+        assert holds(saved, "chat.engine", r#""acp""#)?
+        assert holds(saved, "chat.acp.agent", r#""claude""#)?
+        assert holds(saved, "chat.acp.command", r#""/opt/agent""#)?
+        assert holds(saved, "chat.acp.args", r#"["acp"]"#)?
+        assert loaded(FILE).chat.acp.agent == .Claude
+    }
+}
+
+test "cancelling or conflicting chat engine edits does not write them" {
+    provide { std.sys.MemFs, std.sys.Env.Test, core.former_ids.Installed.Live, core.config.ChatDefault.Live } {
+        std.sys.Fs.make_dir_all("/d")?
+        let original = "{\"chat\":{\"engine\":\"copilot\"}}\n"
+        put(FILE, original)?
+        let cancelled = open(FILE)?.values()
+        cancelled.chat_engine = .Pi
+        assert cancelled.chat_engine == .Pi
+        assert text_of(FILE)? == original
+
+        let editor = open(FILE)?
+        let edited = editor.values()
+        edited.chat_engine = .Pi
+        put(FILE, r#"{"external":true}"#)?
+        assert refused(try editor.save(edited)) == STALE
+        assert same(json(FILE)?, r#"{"external":true}"#)?
+    }
+}
+
+test "board choices save transactionally and omitted boards stay enabled" {
+    provide { std.sys.MemFs, std.sys.Env.Test, core.former_ids.Installed.Live, core.config.ChatDefault.Live } {
+        std.sys.Fs.make_dir_all("/d")?
+        put(FILE, r#"{"boards":{"irc":false,"excluded":true},"extension":{"keep":true}}"#)?
+        let editor = open(FILE)?
+        assert editor.values().boards.get_cloned("irc") == .Some(false)
+        assert !editor.values().boards.contains("github")
+
+        let edited = editor.values()
+        let _ = edited.boards.remove("irc")
+        edited.boards.insert("github", false)
+        editor.save(edited)?
+
+        let saved = json(FILE)?
+        assert holds(saved, "boards", r#"{"excluded": true, "github": false}"#)?
+        assert holds(saved, "extension", r#"{"keep": true}"#)?
+        let config = loaded(FILE)
+        assert config.board_enabled("irc")
+        assert !config.board_enabled("github")
+        assert config.board_enabled("actions")
+    }
+}
+
+test "opening and cancelling board edits does not write the file" {
+    provide { std.sys.MemFs, std.sys.Env.Test, core.former_ids.Installed.Live, core.config.ChatDefault.Live } {
+        std.sys.Fs.make_dir_all("/d")?
+        let original = "{\n  \"boards\": {\"github-copilot-agents\": false}\n}\n"
+        put(FILE, original)?
+        let cancelled = open(FILE)?.values()
+        let _ = cancelled.boards.remove("github-copilot-agents")
+        assert text_of(FILE)? == original
+    }
+}
+
+test "feature choices preserve unknown flags and save transactionally" {
+    provide { std.sys.MemFs, std.sys.Env.Test, core.former_ids.Installed.Live, core.config.ChatDefault.Live } {
+        std.sys.Fs.make_dir_all("/d")?
+        put(FILE, r#"{"features":{"app.pi-chat":false,"board.future.preview":true},"extension":{"keep":7}}"#)?
+        let editor = open(FILE)?
+        assert editor.values().features.get_cloned("board.future.preview") == .Some(true)
+        let edited = editor.values()
+        edited.features.insert("app.pi-chat", true)
+        editor.save(edited)?
+
+        let saved = json(FILE)?
+        let .Some(features) = at(saved, "features") else {
+            assert false
+            return
+        }
+        let .Some(features) = object_from(features) else {
+            assert false
+            return
+        }
+        assert object_get(features, "app.pi-chat") == .Some(std.json.Value.Bool(true))
+        assert object_get(features, "board.future.preview") == .Some(std.json.Value.Bool(true))
+        assert holds(saved, "extension.keep", "7")?
+        assert loaded(FILE).features.get_cloned("board.future.preview") == .Some(true)
+    }
+}
+
+test "cancelling or conflicting feature edits does not write them" {
+    provide { std.sys.MemFs, std.sys.Env.Test, core.former_ids.Installed.Live, core.config.ChatDefault.Live } {
+        std.sys.Fs.make_dir_all("/d")?
+        let original = "{\"features\":{\"app.pi-chat\":false}}\n"
+        put(FILE, original)?
+        let cancelled = open(FILE)?.values()
+        cancelled.features.insert("app.pi-chat", true)
+        assert text_of(FILE)? == original
+
+        let editor = open(FILE)?
+        let edited = editor.values()
+        edited.features.insert("app.pi-chat", true)
+        put(FILE, r#"{"external":true}"#)?
+        assert refused(try editor.save(edited)) == STALE
+        assert same(json(FILE)?, r#"{"external":true}"#)?
+    }
+}
+
+test "malformed feature keys or values refuse settings file" {
+    provide { std.sys.MemFs, std.sys.Env.Test, core.former_ids.Installed.Live, core.config.ChatDefault.Live } {
+        std.sys.Fs.make_dir_all("/d")?
+        let sources: Vec<str> = [r#"{"features":{"not-namespaced":true}}"#, r#"{"features":{"app.pi-chat":"true"}}"#]
+        for text in sources {
+            let file = "/d/${text.len()}.json"
+            put(file, text)?
+            assert (try File.open(file)) is .Err(.Invalid)
+        }
+    }
+}
+
+test "replaces and clears tokens without retaining secret" {
+    provide { std.sys.MemFs, std.sys.Env.Test, core.former_ids.Installed.Live, core.config.ChatDefault.Live } {
+        std.sys.Fs.make_dir_all("/d")?
+        put(FILE, source())?
+        let editor = open(FILE)?
+        let edited = editor.values()
+        edited.github_token = .Replace(core.Secret.new("replacement"))
+        editor.save(edited)?
+        assert holds(json(FILE)?, "github.token", r#""replacement""#)?
+        assert editor.values().github_token is .Keep
+        let cleared = editor.values()
+        cleared.github_token = .Clear
+        editor.save(cleared)?
+        assert at(json(FILE)?, "github.token") == .None
+        assert editor.values().github_token is .Keep
+    }
+}
+
+test "distinguishes missing empty and externally created files" {
+    provide { std.sys.MemFs, std.sys.Env.Test, core.former_ids.Installed.Live, core.config.ChatDefault.Live } {
+        std.sys.Fs.make_dir_all("/d")?
+        let missing = "/d/missing.json"
+        let editor = open(missing)?
+        put(missing, "")?
+        assert refused(try editor.save(values())) == STALE
+        assert (try File.open(missing)) is .Err(.Json)
+        let empty = "/d/empty.json"
+        put(empty, "")?
+        assert (try File.open(empty)) is .Err(.Json)
+    }
+}
+
+test "detects deleted files as stale" {
+    provide { std.sys.MemFs, std.sys.Env.Test, core.former_ids.Installed.Live, core.config.ChatDefault.Live } {
+        std.sys.Fs.make_dir_all("/d")?
+        put(FILE, "{}")?
+        let editor = open(FILE)?
+        std.sys.Fs.remove(FILE)?
+        assert refused(try editor.save(values())) == STALE
+    }
+}
+
+test "invalid edits are safe and leave original bytes" {
+    provide { std.sys.MemFs, std.sys.Env.Test, core.former_ids.Installed.Live, core.config.ChatDefault.Live } {
+        std.sys.Fs.make_dir_all("/d")?
+        put(FILE, source())?
+        let original = text_of(FILE)?
+        let editor = open(FILE)?
+        let invalid = editor.values()
+        invalid.github_token = .Replace(core.Secret.new(""))
+        assert refused(try editor.save(invalid)) == "invalid token: replacement cannot be blank"
+        assert text_of(FILE)? == original
+        let other = editor.values()
+        other.repos = ["not a repo"]
+        assert refused(try editor.save(other)) == "invalid repos: each entry must be owner/name"
+        assert text_of(FILE)? == original
+    }
+}
+
+// The real disk: an in-memory file system has no permissions.
+@target(os: "linux")
+test "new and existing files are private and loadable" {
+    provide { std.sys.Host, core.former_ids.Installed.Live, core.config.ChatDefault.Live } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let existing = dir.join("existing.json")?
+        put(existing, r#"{"github":{"token":"old"}}"#)?
+        set_mode(existing, 0o644)?
+        let existing_editor = open(existing)?
+        existing_editor.save(existing_editor.values())?
+        assert mode_of(existing)? == 0o600
+        assert loaded(existing).github.token == .Some(core.Secret.new("old"))
+        let new_file = dir.join("new.json")?
+        let new_editor = open(new_file)?
+        let new_values = values()
+        new_values.github_token = .Replace(core.Secret.new("new"))
+        new_editor.save(new_values)?
+        assert mode_of(new_file)? == 0o600
+        assert loaded(new_file).github.token == .Some(core.Secret.new("new"))
+    }
+}
+
+test "a save keeps the order of keys as the file has them" {
+    provide { std.sys.MemFs, std.sys.Env.Test, core.former_ids.Installed.Live, core.config.ChatDefault.Live } {
+        std.sys.Fs.make_dir_all("/d")?
+        put(FILE, r#"{"zeta":1,"github":{"x":1,"token":"a"},"repos":[],"alpha":{"b":2,"a":1,"b":3}}"#)?
+        let editor = open(FILE)?
+        editor.save(editor.values())?
+        let saved = text_of(FILE)?
+        let order: Vec<str> = [
+            "\"zeta\"", "\"github\"", "\"x\"", "\"token\"", "\"repos\"", "\"alpha\"", "\"b\": 3", "\"a\": 1",
+            "\"chat\"", "\"boardOrder\"", "\"autoRefresh\"", "\"mcp\"", "\"enabled\"", "\"bind\"", "\"port\"",
+            "\"requireToken\"", "\"groups\"",
+        ]
+        let from: u64 = 0
+        for key in order { from = saved.find_from(key, from)? + 1 }
+        assert saved.ends_with("}\n")
+    }
+}
+
+test "a removed key is replaced by the last one as in Rust" {
+    provide { std.sys.MemFs, std.sys.Env.Test, core.former_ids.Installed.Live, core.config.ChatDefault.Live } {
+        std.sys.Fs.make_dir_all("/d")?
+        put(FILE, r#"{"boards":{"irc":false},"first":1,"last":2}"#)?
+        let editor = open(FILE)?
+        editor.save_board_choices(std.BTreeMap.new<str, bool>())?
+        assert text_of(FILE)? == "{\n  \"last\": 2,\n  \"first\": 1\n}\n"
+    }
+}
+
+test "a lone surrogate is refused and not rewritten" {
+    provide { std.sys.MemFs, std.sys.Env.Test, core.former_ids.Installed.Live, core.config.ChatDefault.Live } {
+        std.sys.Fs.make_dir_all("/d")?
+        put(FILE, r#"{"unknown":"\ud800"}"#)?
+        assert (try File.open(FILE)) is .Err(.Json)
+    }
+}
+
+
+test "a former id moves to the place serde gives it" {
+    provide { std.sys.MemFs, std.sys.Env.Test, core.former_ids.Installed.Live, core.config.ChatDefault.Live } {
+        std.sys.Fs.make_dir_all("/d")?
+        put(FILE, r#"{"boards":{"example-old":false,"b":true,"c":true}}"#)?
+        let renames = std.BTreeMap.new<str, str>()
+        renames.insert("example-old", "example-new")
+        let editor = File.open_with(FILE, renames)?
+        core.former_ids.Installed.install(renames)
+        editor.save_board_order([])?
+        let expected = "{\n  \"boards\": {\n    \"c\": true,\n    \"b\": true,\n    \"example-new\": false\n  },\n  \"boardOrder\": []\n}\n"
+        assert text_of(FILE)? == expected
+    }
+}

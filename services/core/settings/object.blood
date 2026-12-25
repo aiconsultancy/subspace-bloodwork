@@ -1,0 +1,153 @@
+/// A JSON object that keeps the order of its members, with the operations of `serde_json`'s
+/// `preserve_order` map, which the Rust apps build with.
+///
+/// greybeard: a member is found by a linear search. A settings file has few members.
+namespace core.settings
+
+priv struct Object {
+    keys: Vec<str>
+    values: Vec<std.json.Value>
+}
+
+priv fn object_new() -> Object { Object { keys: [], values: [] } }
+
+/// The members of `value` when it is an object. A repeated name keeps its first place and its last
+/// value, at every depth.
+priv fn object_from(value: std.json.Value) -> Option<Object> {
+    let .Object { keys, values } = value else { return .None }
+    let object = object_new()
+    for i in 0..keys.len() { object_put(mut object, keys.get(i).clone(), unrepeated(values.get(i))) }
+    .Some(object)
+}
+
+priv fn unrepeated(value: std.json.Value) -> std.json.Value {
+    match value {
+        .Object { .. } => match object_from(value) {
+            .Some(object) => object_value(object),
+            .None => value.clone(),
+        },
+        .List { items } => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() { out.push(unrepeated(items.get(i))) }
+            std.json.Value.List { items: out.items }
+        },
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } => value.clone(),
+    }
+}
+
+priv fn object_value(object: Object) -> std.json.Value {
+    let keys = object.keys.clone()
+    let values = object.values.clone()
+    std.json.Value.Object { keys: keys.items, values: values.items }
+}
+
+priv fn object_index(object: Object, key: str) -> Option<u64> {
+    for i in 0..object.keys.len() {
+        if object.keys[i] == key { return .Some(i) }
+    }
+    .None
+}
+
+priv fn object_get(object: Object, key: str) -> Option<std.json.Value> {
+    let .Some(i) = object_index(object, key) else { return .None }
+    .Some(object.values[i].clone())
+}
+
+/// Replaces the value in place, or appends a new member.
+priv fn object_put(mut object: Object, key: str, value: std.json.Value) {
+    match object_index(object, key) {
+        .Some(i) => object.values[i] = value.clone(),
+        .None => {
+            object.keys.push(key.clone())
+            object.values.push(value.clone())
+        },
+    }
+}
+
+/// Removes a member. The last member takes its place.
+priv fn object_take(mut object: Object, key: str) -> Option<std.json.Value> {
+    let .Some(i) = object_index(object, key) else { return .None }
+    let last_key = (try object.keys.pop()).ok() ?? return .None
+    let last_value = (try object.values.pop()).ok() ?? return .None
+    if i == object.keys.len() { return .Some(last_value.clone()) }
+    let taken = object.values[i].clone()
+    object.keys[i] = last_key.clone()
+    object.values[i] = last_value.clone()
+    .Some(taken)
+}
+
+/// The object member `key`, empty when it is absent or something else.
+priv fn section_of(object: Object, key: str) -> Object {
+    let .Some(value) = object_get(object, key) else { return object_new() }
+    object_from(value) ?? object_new()
+}
+
+priv fn file_text(object: Object) -> str {
+    "${std.json.encode_pretty(object_value(object))}\n"
+}
+
+/// `value` with the members of every object in name order, to compare two documents.
+priv fn in_name_order(value: std.json.Value) -> std.json.Value {
+    match value {
+        .Object { keys, values } => {
+            let sorted = std.BTreeMap.new<str, std.json.Value>()
+            for i in 0..keys.len() { sorted.insert(keys.get(i).clone(), in_name_order(values.get(i))) }
+            core.config.value_of(sorted)
+        },
+        .List { items } => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() { out.push(in_name_order(items.get(i))) }
+            std.json.Value.List { items: out.items }
+        },
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } => value.clone(),
+    }
+}
+
+/// The object in the text of a settings file. A lone surrogate escape is refused, as a save would
+/// otherwise write another character in its place.
+priv fn parse_object(text: str) -> Object fails { Error } {
+    if core.internal.has_lone_surrogate(text) { fail .Json }
+    let value = try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => fail .Json }
+    let .Some(object) = object_from(value) else { fail .Invalid }
+    object
+}
+
+/// [[core.former_ids.rename_config]] on an ordered object: a renamed member leaves its place to the
+/// last one and is appended under its new name, as in Rust.
+priv fn rename_in_order(root: Object, renames: std.BTreeMap<str, str>) -> Object {
+    let before = object_value(root)
+    let sorted = core.config.object_of(before) ?? std.BTreeMap.new<str, std.json.Value>()
+    if !core.former_ids.rename_config(mut sorted, renames) { return root.clone() }
+    object_from(reordered(before, core.config.value_of(sorted), renames)) ?? object_new()
+}
+
+priv fn reordered(before: std.json.Value, after: std.json.Value, renames: std.BTreeMap<str, str>) -> std.json.Value {
+    let .Some(old) = object_from(before) else { return after.clone() }
+    let .Some(new) = object_from(after) else { return after.clone() }
+    let out = old.clone()
+    for key in old.keys {
+        match object_get(new, key) {
+            .Some(value) => object_put(mut out, key, reordered(object_get(out, key) ?? value.clone(), value, renames)),
+            .None => {
+                let _ = object_take(mut out, key)
+                let to = renamed_key(key, renames)
+                if to is .Some(to) && object_get(out, to) is .None {
+                    if object_get(new, to) is .Some(value) { object_put(mut out, to, value) }
+                }
+            },
+        }
+    }
+    for i in 0..new.keys.len() {
+        if object_get(out, new.keys[i]) is .None { object_put(mut out, new.keys[i], new.values[i]) }
+    }
+    object_value(out)
+}
+
+/// The name `key` moves to: a whole former id, or `board.<former id>.<feature>`.
+priv fn renamed_key(key: str, renames: std.BTreeMap<str, str>) -> Option<str> {
+    if renames.get_cloned(core.text.trim(key).clone()) is .Some(to) { return .Some(to.clone()) }
+    let unprefixed = std.text.strip_prefix(key, "board.") ?? return .None
+    let parts = std.text.split_once(unprefixed, ".") ?? return .None
+    let .Some(to) = renames.get_cloned(parts.before.clone()) else { return .None }
+    .Some("board.$to.${parts.after}")
+}

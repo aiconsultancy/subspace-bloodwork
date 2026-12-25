@@ -190,7 +190,7 @@ test "the state s own namespaces are names no former id may be" {
 }
 
 priv fn write(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    std.sys.Fs.make_dir_all(std.path.join(path, ".."))?
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
     std.sys.write_text(path, text)?
 }
 
@@ -280,5 +280,56 @@ test "nothing is mapped before former ids are installed" {
         let (config, _) = core.config.parse(r#"{"boards":{"example-old":false}}"#, "config.json")
         assert config.board_enabled("example-new")
         assert !config.board_enabled("example-old")
+    }
+}
+
+test "settings open and save under the space s id only" {
+    provide { std.sys.MemFs, std.sys.Env.Test, core.config.ChatDefault.Live, Installed.Live } {
+        let text = r#"{"boards":{"example-old":false},"mcp":{"groups":{"example-old":false}},
+        "commands":{"aliases":{"example-old":["example-short"]}}}"#
+        write("/d/config.json", text)?
+        let settings = core.settings.File.open_with("/d/config.json", example())?
+        assert std.sys.Fs.read_text("/d/config.json")? == text
+        assert settings.values().boards.get_cloned("example-new") == .Some(false)
+        assert !settings.values().mcp.group_enabled("example-new")
+
+        settings.save(settings.values())?
+        let saved = object(std.sys.Fs.read_text("/d/config.json")?)?
+        assert saved.get_cloned("boards") == .Some(json(r#"{"example-new": false}"#)?)
+        let .Some(mcp) = saved.get_cloned("mcp") else {
+            assert false
+            return
+        }
+        let groups = (core.config.object_of(mcp) ?? std.BTreeMap.new<str, std.json.Value>()).get_cloned("groups")
+        assert groups == .Some(json(r#"{"example-new": false}"#)?)
+        assert saved.get_cloned("commands") == .Some(json(r#"{"aliases": {"example-new": ["example-short"]}}"#)?)
+    }
+}
+
+test "a space s file that appears while settings is open makes the save stale" {
+    provide { std.sys.MemFs, std.sys.Env.Test, core.config.ChatDefault.Live, Installed.Live } {
+        let file = "/d/config.json"
+        let former = "/d/example-old/config.json"
+        let own = "/d/example-new/config.json"
+        write(file, "{}")?
+        write(former, r#"{"kept":1}"#)?
+        let settings = core.settings.File.open_with(file, example())?
+        let opened = settings.open_board_file("example-new")?
+        assert sorted(opened) == json(r#"{"kept":1}"#)?
+
+        write(own, "{}")?
+        let values = settings.values()
+        values.board_files.insert("example-new", json(r#"{"kept": 2}"#)?)
+        let stale = match try settings.save(values) {
+            .Ok(_) => false,
+            .Err(error) => match error {
+                .BoardFile { error, .. } => error.view() is .Stale,
+                .Io { .. } | .Json | .Invalid | .Validation { .. } | .Stale => false,
+            },
+        }
+        assert stale
+        assert std.sys.Fs.read_text(former)? == r#"{"kept":1}"#
+        assert std.sys.Fs.read_text(own)? == "{}"
+        assert std.sys.Fs.read_text(file)? == "{}"
     }
 }

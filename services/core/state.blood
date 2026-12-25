@@ -139,10 +139,10 @@ priv fn parse_state(bytes: [u8]) -> Option<State> {
     while true {
         let .Ok(next) = try cursor.next_field() else { return .None }
         let .Some(field) = next else { break }
-        if has_lone_surrogate(field.key_raw) { return .None }
+        if core.internal.has_lone_surrogate(field.key_raw) { return .None }
         let .Ok(key) = try std.json.key_str(field.key_raw) else { return .None }
         let .Ok(raw) = try field.value.raw() else { return .None }
-        let text: Option<str> = if raw[0] == '"' && !has_lone_surrogate(raw) {
+        let text: Option<str> = if raw[0] == '"' && !core.internal.has_lone_surrogate(raw) {
             (try field.value.as_str()).ok()
         } else {
             .None
@@ -157,22 +157,6 @@ priv fn parse_state(bytes: [u8]) -> Option<State> {
         }
     }
     .Some(state)
-}
-
-/// Whether the JSON text `raw` escapes half of a surrogate pair, which no `str` can hold.
-priv fn has_lone_surrogate(raw: [u8]) -> bool {
-    loop (i: u64 = 0) {
-        if i >= raw.len() { break false }
-        if raw[i] != '\\' { continue(i + 1) }
-        if i + 1 >= raw.len() || raw[i + 1] != 'u' { continue(i + 2) }
-        let unit = std.json.decode_hex4(raw, i + 2) ?? return false
-        if unit >= 0xDC00 && unit <= 0xDFFF { break true }
-        if unit < 0xD800 || unit > 0xDBFF { continue(i + 6) }
-        if i + 7 >= raw.len() || raw[i + 6] != '\\' || raw[i + 7] != 'u' { break true }
-        let low = std.json.decode_hex4(raw, i + 8) ?? return false
-        if low < 0xDC00 || low > 0xDFFF { break true }
-        continue(i + 12)
-    }
 }
 
 /// Moves the keys and values saved under a former Space id in `renames` to the Space's id. A key the

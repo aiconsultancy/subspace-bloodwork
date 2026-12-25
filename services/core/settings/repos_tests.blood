@@ -1,0 +1,65 @@
+namespace core.settings
+
+test "an explicitly empty favourites list is already saved" {
+    provide { std.sys.MemFs, std.sys.Env.Test, core.former_ids.Installed.Live, core.config.ChatDefault.Live } {
+        std.sys.Fs.make_dir_all("/d")?
+        put(FILE, "{}")?
+        let settings = open(FILE)?
+        assert !settings.has_saved_repos()
+        settings.update_repos([])?
+        assert open(FILE)?.has_saved_repos()
+    }
+}
+
+test "favourites save alone and keep every other value" {
+    provide { std.sys.MemFs, std.sys.Env.Test, core.former_ids.Installed.Live, core.config.ChatDefault.Live } {
+        std.sys.Fs.make_dir_all("/d")?
+        put(FILE, r#"{"repos":["acme/web"],"github":{"token":"gh"},"unknown":{"keep":7}}"#)?
+        let file = open(FILE)?
+        file.update_repos(["acme/web", "acme/api", "ACME/API"])?
+        let saved = json(FILE)?
+        assert holds(saved, "repos", r#"["acme/web", "acme/api"]"#)?
+        assert holds(saved, "github.token", r#""gh""#)?
+        assert holds(saved, "unknown.keep", "7")?
+        // Nothing else is written.
+        assert at(saved, "mcp") == .None
+        let expected: Vec<str> = ["acme/web", "acme/api"]
+        assert file.values().repos == expected
+        file.update_repos([])?
+        assert holds(json(FILE)?, "repos", "[]")?
+        assert loaded(FILE).github.token == .Some(core.Secret.new("gh"))
+    }
+}
+
+// The real disk: an in-memory file system has no permissions.
+@target(os: "linux")
+test "a new or shared file becomes owner only" {
+    provide { std.sys.Host, core.former_ids.Installed.Live, core.config.ChatDefault.Live } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let cases: Vec<bool> = [false, true]
+        for existing in cases {
+            let path = dir.join("${existing}.json")?
+            if existing {
+                put(path, "{}")?
+                set_mode(path, 0o644)?
+            }
+            let file = open(path)?
+            file.update_repos(["acme/web"])?
+            assert mode_of(path)? == 0o600
+        }
+    }
+}
+
+test "invalid names and stale files write nothing" {
+    provide { std.sys.MemFs, std.sys.Env.Test, core.former_ids.Installed.Live, core.config.ChatDefault.Live } {
+        std.sys.Fs.make_dir_all("/d")?
+        put(FILE, r#"{"repos":["acme/web"]}"#)?
+        let file = open(FILE)?
+        assert (try file.update_repos(["not a repo"])) is .Err(.Validation { field: "repos", .. })
+        put(FILE, r#"{"external":true}"#)?
+        assert refused(try file.update_repos(["acme/api"])) == STALE
+        assert same(json(FILE)?, r#"{"external":true}"#)?
+    }
+}
+

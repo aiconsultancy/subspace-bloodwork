@@ -1,0 +1,37 @@
+/// Checked immediate edits of the favourite repositories (`repos`), the one list GitHub, Copilot
+/// Agents, Actions and the agent tools share.
+namespace core.settings
+
+/// An explicitly saved empty list is a choice, just like a populated one.
+pub fn File.has_saved_repos(f: File) -> bool {
+    object_get(f.root, "repos") is .Some(_)
+}
+
+/// Immediately writes `repos` as the saved list, in order. Every other value and unknown key in the
+/// file is kept, and the file stays owner-only. A file changed since it was opened is refused as
+/// stale.
+pub fn File.update_repos(mut f: File, repos: Vec<str>)
+    needs { std.sys.Fs, std.sys.Env, core.former_ids.Installed, core.config.ChatDefault } fails { Error } {
+    validate_repos(repos)?
+    check_current(f)?
+    let root = f.root.clone()
+    object_put(mut root, "repos", repo_values(repos))
+    write_root(mut f, root)?
+}
+
+/// Each entry must be `owner/name`.
+priv fn validate_repos(repos: Vec<str>) fails { Error } {
+    if repos.any({ repo => !core.config.is_repo(repo) }) {
+        fail .Validation { field: "repos", reason: "each entry must be owner/name" }
+    }
+}
+
+/// The saved JSON array, each name once without regard to case.
+priv fn repo_values(repos: Vec<str>) -> std.json.Value {
+    let unique: Vec<str> = []
+    for repo in repos {
+        if !unique.any({ known => std.text.eq_ignore_ascii_case(known, repo) }) { unique.push(repo.clone()) }
+    }
+    let items: Vec<std.json.Value> = [std.json.Value.Str(repo.clone()) for repo in unique]
+    std.json.Value.List { items: items.items }
+}
