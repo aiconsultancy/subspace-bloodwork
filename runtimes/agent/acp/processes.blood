@@ -27,7 +27,7 @@ pub enum ExitReason {
 pub fn ExitReason.message(reason: ExitReason, agent: str) -> str {
     match reason {
         .Ended { diagnostics } => if diagnostics.is_empty() {
-            "$agent exited unexpectedly. Restart Subspace to reconnect."
+            "$agent exited unexpectedly. Reconnect to start it again."
         } else {
             "$agent exited unexpectedly: $diagnostics"
         },

@@ -116,8 +116,10 @@ pub fn Line.attend<M>(line: Line, mut p: Panel, scene: ui.Scene<M>) -> Vec<Msg> 
     let (events, stopped) = line.slot.with { mut s =>
         let has_stopped = match s.handle {
             .Some(h) => {
+                // Asked first: an engine that stops after this has its last events, with the reason, in a later turn.
+                let is_stopped = h.is_stopped()
                 if s.waiting.is_empty() { s.waiting = h.take_events() }
-                h.is_stopped()
+                is_stopped
             }
             .None => false
         }

@@ -710,6 +710,8 @@ priv fn endings(seen: [Event]) -> Vec<str> {
         match event {
             .Chat { event: .Error { .. }, .. } => out.push("error"),
             .Chat { event: .Ended, .. } => out.push("ended"),
+            .Chat { event: .Replacing, .. } => out.push("replacing"),
+            .Chat { event: .Ready { .. }, .. } => out.push("ready"),
             .Chat { event: .TurnDone, .. } => out.push("done"),
             _ => (),
         }
@@ -724,7 +726,8 @@ test "a chat whose agent ended is reported as ended" {
         let engine = start_engine("", events)?
         let _ = events.take()
         engine.receive(.Exited { process: FakeAgents.first(), reason: .Ended { diagnostics: "out of ink" } }, events)
-        assert endings(events.take().view_of()) == ["error", "ended", "done"]
+        let seen = events.take()
+        assert endings(seen.view_of()) == ["error", "ended", "done"]
         assert engine.chats.is_empty()
         // As the event says, the chat takes no message until it is opened again.
         say(mut engine, "Hello", events)
@@ -741,7 +744,7 @@ test "a chat whose agent ended is reported as ended" {
         stop_waiting(mut engine, events)
         expire_stop(mut engine, events)
         settle(mut engine, events)
-        assert endings(events.take().view_of()) == ["done"]
+        assert endings(events.take().view_of()) == ["ready", "done", "replacing", "ready"]
         assert engine.chats.len() == 1
     }
     provide { FakeHost, agent_tools.ChatToolServer.None } {
@@ -751,6 +754,38 @@ test "a chat whose agent ended is reported as ended" {
         let _ = start_engine("", events)?
         assert endings(events.take().view_of()) == ["error", "ended", "done"]
     }
+}
+
+test "an agent that Stop could not replace is replaced for the next message" {
+    provide { FakeHost, agent_tools.ChatToolServer.None } {
+        let events = EventQueue.new()
+        defer events.close()
+        FakeAgents.script(FakeScript { on_cancel: .Ignore })
+        let engine = start_engine("", events)?
+        stop_waiting(mut engine, events)
+        let _ = events.take()
+        FakeAgents.script(FakeScript { start_fails: true })
+        expire_stop(mut engine, events)
+        assert endings(events.take().view_of()) == ["done", "error"]
+        FakeAgents.script(FakeScript {})
+        say(mut engine, "Again", events)
+        assert endings(events.take().view_of()) == ["replacing", "ready", "done"]
+    }
+    // An agent that stops in time stays.
+    provide { FakeHost, agent_tools.ChatToolServer.None } {
+        let events = EventQueue.new()
+        defer events.close()
+        let engine = start_engine("", events)?
+        let _ = events.take()
+        say(mut engine, "Wait for it", events)
+        send(mut engine, in_first(.Abort), events)
+        assert endings(events.take().view_of()) == ["done"]
+    }
+}
+
+test "an agent that ended without a word can be started again without a restart of the app" {
+    let ended: ExitReason = .Ended { diagnostics: "" }
+    assert ended.message("OpenCode") == "OpenCode exited unexpectedly. Reconnect to start it again."
 }
 
 test "a permission request with credential like text is refused without a card" {

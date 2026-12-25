@@ -4,8 +4,32 @@ namespace chat
 /// A row that the engine has not confirmed yet starts with this id.
 priv const STREAM: str = "stream-"
 
+/// The row of a request whose call the agent did not announce starts with this id.
+priv const ASKED: str = "asked-"
+
+/// The title that the engine gives a call without one (`Transcript.add_tool` in `runtimes/agent`).
+priv const UNTITLED: str = "Tool"
+
 /// Whether a row still arrives.
 pub fn is_streaming(id: str) -> bool { id.starts_with(STREAM) }
+
+/// What became of the request for a call.
+@derive(Copy, Eq, Show)
+pub enum Answer {
+    Waiting
+    Allowed
+    Denied
+    /// The request ended before an answer.
+    Unanswered
+}
+
+/// The request for a call, as the person saw it. The row of the call keeps it: the engine cuts the arguments of a row.
+@derive(Eq)
+pub struct Asked {
+    pub request_id: str
+    pub pieces: Vec<Piece>
+    pub answer: Answer
+}
 
 /// One row. Text that arrives is added in place, so a long message is not copied for each piece.
 @derive(Eq)
@@ -17,12 +41,23 @@ pub struct Row {
     pub text: Reply
     /// The call, when `kind` is `Tool`.
     pub call: Option<agent.ToolCall> = .None
+    /// The first title of the call. Agents start with the name of the tool, such as `read`, and later change the title
+    /// to a path or a command.
+    pub tool: str = ""
+    pub asked: Option<Asked> = .None
+    /// Whether the call ran when the person pressed Stop.
+    pub was_stopped: bool = false
+    /// Whether the call still ran when the turn ended. The engine passes on nothing that comes after a turn.
+    pub was_left: bool = false
 }
 
 pub fn Row.new(id: str, entry: agent.Entry) -> Row {
     let row = Row { id: id.clone(), key: id.clone(), kind: entry.kind(), text: Reply.new() }
     match entry {
-        .Tool { call } => row.call = .Some(call.clone())
+        .Tool { call } => {
+            row.tool = if call.title == UNTITLED { "" } else { call.title.clone() }
+            row.call = .Some(call.clone())
+        }
         _ => row.push(entry.text())
     }
     row
@@ -31,6 +66,44 @@ pub fn Row.new(id: str, entry: agent.Entry) -> Row {
 /// Reasoning shows as it is; the other texts are Markdown.
 priv fn Row.push(mut row: Row, more: str) {
     if row.kind is .Thinking { row.text.source.push(more) } else { row.text.append(more) }
+}
+
+/// A row for a request whose call the agent did not announce, as OpenCode does for its subagents. Without it, nothing
+/// would show later what the person allowed.
+pub fn asked_row(request: agent.ApprovalRequest, asked: Asked) -> Row {
+    let title = std.text.join(std.text.lines(asked_title(request)), " ")
+    let call = agent.ToolCall { call_id: (request.call_id ?? "").clone(), title, detail: "", status: .Done, result: "The agent reported no result here." }
+    let row = Row.new("$ASKED${request.request_id}", .Tool { call })
+    row.tool = ""
+    row.asked = .Some(asked.clone())
+    row
+}
+
+/// Keeps what only the panel knows of the call that `old` shows.
+priv fn Row.keep(mut row: Row, old: Row) {
+    let .Some(call) = row.call.clone() else { return }
+    let .Some(known) = old.call else { return }
+    if call.title == UNTITLED { row.call = .Some(agent.ToolCall { title: known.title.clone(), ..call }) }
+    if old.tool != "" { row.tool = old.tool.clone() }
+    row.asked = old.asked.clone()
+    row.was_stopped = old.was_stopped
+}
+
+/// The rows of a conversation that the agent read again. Nothing runs in it any more.
+pub fn restored_rows(entries: Vec<agent.TranscriptEntry>, old: Vec<Row>) -> Vec<Row> {
+    let rows = [Row.new(entry.id, entry.entry) for entry in entries]
+    for row in mut rows { if old.find({ known => known.id == row.id }) is .Some(known) { row.keep(known) } }
+    abort_calls(mut rows)
+    rows
+}
+
+/// The row of the call with this id that runs now. An older row can have the same one.
+pub fn running_call(rows: Vec<Row>, call_id: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..rows.len() {
+        if rows[i].call is .Some(call) && call.call_id == call_id && call.status is .Running { found = .Some(i) }
+    }
+    found
 }
 
 /// A complete row takes the place of the streamed row of its kind, and then of the row with its id. The id of a tool
@@ -45,9 +118,13 @@ pub fn upsert(mut rows: Vec<Row>, row: agent.TranscriptEntry) {
     }
     let next = Row.new(row.id, row.entry)
     rows.retain { known => !(is_streaming(known.id) && known.kind == next.kind) }
-    let at = rows.find_index { known => known.id == next.id }
+    // An agent can announce a call after its request.
+    let at = rows.find_index { known => known.id == next.id || known.id.starts_with(ASKED) && known.call is .Some(old) && next.call is .Some(call) && old.call_id == call.call_id }
     match at {
-        .Some(i) => rows[i] = next
+        .Some(i) => {
+            next.keep(rows[i])
+            rows[i] = next
+        }
         .None => rows.push(next)
     }
 }
@@ -92,6 +169,35 @@ pub fn Row.finished_parts(row: Row) -> u64 { if row.kind is .Assistant { row.tex
 pub fn tool_label(call: agent.ToolCall) -> str {
     let title = core.text.trim(call.title)
     if call.status is .Aborted { "$title (did not finish)" } else { title.clone() }
+}
+
+/// The arguments to show beside the title, unless one of them is the title. `ToolCall.shown_detail` also hides arguments
+/// that only contain the word of the title, as `edited` contains `edit`.
+pub fn row_detail(call: agent.ToolCall) -> str {
+    let detail = core.text.trim(call.detail)
+    let value = "=${core.text.trim(call.title)}"
+    if "=$detail" == value || detail.ends_with(value) || detail.contains("$value ") { "" } else { detail.clone() }
+}
+
+/// The state of a row in a few words, and whether it is a failure. An agent reports a call that was denied or stopped as
+/// failed.
+pub fn Row.state(row: Row) -> (str, bool) {
+    let .Some(call) = row.call else { return ("", false) }
+    let answer: Option<Answer> = match row.asked { .Some(asked) => .Some(asked.answer), .None => .None }
+    if row.id.starts_with(ASKED) { return (match answer { .Some(.Allowed) => "Allowed", .Some(.Denied) => "Denied", .Some(.Waiting) => "Waiting", _ => "Refused" }, false) }
+    match call.status {
+        .Done => match answer {
+            .Some(.Waiting | .Denied | .Unanswered) => ("Done without your permission", true)
+            _ => (tool_state(.Done), false)
+        }
+        .Failed => match answer {
+            .Some(.Denied) => ("Denied", false)
+            .Some(.Waiting | .Unanswered) => ("Refused", false)
+            _ => if row.was_stopped { (tool_state(.Aborted), false) } else { (tool_state(.Failed), true) }
+        }
+        .Running => (if row.was_left { "No result here" } else { tool_state(.Running) }, false)
+        .Aborted => (tool_state(.Aborted), false)
+    }
 }
 
 /// The state of a tool call in one word, beside its title.

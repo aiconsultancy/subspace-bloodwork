@@ -29,6 +29,8 @@ pub enum Run {
 @derive(Eq, Show)
 pub struct Card {
     pub request: agent.ApprovalRequest
+    /// The title with which the agent started the call. Empty when the agent did not announce the call.
+    pub tool: str = ""
     /// All text of the request, ready to draw.
     pub pieces: Vec<Piece>
     /// Whether the card was the visible one for [[ARM_MS]].
@@ -39,7 +41,10 @@ pub struct Card {
     pub standing_armed: bool = false
 }
 
-pub fn Card.new(request: agent.ApprovalRequest) -> Card { Card { request: request.clone(), pieces: request_pieces(request) } }
+/// `tool` is the first title of the call, or empty when there is no such call.
+pub fn Card.new(request: agent.ApprovalRequest, tool: str) -> Card {
+    Card { request: request.clone(), tool: tool.clone(), pieces: request_pieces(request, tool) }
+}
 
 /// Whether the person can give the answer `option` now. A no is always possible.
 pub fn Card.can_choose(card: Card, option: u64) -> bool {
@@ -60,6 +65,8 @@ pub fn Card.notices(card: Card) -> Vec<(str, bool)> {
     if r.is_complete && r.parts.is_empty() {
         out.push((if r.call_id is .Some(_) { "The agent sent only this title, and no details of what it will do." } else { "The request has only this text, and no details." }, true))
     }
+    // The engine does not pass the kind of a call on, so a read and a delete of one file look the same without this.
+    if r.is_complete && r.call_id is .Some(_) && card.tool == "" { out.push(("It is not known here which tool this is. It can read, change or delete.", true)) }
     if r.is_complete && !r.can_allow_once() { out.push(("The agent offers no approval for this one time.", false)) }
     out
 }
@@ -121,9 +128,12 @@ pub struct Panel {
     pub queued: Option<str> = .None
     /// The message that the engine took and did not show in the chat yet. It can still refuse it.
     pub unconfirmed: Option<str> = .None
-    /// Whether the person stopped the last turn. The engine may then replace the agent, and says so only when the new
-    /// one is ready.
-    pub was_stopped: bool = false
+    /// Whether the engine starts another agent for this chat, because the old one did not stop.
+    pub restarting: bool = false
+    /// The session of the chat, once it is ready.
+    pub session: Option<str> = .None
+    /// The session that the engine dropped because its agent ended. Reconnect opens it again.
+    pub dropped: Option<str> = .None
     /// What went wrong, until the next turn.
     pub error: Option<str> = .None
     /// The last notice of the engine.
@@ -199,9 +209,8 @@ pub fn update(mut p: Panel, move msg: Msg, mut out: dashboard.Outbox<Msg>) {
             p.error = .None
             p.cards = []
             abort_calls(mut p.rows)
-            p.connected = false
             p.run = .Starting
-            p.connect()
+            p.start_again()
         }
         .Delivered { command, error } => p.delivered(command, error)
         .Events { events } => for event in events { p.receive(event, mut out) }
@@ -209,6 +218,17 @@ pub fn update(mut p: Panel, move msg: Msg, mut out: dashboard.Outbox<Msg>) {
         .Looked => {}
     }
     p.present(mut out)
+}
+
+/// The engine forgets the tab of an agent that ended, but goes on. A session that does not open is not tried a second
+/// time, so the next Reconnect starts a new chat.
+priv fn Panel.start_again(mut p: Panel) {
+    if std.mem.replace(mut p.dropped, .None) is .Some(session) {
+        p.requests.push(.Send { command: .OpenChat { chat: p.chat, session: .Some(session), preferences: .None } })
+        return
+    }
+    p.connected = false
+    p.connect()
 }
 
 /// The card on screen, when it has this id. No other card takes an answer.
@@ -249,7 +269,7 @@ priv fn Panel.stop(mut p: Panel) {
         p.rows.retain { row => row.id != WAITING_ROW }
     }
     if p.is_busy() {
-        p.was_stopped = true
+        for row in mut p.rows { if row.call is .Some(call) && call.status is .Running { row.was_stopped = true } }
         p.ask(.Abort)
     }
 }
@@ -259,6 +279,7 @@ priv fn Panel.stop(mut p: Panel) {
 priv fn Panel.delivered(mut p: Panel, command: agent.Command, error: Option<str>) {
     if error is .Some(message) {
         p.error = .Some(message.clone())
+        if command is .OpenChat { .. } { p.disconnect() }
         return
     }
     match command {
@@ -267,15 +288,34 @@ priv fn Panel.delivered(mut p: Panel, command: agent.Command, error: Option<str>
             p.unconfirmed = .Some(text.clone())
             p.error = .None
             p.notice = ""
-            p.was_stopped = false
             p.run = .Running
         }
-        .Approve { request_id, .. } => p.cards.retain { card => card.request.request_id != request_id }
+        // The end of a turn refuses too, after it took the cards away.
+        .Approve { request_id, .. } => if p.visible(request_id) is .Some(_) { p.close(request_id, .Denied) }
         .Choose { request_id, option } => {
-            if p.visible(request_id) is .Some(card) && card.request.options[option].kind.allows() { p.allowed.push(request_id.clone()) }
-            p.cards.retain { card => card.request.request_id != request_id }
+            let allows = p.visible(request_id) is .Some(card) && card.request.options[option].kind.allows()
+            if allows { p.allowed.push(request_id.clone()) }
+            p.close(request_id, if allows { .Allowed } else { .Denied })
         }
         _ => {}
+    }
+}
+
+/// Shows a request on a card, and in the row of its call. The row keeps it after the card is gone.
+priv fn Panel.open(mut p: Panel, request: agent.ApprovalRequest) {
+    if p.cards.any({ card => card.request.request_id == request.request_id }) { return }
+    let at: Option<u64> = match request.call_id { .Some(call_id) => running_call(p.rows, call_id), .None => .None }
+    let card = Card.new(request, match at { .Some(i) => p.rows[i].tool.clone(), .None => "" })
+    let asked = Asked { request_id: request.request_id.clone(), pieces: card.pieces.clone(), answer: .Waiting }
+    match at { .Some(i) => p.rows[i].asked = .Some(asked), .None => p.rows.push(asked_row(request, asked)) }
+    p.cards.push(card)
+}
+
+/// Takes the card away, and notes the answer in the row of its call.
+priv fn Panel.close(mut p: Panel, request_id: str, answer: Answer) {
+    p.cards.retain { card => card.request.request_id != request_id }
+    for row in mut p.rows {
+        if row.asked is .Some(asked) && asked.request_id == request_id { row.asked = .Some(Asked { answer, ..asked.clone() }) }
     }
 }
 
@@ -295,13 +335,17 @@ priv fn Panel.receive(mut p: Panel, event: agent.Event, mut out: dashboard.Outbo
 
 priv fn Panel.receive_chat(mut p: Panel, event: agent.ChatEvent, mut out: dashboard.Outbox<Msg>) {
     match event {
-        .Ready { .. } => {
+        .Ready { session_id } => {
             if !p.is_busy() { p.run = .Idle }
-            p.was_stopped = false
+            p.restarting = false
+            p.session = .Some(session_id.clone())
+            // The engine writes the open chats to its file for this command, and not when a saved chat is open again. Without
+            // it, a start in which nobody sends a message loses the chat.
+            p.requests.push(.Send { command: .Activate { chat: p.chat } })
             p.rows.retain { row => row.id != WAITING_ROW }
             if std.mem.replace(mut p.queued, .None) is .Some(text) { p.ask(.Send { text: text.clone(), context: [], images: [] }) }
         }
-        .History { entries } => p.rows = [Row.new(row.id, row.entry) for row in entries]
+        .History { entries } => p.rows = restored_rows(entries, p.rows)
         .Entry { entry } => {
             if entry.entry is .User { .. } { p.unconfirmed = .None }
             upsert(mut p.rows, entry)
@@ -311,12 +355,21 @@ priv fn Panel.receive_chat(mut p: Panel, event: agent.ChatEvent, mut out: dashbo
             append(mut p.rows, kind, text)
         }
         .TurnDone => p.end()
-        .Error { message } => p.error = .Some(message.clone())
+        .Error { message } => {
+            p.error = .Some(message.clone())
+            p.restarting = false
+            // A chat that cannot open gets no other event when its agent did not even start.
+            if p.run is .Starting { p.disconnect() }
+        }
         .Title { title } => p.title = title.clone()
-        .Approval { request } => if !p.cards.any({ card => card.request.request_id == request.request_id }) { p.cards.push(.new(request)) }
+        .Approval { request } => p.open(request)
         .ApprovalClosed { request_id, reason } => p.close_card(request_id, reason)
         // The error with the reason came before it.
-        .Ended => p.disconnect()
+        .Ended => {
+            p.dropped = std.mem.replace(mut p.session, .None)
+            p.disconnect()
+        }
+        .Replacing => p.restarting = true
         .AttachmentsAccepted { .. } | .SelectedModel { .. } | .ModelConfirmed { .. } | .Usage { .. } => {}
     }
 }
@@ -325,7 +378,7 @@ priv fn Panel.receive_chat(mut p: Panel, event: agent.ChatEvent, mut out: dashbo
 priv fn Panel.close_card(mut p: Panel, id: str, reason: agent.ApprovalEnd) {
     let is_late = p.allowed.contains(id)
     if !is_late && !p.cards.any({ card => card.request.request_id == id }) { return }
-    p.cards.retain { card => card.request.request_id != id }
+    p.close(id, .Unanswered)
     let text = if is_late { "Your approval came too late, so the request was refused." } else {
         match reason {
             .Expired => "Nobody answered a request for five minutes, so it was refused."
@@ -337,9 +390,15 @@ priv fn Panel.close_card(mut p: Panel, id: str, reason: agent.ApprovalEnd) {
 
 priv fn Panel.still_answering(p: Panel) -> str { "${p.engine} is still answering. Wait for it, or press Stop." }
 
-/// The turn ended, and its open requests with it.
+/// The turn ended, and its open requests with it. The engine keeps a request that the agent still has, so it must hear
+/// that nobody sees it any more.
 priv fn Panel.end(mut p: Panel) {
-    p.cards = []
+    let open: Vec<str> = [card.request.request_id.clone() for card in p.cards]
+    for id in open {
+        p.requests.push(.Send { command: .Approve { request_id: id.clone(), allow: false } })
+        p.close_card(id, .Withdrawn)
+    }
+    for row in mut p.rows { if row.call is .Some(call) && call.status is .Running { row.was_left = true } }
     p.allowed = []
     if p.error == .Some(p.still_answering()) { p.error = .None }
     p.take_back()
@@ -354,8 +413,10 @@ priv fn Panel.take_back(mut p: Panel) {
 
 /// The engine stopped: a running turn ends with its requests, and nothing is allowed.
 priv fn Panel.disconnect(mut p: Panel) {
-    p.cards = []
+    let open: Vec<str> = [card.request.request_id.clone() for card in p.cards]
+    for id in open { p.close(id, .Unanswered) }
     p.run = .Disconnected
+    p.restarting = false
     p.take_back()
     close_streams(mut p.rows)
     abort_calls(mut p.rows)

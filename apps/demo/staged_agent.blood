@@ -64,9 +64,8 @@ priv fn StagedAgent.answer(mut s: StagedAgent, text: str) {
     // The last word chooses the request, so that the messages of a capture are sentences.
     let words: Vec<str> = text.split(" ")
     let word = if text.starts_with("Write") { "write" } else { words[words.len() - 1].clone() }
-    if staged_request(word) is .Some(request) {
-        let title = request.summary["ACP agent asks to ".len()..].clone()
-        s.entry(THINKING, "tool", call(title, "", .Running, ""))
+    if ask_for(word) is .Some(ask) && staged_request(word) is .Some(request) {
+        s.entry(THINKING, "tool", call(ask.tool, "", .Running, ""))
         s.say(1, .Approval { request })
         return
     }
@@ -88,7 +87,7 @@ priv fn StagedAgent.answer(mut s: StagedAgent, text: str) {
 priv fn StagedAgent.settle_call(mut s: StagedAgent, allow: bool) {
     let (status, result, said) = if allow { (agent.ToolStatus.Done, "Edited notes.md", "Done: you allowed it. The script changed nothing.") }
         else { (agent.ToolStatus.Failed, "The person denied it.", "I did not do it, because you denied it.") }
-    s.entry(4, "tool", call("Write notes.md", "", status, result))
+    s.entry(4, "tool", call("write", "path=notes.md", status, result))
     s.entry(6, "reply", .Assistant { text: said })
     s.say(1, .TurnDone)
 }

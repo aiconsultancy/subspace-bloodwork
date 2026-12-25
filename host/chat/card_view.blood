@@ -3,6 +3,8 @@ namespace chat
 
 /// The space above and below the text of a request.
 priv const REQUEST_PAD: f32 = 8.0
+/// The height of one line of a request.
+priv const LINE_H: f32 = 16.0
 /// The room for the names of arguments.
 priv const NAME_W: f32 = 190.0
 /// How far each level moves its names to the right. The values stay in one column.
@@ -13,7 +15,7 @@ priv const ANSWER_W: f32 = 120.0
 priv const DEEP: u64 = 8
 
 /// How many parts the pieces of a request draw as. See [[Sight]].
-priv fn card_parts(card: Card) -> u64 { (card.pieces.len() + CARD_PART - 1) / CARD_PART }
+priv fn parts_of(pieces: Vec<Piece>) -> u64 { (pieces.len() + CARD_PART - 1) / CARD_PART }
 
 /// A no comes first, and nothing here takes the focus.
 priv fn card_view(p: Panel, card: Card, t: dashboard.Tokens, mut v: ui.View<Msg>) {
@@ -39,10 +41,10 @@ priv fn request_view(p: Panel, card: Card, t: dashboard.Tokens, mut v: ui.View<M
     let look = v.style(ui.Style { bg: .Some(t.bg), radius: t.control_radius, border_w: 1.0, border: .Some(t.line), clip_children: true })
     v.scroll(area_key(card), ui.Box { max_h: height, style: look }) { mut v =>
         v.col("list", ui.Box { gap: 4.0, pad: ui.Insets.xy(10.0, REQUEST_PAD) }) { mut v =>
-            for g in 0..card_parts(card) {
+            for g in 0..parts_of(card.pieces) {
                 part(p.card_sight, part_key(g), 4.0, mut v) { mut v =>
                     for i in g * CARD_PART..std.num.min((g + 1) * CARD_PART, card.pieces.len()) {
-                        v.col_ix(i, ui.Box {}) { mut v => piece_view(p, card, card.pieces[i], t, mut v) }
+                        v.col_ix(i, ui.Box {}) { mut v => piece_view(p, card.request.request_id, card.pieces[i], t, mut v) }
                     }
                 }
             }
@@ -63,16 +65,17 @@ priv fn request_view(p: Panel, card: Card, t: dashboard.Tokens, mut v: ui.View<M
 priv fn reach_text(reach: Option<Reach>) -> (str, bool) {
     let .Some(r) = reach else { return ("There can be more text below.", true) }
     if r.below > 0.0 { return ("More below: about ${lines_in(r.below)}. Scroll to read them.", true) }
-    if r.above > 0.0 { return ("This is the end of the request.", false) }
-    ("This is all of the request.", false)
+    if r.above > 0.0 { return ("This is the end of the text.", false) }
+    ("This is all of the text.", false)
 }
 
 priv fn lines_in(points: f32) -> str {
-    let count = (points / 18.0).ceil().to_u64()
+    let count = (points / LINE_H).ceil().to_u64()
     if count == 1 { "1 line" } else { "$count lines" }
 }
 
-priv fn piece_view(p: Panel, card: Card, piece: Piece, t: dashboard.Tokens, mut v: ui.View<Msg>) {
+/// `owner` tells the folded lines of two requests apart.
+priv fn piece_view(p: Panel, owner: str, piece: Piece, t: dashboard.Tokens, mut v: ui.View<Msg>) {
     match piece {
         .Head { label, about, note } => v.col("head", ui.Box { gap: 2.0, pad: ui.Insets { left: 0.0, top: 8.0, right: 0.0, bottom: 0.0 } }) { mut v =>
             v.row("line", ui.Box { gap: 8.0, align: .Center }) { mut v =>
@@ -93,7 +96,7 @@ priv fn piece_view(p: Panel, card: Card, piece: Piece, t: dashboard.Tokens, mut 
         }
         .Lines { kind, note, text } => lines_view(kind, note, text, t, mut v)
         .Folded { at, count, texts } => {
-            let key = "${card.request.request_id}/$at"
+            let key = "$owner/$at"
             let open = p.expanded.contains(key)
             let label = if open { "Hide $count unchanged lines" } else { "Show $count unchanged lines" }
             v.col("folded", ui.Box { gap: 2.0 }) { mut v =>

@@ -218,7 +218,7 @@ priv fn Waiting.sanitized_chat(w: Waiting, event: ChatEvent) -> ChatEvent {
         .Entry { entry } => .Entry { entry: w.sanitized_row(entry) },
         .History { entries } => .History { entries: [w.sanitized_row(entry) for entry in entries] },
         .Approval { request } => .Approval { request: w.sanitized_request(request) },
-        .ApprovalClosed { .. } | .Ended | .Ready { .. } | .TurnDone | .AttachmentsAccepted { .. } | .ModelConfirmed { .. } | .Usage { .. } => event.clone(),
+        .ApprovalClosed { .. } | .Ended | .Replacing | .Ready { .. } | .TurnDone | .AttachmentsAccepted { .. } | .ModelConfirmed { .. } | .Usage { .. } => event.clone(),
     }
 }
 

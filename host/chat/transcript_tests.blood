@@ -63,3 +63,61 @@ test "a row marks a call that never finished" {
     assert tool_state(.Aborted) == "Stopped"
     assert tool_label(agent.ToolCall { status: .Done, ..stopped }) == "Find the critical risks"
 }
+
+priv fn made(title: str, detail: str, status: agent.ToolStatus) -> agent.ToolCall {
+    agent.ToolCall { call_id: "c1", title: title.clone(), detail: detail.clone(), status, result: "" }
+}
+
+test "a row shows its arguments unless one of them is the title" {
+    for (title, detail, shown) in [
+        ("date", "command=date cwd=/work", false)
+        ("date", "cwd=/work command=date", false)
+        ("date", "date", false)
+        // The word of the title is in the arguments, but says nothing about the file.
+        ("edit", "path=notes.txt newString=Line 30 (edited)", true)
+        ("read", "path=notes.txt", true)
+        ("cat a", "command=cat ab", true)
+    ] {
+        assert row_detail(made(title, detail, .Done)) == (if shown { detail } else { "" })
+    }
+}
+
+priv fn answered(status: agent.ToolStatus, answer: Answer) -> Row {
+    let row = Row.new("tool:0:c1", .Tool { call: made("date", "", status) })
+    row.asked = .Some(Asked { request_id: "r", pieces: [], answer })
+    row
+}
+
+test "a call that a person denied or stopped is no failure, and one that ran without a yes is" {
+    assert answered(.Failed, .Denied).state() == ("Denied", false)
+    assert answered(.Failed, .Unanswered).state() == ("Refused", false)
+    assert answered(.Failed, .Allowed).state() == ("Failed", true)
+    assert answered(.Done, .Allowed).state() == ("Done", false)
+    for answer in [Answer.Waiting, .Denied, .Unanswered] { assert answered(.Done, answer).state() == ("Done without your permission", true) }
+    let stopped = Row.new("tool:0:c1", .Tool { call: made("sleep 60", "", .Failed) })
+    assert stopped.state() == ("Failed", true)
+    stopped.was_stopped = true
+    assert stopped.state() == ("Stopped", false)
+}
+
+test "a row keeps the first title and the request of its call" {
+    let rows: Vec<Row> = [answered(.Running, .Allowed)]
+    rows[0].tool = "shell"
+    let next: agent.Entry = .Tool { call: made("date", "", .Done) }
+    upsert(mut rows, row("tool:0:c1", next.clone()))
+    assert rows[0].tool == "shell" && rows[0].asked is .Some(_) && rows[0].state() == ("Done", false)
+    // The agent reads its conversation again. The id of a row tells that it is the same call.
+    let again = restored_rows([row("tool:0:c1", next.clone()), row("tool:1:c1", next)], rows)
+    assert again[0].asked is .Some(_) && again[1].asked is .None
+}
+
+test "no call of a restored conversation runs" {
+    let entries: Vec<agent.TranscriptEntry> = [row("tool:0:c1", .Tool { call: made("date", "", .Running) }), row("tool:0:c2", .Tool { call: made("date", "", .Done) })]
+    let rows = restored_rows(entries, [])
+    assert rows[0].state() == ("Stopped", false) && rows[1].state() == ("Done", false)
+}
+
+test "a request finds the call that runs now" {
+    let rows: Vec<Row> = [answered(.Done, .Allowed), answered(.Running, .Allowed), answered(.Aborted, .Allowed)]
+    assert running_call(rows, "c1") == .Some(1) && running_call(rows, "c2") is .None
+}

@@ -126,13 +126,20 @@ arguments (the line that Rust shows) look like a credential is refused without a
 `ChatEvent.Ended` says that the runtime dropped a chat, because its agent ended or did not start. An error with the
 reason comes before it, and `TurnDone` after it. `Command.OpenChat` with the saved session opens the chat again.
 
+`ChatEvent.Replacing` says that an agent did not stop in time and that the runtime starts another one for the chat.
+`Ready` or an `Error` follows. A message that is sent before that waits.
+
+Not passed on: the `name` and the `kind` of a tool call, and what an agent sends after its turn, such as the report of a
+background subagent. Requests for permission do come through at any time.
+
 ## Differences from Rust
 
 - An approval card shows the whole request. Rust cuts the title and the arguments at 120 characters each, and leaves
   out lists, objects, file changes and paths, without a word to the person.
 - A yes is only for one time. In Rust a yes becomes `allow_always` when the agent offers no `allow_once`, and the card
   does not say so. A no can still become `reject_always`, as in Rust, because it runs nothing.
-- `ApprovalClosed` and `Ended` are new. In Rust the panel is not told.
+- `ApprovalClosed`, `Ended` and `Replacing` are new. In Rust the panel is not told.
+- The error of an agent that ended without a word says to reconnect. In Rust it says to restart Subspace.
 - An agent also does not inherit `SUBSPACE_MCP_TOKEN`. Rust removes only the three GitHub tokens.
 - Each agent runs in a process group of its own, and the group is killed. Rust kills only the process that it
   started, so an adapter behind `npx` can stay.

@@ -34,17 +34,27 @@ pub enum Piece {
     Folded { at: u64, count: u64, texts: Vec<str> }
 }
 
-/// Every text of `request`, in the order in which the engine sent it.
-pub fn request_pieces(request: agent.ApprovalRequest) -> Vec<Piece> {
+/// Every text of `request`. File changes come first: they say the most, and the arguments often repeat them. `tool` is
+/// the title with which the agent started the call.
+pub fn request_pieces(request: agent.ApprovalRequest, tool: str) -> Vec<Piece> {
     let out: Vec<Piece> = []
     push_text(mut out, 0, .None, "", request.summary)
+    if tool != "" && asked_title(request) != tool { out.push(.Head { label: "Tool, as the agent first named it", about: exact(tool), note: "" }) }
+    let shown: Vec<str> = []
+    for part in request.parts {
+        if part is .Change { path, before, after } {
+            push_change(mut out, path, before, after, request.is_masked)
+            // A mask can hide a difference, and a short text can be the same by chance.
+            if after.contains("\n") && !(request.is_masked && after.contains(MASK)) { shown.push(after.clone()) }
+        }
+    }
     for part in request.parts {
         match part {
             .Arguments { json } => {
                 out.push(head("Arguments"))
-                push_json(mut out, json)
+                push_json(mut out, json, shown)
             }
-            .Change { path, before, after } => push_change(mut out, path, before, after, request.is_masked)
+            .Change { .. } => {}
             .Text { text } => {
                 out.push(head("Text"))
                 push_text(mut out, 0, .None, "", text)
@@ -55,7 +65,7 @@ pub fn request_pieces(request: agent.ApprovalRequest) -> Vec<Piece> {
             }
             .Other { json } => {
                 out.push(head("Other content"))
-                push_json(mut out, json)
+                push_json(mut out, json, shown)
             }
         }
     }
@@ -66,6 +76,13 @@ pub fn request_pieces(request: agent.ApprovalRequest) -> Vec<Piece> {
         }
     }
     out
+}
+
+/// The title of the call in the summary, after the words of the engine.
+priv fn asked_title(request: agent.ApprovalRequest) -> str {
+    let words = " asks to "
+    let at: Option<u64> = try request.summary.find(words)
+    match at { .Some(from) => request.summary[from + words.len()..].clone(), .None => "" }
 }
 
 priv fn head(label: str) -> Piece { .Head { label: label.clone(), about: "", note: "" } }
@@ -85,28 +102,30 @@ priv fn exact_line(line: str) -> str {
 
 // --- Arguments ---
 
-priv fn push_json(mut out: Vec<Piece>, json: str) {
+/// `shown` holds the texts that stand above already, as the new text of a file.
+priv fn push_json(mut out: Vec<Piece>, json: str, shown: Vec<str>) {
     let parsed: Option<std.json.Value> = try std.json.Value.parse(json)
     // Text that this does not read back in the same form shows as it came. A cut text is such a text.
-    if parsed is .Some(value) && value.encode() == json { push_value(mut out, 0, .None, value) } else { push_text(mut out, 0, .None, "", json) }
+    if parsed is .Some(value) && value.encode() == json { push_value(mut out, 0, .None, value, shown) } else { push_text(mut out, 0, .None, "", json) }
 }
 
 /// The outermost object or list needs no line of its own.
-priv fn push_value(mut out: Vec<Piece>, depth: u64, name: Option<str>, value: std.json.Value) {
+priv fn push_value(mut out: Vec<Piece>, depth: u64, name: Option<str>, value: std.json.Value, shown: Vec<str>) {
     let is_root = name is .None
     let inner = if is_root { 0 } else { depth + 1 }
     match value {
         .Object { keys, values } => {
             let count = keys.len()
             if !is_root || count == 0 { out.push(.Value { depth, name: name.clone(), note: counted(count, "field", "no fields"), text: "" }) }
-            for i in 0..count { push_value(mut out, inner, .Some(shown_key(keys.get(i))), values.get(i)) }
+            for i in 0..count { push_value(mut out, inner, .Some(shown_key(keys.get(i))), values.get(i), shown) }
         }
         .List { items } => {
             let count = items.len()
             if !is_root || count == 0 { out.push(.Value { depth, name: name.clone(), note: "list, ${counted(count, "item", "empty")}", text: "" }) }
-            for i in 0..count { push_value(mut out, inner, .Some("${i + 1}."), items.get(i)) }
+            for i in 0..count { push_value(mut out, inner, .Some("${i + 1}."), items.get(i), shown) }
         }
-        .Str { value: text } => push_text(mut out, depth, name, text_note(text), text)
+        .Str { value: text } => if shown.contains(text) { out.push(.Value { depth, name: name.clone(), note: "exactly the new text of the file above", text: "" }) }
+            else { push_text(mut out, depth, name, text_note(text), text) }
         .Null | .Bool { .. } | .Number { .. } => out.push(.Value { depth, name: name.clone(), note: "", text: value.encode() })
     }
 }

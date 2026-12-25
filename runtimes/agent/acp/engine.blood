@@ -184,7 +184,7 @@ priv fn Engine.chat_command(mut e: Engine, id: ChatId, command: ChatCommand, eve
         e.cancel_chat(id, events)?
         return
     }
-    if command.is_message() && e.find(id) is .None && e.recoveries.contains(id) { e.start_replacement(id)? }
+    if command.is_message() && e.find(id) is .None && e.recoveries.contains(id) { e.start_replacement(id, events)? }
     let .Some(at) = e.find(id) else { fail .NotOpen }
     if command.is_message() && e.chats[at].recovering && !e.chats[at].ready {
         if e.chats[at].queued is .Some(_) { fail .StillAnswering }
@@ -437,7 +437,7 @@ priv fn Engine.recover_cancelled(mut e: Engine, id: ChatId, events: EventQueue) 
     let snapshot = e.chats[at].snapshot(at)
     e.recoveries.insert(id, snapshot)
     e.retire(at, true)
-    e.start_replacement(id)?
+    e.start_replacement(id, events)?
 }
 
 priv fn Engine.recover_or_report(mut e: Engine, id: ChatId, events: EventQueue) needs { EngineServices } {
@@ -461,7 +461,7 @@ priv fn AcpChat.snapshot(c: AcpChat, position: u64) -> Snapshot {
 
 /// Starts a new process for a conversation, at its place in the tabs. The snapshot stays until the
 /// process is ready, so a later message can try again.
-priv fn Engine.start_replacement(mut e: Engine, id: ChatId) needs { EngineServices } fails { ChatError } {
+priv fn Engine.start_replacement(mut e: Engine, id: ChatId, events: EventQueue) needs { EngineServices } fails { ChatError } {
     let .Some(snapshot) = e.recoveries.get_cloned(id) else { return }
     e.open_chat(id, snapshot.saved, .None) catch { error => fail .CannotRestart { detail: error.message(e.agent) } }
     let chat = e.chats.pop() catch { std.NotFound { .. } => return }
@@ -473,6 +473,7 @@ priv fn Engine.start_replacement(mut e: Engine, id: ChatId) needs { EngineServic
     chat.preferred_model = snapshot.models.current.clone()
     chat.preferred_effort = snapshot.models.effort.clone()
     e.chats.insert(std.num.min(snapshot.position, e.chats.len()), chat) catch { std.NotFound { .. } => return }
+    events.push(Event.in_chat(id, .Replacing))
 }
 
 /// Ends what took too long: a start, a stop, and a card without an answer.

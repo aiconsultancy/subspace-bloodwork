@@ -3,6 +3,8 @@
 namespace demo
 
 priv struct Ask {
+    /// The first title of the call, as OpenCode sends it. Empty when the agent does not announce the call.
+    tool: str = "shell"
     title: str
     /// The arguments as JSON, or empty when the agent sends none.
     input: str = ""
@@ -22,9 +24,20 @@ priv const PLAN: str = "{\"plan\":{\"steps\":[{\"run\":\"make\",\"env\":{\"JOBS\
 /// What the agent asks for with `word`.
 priv fn ask_for(word: str) -> Option<Ask> {
     match word {
-        "write" => .Some(Ask { title: "Write notes.md", input: "{\"path\":\"notes.md\",\"text\":\"Ferritin, sample B\"}", options: usual_options() })
+        "write" => .Some(Ask {
+            tool: "write"
+            title: "notes.md"
+            input: "{\"content\":${std.json.encode(NOTES)},\"path\":\"notes.md\"}"
+            content: "{\"type\":\"diff\",\"path\":\"notes.md\",\"oldText\":null,\"newText\":${std.json.encode(NOTES)}}"
+            options: usual_options()
+        })
+        // Both have the same title, arguments and places. Only the name of the tool can tell them from a delete.
+        "read" => .Some(Ask { tool: "read", title: "notes.md", input: "{\"path\":\"notes.md\"}", places: ["/work/app/notes.md"], options: usual_options() })
+        "unnamed" => .Some(Ask { tool: "", title: "notes.md", input: "{\"path\":\"notes.md\"}", places: ["/work/app/notes.md"], options: usual_options() })
+        "lines" => .Some(Ask { title: "echo alpha > out.txt\necho beta >> out.txt\ncat out.txt", input: "{\"command\":\"echo alpha > out.txt\\necho beta >> out.txt\\ncat out.txt\"}", options: usual_options() })
         "long" => .Some(Ask { title: "Run a script", input: "{\"command\":${std.json.encode(long_script())},\"workdir\":\"/work/app\"}", options: usual_options() })
         "nested" => .Some(Ask {
+            tool: "install"
             title: "Install the app"
             input: PLAN
             content: "{\"type\":\"diff\",\"path\":\"/work/app/config.toml\",\"oldText\":${std.json.encode(config_text(8000))},\"newText\":${std.json.encode(config_text(8080))}}"
@@ -38,17 +51,19 @@ priv fn ask_for(word: str) -> Option<Ask> {
         })
         "title" => .Some(Ask { title: "npm install", options: usual_options() })
         "always" => .Some(Ask {
-            title: "Read /etc/hosts", input: "{\"path\":\"/etc/hosts\"}"
+            tool: "read", title: "/etc/hosts", input: "{\"path\":\"/etc/hosts\"}"
             options: [("always", "Yes, and do not ask again in this folder", .AllowAlways), ("reject", "No", .RejectOnce)]
         })
         "hidden" => .Some(Ask { title: "Run a command", input: "{\"command\":${std.json.encode("ls \u{202e}gnp.x\nrm -r build")}}", options: usual_options() })
         // One word that is longer than a line.
-        "wide" => .Some(Ask { title: "Send data", input: "{\"data\":\"${"Qmxvb2Q".repeat(700)}END\"}", options: usual_options() })
+        "wide" => .Some(Ask { tool: "send", title: "Send data", input: "{\"data\":\"${"Qmxvb2Q".repeat(700)}END\"}", options: usual_options() })
         // More than the engine takes for one request.
-        "huge" => .Some(Ask { title: "Write data.txt", input: "{\"path\":\"data.txt\",\"text\":${std.json.encode("0123456789abcde\n".repeat(20_000))}}", options: usual_options() })
+        "huge" => .Some(Ask { tool: "write", title: "data.txt", input: "{\"path\":\"data.txt\",\"text\":${std.json.encode("0123456789abcde\n".repeat(20_000))}}", options: usual_options() })
         _ => .None
     }
 }
+
+priv const NOTES: str = "# Sample B\n\nFerritin 41.7\nHaematocrit 0.44\n"
 
 /// A script whose last line is the one that matters.
 priv fn long_script() -> str {
@@ -93,7 +108,11 @@ priv fn staged_request(word: str) -> Option<agent.ApprovalRequest> {
     let parts: Vec<agent.ApprovalPart> = []
     if ask.input != "" { parts.push(.Arguments { json: ask.input.replace(made_up_token(), "[redacted]") }) }
     if !ask.places.is_empty() { parts.push(.Places { paths: ask.places.clone() }) }
-    if word == "nested" { parts.push(.Change { path: ask.places[0].clone(), before: .Some(config_text(8000)), after: config_text(8080) }) }
+    match word {
+        "nested" => parts.push(.Change { path: ask.places[0].clone(), before: .Some(config_text(8000)), after: config_text(8080) })
+        "write" => parts.push(.Change { path: ask.title.clone(), before: .None, after: NOTES })
+        _ => {}
+    }
     .Some(agent.ApprovalRequest {
         request_id: "staged-$word"
         call_id: .Some("c1")

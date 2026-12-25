@@ -32,8 +32,13 @@ watches it. One `agent.Bell` serves the window for its whole life, also after Re
 
 ## Approvals
 
-The card shows all that the engine got from the agent: the title, each argument with nested lists and objects, file
-changes line by line, other text, and paths.
+The card shows all that the engine passes on: the title, file changes line by line, each argument with nested lists and
+objects, other text, and paths. The engine leaves out the name and the kind of the call. A read, a write and a delete of
+one file can then have the same text. So the card also shows the first title of the call, which is the name of the tool
+in OpenCode. When the agent did not announce the call, the card says that the tool is not known.
+
+The row of the call keeps the request and the answer. The engine cuts the arguments of a row at 120 characters, so only
+the kept request shows later what ran. A request without a call gets a row of its own.
 
 What the person can trust:
 
@@ -47,6 +52,8 @@ What the person can trust:
 - Each answer shows the words of the agent beside the words of the app. The words of the app come from the kind of
   the answer, so an agent cannot present a standing yes as "Allow once".
 - A request that is not complete can only be denied. The engine checks this too.
+- A request that is still open when the turn ends is refused, and the chat says so.
+- A call that an agent did although nobody allowed it says *Done without your permission*, in red.
 
 What the text shows:
 
@@ -73,8 +80,14 @@ line about the rest is then yellow.
   others in the engine. They stay in the library of the engine.
 - The panel says when a request expired or was withdrawn, when a yes came too late, and when the engine dropped the
   chat because its agent ended. Rust has no such events.
-- After Stop the status line says that the agent stopped, until its next answer or its next start. The engine can be
-  replacing it, and says only when the new one is ready.
+- The status line says when the engine replaces an agent that did not stop. Rust has no such event.
+- A call that was denied, refused or stopped says that. In Rust it is a failure.
+- Reconnect opens the conversation of an agent that ended again. In Rust it is gone from the tabs. When the session does
+  not open, the next Reconnect starts a new chat.
+- The panel sends `Activate` when a chat is ready, so that the engine saves its tabs. Without it, a start without a
+  message loses the chat, as in Rust.
+- `row_detail` shows the arguments of a row also when they only contain the word of the title, as `edited` contains
+  `edit`. `ToolCall.shown_detail`, as in Rust, hides them.
 - A message that the engine refuses goes back to the field.
 - A tool call finds its row by the id of the row, not by its `call_id`. An agent that replaced another one can use the
   same `call_id` again, and would then change an old row.

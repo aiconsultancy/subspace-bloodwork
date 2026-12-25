@@ -84,11 +84,13 @@ priv fn field_id() -> ui.Id { page_id().child("composer").child("line").child("m
 /// One line about the agent, for the status bar.
 pub fn Panel.status(p: Panel) -> str {
     if p.off is .Some(_) { return "Chat is off" }
+    // A subagent of the agent can ask when no turn runs.
+    if !p.cards.is_empty() { return "${p.engine} waits for your answer" }
     match p.run {
         .Starting => "${p.engine} is starting"
         // Ready is said only when nothing speaks against it.
-        .Idle => if p.error is .Some(_) { "${p.engine} reported a problem" } else if p.was_stopped { "${p.engine} stopped" } else { "${p.engine} is ready" }
-        .Running => if p.cards.is_empty() { "${p.engine} is working" } else { "${p.engine} waits for your answer" }
+        .Idle => if p.error is .Some(_) { "${p.engine} reported a problem" } else if p.restarting { "${p.engine} did not stop, so it starts again" } else { "${p.engine} is ready" }
+        .Running => if p.restarting { "${p.engine} did not stop, so it starts again" } else { "${p.engine} is working" }
         .Disconnected => "${p.engine} is not running"
     }
 }
@@ -101,8 +103,8 @@ priv fn draw_off(why: str, t: dashboard.Tokens, mut v: ui.View<Msg>) {
     }
 }
 
-priv fn prose_font(t: dashboard.Tokens) -> ui.Font { ui.Font { line_height: 20.0, ..ui.Font.sized(t.body_pt + 0.5, ui.FACE_REGULAR) } }
-priv fn mono_font(t: dashboard.Tokens) -> ui.Font { ui.Font { line_height: 18.0, ..ui.Font.sized(t.body_pt - 1.0, ui.FACE_MONO) } }
+priv fn prose_font(t: dashboard.Tokens) -> ui.Font { ui.Font.sized(t.body_pt + 0.5, ui.FACE_REGULAR) }
+priv fn mono_font(t: dashboard.Tokens) -> ui.Font { ui.Font.sized(t.body_pt - 1.0, ui.FACE_MONO) }
 
 priv fn prose(mut v: ui.View<Msg>, key: str, text: str, ink: ui.Color, t: dashboard.Tokens) {
     v.text(key, text, v.style(ui.Style { color: .Some(ink), font: prose_font(t) }))
@@ -122,7 +124,7 @@ priv fn transcript(p: Panel, t: dashboard.Tokens, mut v: ui.View<Msg>) {
             v.col("list", ui.Box { max_w: COLUMN, gap: 16.0, pad: ui.Insets.xy(20.0, 18.0) }) { mut v =>
                 if p.rows.is_empty() { prose(mut v, "guidance", GUIDANCE, t.muted, t) }
                 for i in 0..p.rows.len() { row_view(p, i, t, mut v) }
-                if p.is_busy() { dashboard.caption(mut v, "working", "${p.status()}…", t.accent, t) }
+                if p.is_busy() || !p.cards.is_empty() { dashboard.caption(mut v, "working", "${p.status()}…", t.accent, t) }
                 if p.notice != "" { dashboard.caption(mut v, "notice", p.notice, t.muted, t) }
             }
         }
@@ -168,16 +170,40 @@ priv fn rest_view(p: Panel, row: Row, t: dashboard.Tokens, mut v: ui.View<Msg>) 
         }
         .Tool => if row.call is .Some(call) {
             let open = p.expanded.contains(row.key)
-            let ink = if call.status is .Failed { t.red } else { t.muted }
-            fold(mut v, row.key, exact(tool_label(call)), exact(call.shown_detail()), tool_state(call.status), ink, open, t)
+            let (state, is_failure) = row.state()
+            let ink = if is_failure { t.red } else { t.muted }
+            let detail = exact(row_detail(call))
+            fold(mut v, row.key, exact(tool_label(call)), detail, state, ink, open, t)
             if open {
-                if call.shown_detail() != "" { code_box(mut v, "arguments", exact(call.shown_detail()), t.fg, t) }
+                if row.asked is .Some(asked) { asked_view(p, row, asked, t, mut v) } else if detail != "" { code_box(mut v, "arguments", detail, t.fg, t) }
                 v.scroll("result", ui.Box { max_h: RESULT_H, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
                     code_box(mut v, "box", if call.result == "" { "No result yet." } else { call.result.clone() }, ink, t)
                 }
             }
         }
     }
+}
+
+/// The request that the person answered, as the card showed it.
+priv fn asked_view(p: Panel, row: Row, asked: Asked, t: dashboard.Tokens, mut v: ui.View<Msg>) {
+    let said = match asked.answer {
+        .Allowed => "You allowed this request:"
+        .Denied => "You denied this request:"
+        .Waiting => "This request waits for your answer:"
+        .Unanswered => "This request was refused, because no answer came in time:"
+    }
+    dashboard.caption(mut v, "answer", said, t.muted, t)
+    let look = v.style(ui.Style { bg: .Some(t.surface), radius: t.control_radius, border_w: 1.0, border: .Some(t.line), pad: ui.Insets.xy(10.0, 8.0) })
+    v.col("asked", ui.Box { gap: 4.0, style: look }) { mut v =>
+        for g in 0..parts_of(asked.pieces) {
+            part(p.sight, part_key(g), 4.0, mut v) { mut v =>
+                for i in g * CARD_PART..std.num.min((g + 1) * CARD_PART, asked.pieces.len()) {
+                    v.col_ix(i, ui.Box {}) { mut v => piece_view(p, row.key, asked.pieces[i], t, mut v) }
+                }
+            }
+        }
+    }
+    dashboard.caption(mut v, "after", "Result:", t.muted, t)
 }
 
 /// The head of a row that opens: a mark, what it is, its arguments and its state.
