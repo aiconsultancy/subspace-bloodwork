@@ -1,0 +1,62 @@
+namespace client_github.packages
+
+priv fn numbered_release(id: u64, prerelease: bool, asset: str) -> Release {
+    Release {
+        id, tag_name: "v$id", draft: false, prerelease, published_at: .Some("2026-10-0${id}T00:00:00Z"),
+        assets: [Asset { id, name: asset.clone(), size: 12 }],
+    }
+}
+
+test "stable exact named zip is default and prereleases are explicit" {
+    let rows = [
+        numbered_release(1, false, "board.zip"),
+        numbered_release(2, false, "unrelated.zip"),
+        numbered_release(3, true, "board.zip"),
+    ]
+    assert newest_release(rows, "board.zip", false) is .Some(found) && found.id == 1
+    assert newest_release(rows, "board.zip", true) is .Some(found) && found.id == 3
+    assert newest_release(rows, "Board.zip", false) is .None
+    assert newest_release(rows, "unrelated.tar", true) is .None
+}
+
+test "repository access requires membership and organization read permission" {
+    let pending = std.json.decode<Membership>(r#"{"state":"pending","organization":{"login":"acme"}}"#)?
+    assert status_of(try check_membership(pending, "acme")) == 403
+    let elsewhere = std.json.decode<Membership>(r#"{"state":"active","organization":{"login":"elsewhere"}}"#)?
+    assert status_of(try check_membership(elsewhere, "acme")) == 403
+    for (kind, pull, status) in [("User", true, 403u16), ("Organization", false, 403), ("Organization", true, 200)] {
+        let row = "{\"full_name\":\"acme/board\",\"default_branch\":\"actual-main\",\"owner\":{\"type\":\"$kind\"},\"permissions\":{\"pull\":$pull},\"private\":false}"
+        std.test.assert_eq(row, status_of(try repository_of(std.json.decode<RawRepository>(row)?, "acme/board")), status)
+    }
+}
+
+test "explicit refs preserve namespace and actual default branch" {
+    assert effective_ref(.DefaultBranch, "trunk")? == RepositoryRef.Branch { name: "trunk" }
+    assert expression(.Tag { name: "main" })? == "refs/tags/main"
+    assert expression(.Branch { name: "main" })? == "refs/heads/main"
+    assert (try expression(.Commit { name: "main" })) is .Err(_)
+    for name in ["main~1", "main^", "main@{1}", "feature//test", "bad.lock", ".hidden"] {
+        std.test.assert_eq(name, status_of(try expression(.Branch { name: name.clone() })), 400)
+    }
+}
+
+test "download redirect policy rejects credential and origin confusion" {
+    let initial = std.url.parse("https://api.github.com/repos/acme/board/zipball/test")?
+    let refused = [
+        "https://attacker.test/file",
+        "https://api.github.com.attacker.test/file",
+        "http://codeload.github.com/file",
+        "https://dummy:fake@codeload.github.com/file",
+        "https://codeload.github.com:8443/file",
+    ]
+    for target in refused {
+        std.test.assert_eq(target, status_of(try check_redirect(initial, std.url.parse(target)?)), 403)
+    }
+    check_redirect(initial, std.url.parse("https://codeload.github.com/acme/board/zip/test?signature=dummy-test-value")?)?
+}
+
+test "a reference has the JSON of the Rust type" {
+    assert std.json.encode(RepositoryRef.DefaultBranch) == r#"{"kind":"defaultBranch"}"#
+    assert std.json.encode(RepositoryRef.Tag { name: "v1" }) == r#"{"kind":"tag","name":"v1"}"#
+    assert std.json.decode<RepositoryRef>(r#"{"kind":"branch","name":"main"}"#)? == RepositoryRef.Branch { name: "main" }
+}

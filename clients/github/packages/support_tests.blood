@@ -1,0 +1,64 @@
+/// What the package tests share. Every value is fictional, and nothing leaves the process.
+namespace client_github.packages
+
+priv const BASE: str = "https://api.github.test"
+priv const TOKEN: str = "dummy-test-only-token"
+priv const MEMBERSHIP: str = r#"{"state":"active","organization":{"login":"acme"}}"#
+priv const BOARD: str = r#"{"full_name":"acme/board","default_branch":"trunk","owner":{"type":"Organization"},"permissions":{"pull":true}}"#
+
+priv fn commit_sha() -> str { "a".repeat(40) }
+
+priv fn bind(login: str) -> client_github.BoundRead needs { client_github.Online } fails { core.http.Error } {
+    client_github.Client.new().with_api_url(BASE).bind_read(login)?
+}
+
+priv fn ok(body: str) -> http.StubReply { client_test_support.json(200, body) }
+
+priv fn viewer_json(login: str) -> str { "{\"data\":{\"viewer\":{\"id\":\"U_test\",\"login\":\"$login\"}}}" }
+
+priv fn release_json(asset_size: u64) -> str {
+    let fields = r#""id":7,"tag_name":"v1","draft":false,"prerelease":false,"published_at":"2026-10-01T00:00:00Z""#
+    "{$fields,\"assets\":[{\"id\":42,\"name\":\"board.zip\",\"size\":$asset_size}]}"
+}
+
+/// The path of a request, without its query.
+priv fn path_of(request: http.ClientRequest) -> str {
+    let target = client_test_support.target(request)
+    target[0..(target.find("?") ?? target.len())].clone()
+}
+
+/// The answers for the repository `acme/board` and its release 7, to the account `login`.
+priv fn discovery(request: http.ClientRequest, login: str, asset_size: u64 = 10) -> http.StubReply {
+    match path_of(request) {
+        "/graphql" => ok(viewer_json(login)),
+        "/user/memberships/orgs" => ok("[$MEMBERSHIP]"),
+        "/user/memberships/orgs/acme" => ok(MEMBERSHIP),
+        "/orgs/acme/repos" => ok(r#"[{"full_name":"acme/board","default_branch":"trunk"}]"#),
+        "/repos/acme/board" => ok(BOARD),
+        "/repos/acme/board/releases" => ok("[${release_json(asset_size)}]"),
+        "/repos/acme/board/releases/7" => ok(release_json(asset_size)),
+        "/repos/acme/board/releases/assets/42" => ok(r#"{"dummy":"test-only asset bytes"}"#),
+        _ => client_test_support.json(500, "{}"),
+    }
+}
+
+/// How many requests went to `path`, without its query.
+priv fn count_of(path: str) -> u64 needs { http.ClientStubCtrl } {
+    client_test_support.requests().filter({ request => path_of(request) == path }).len()
+}
+
+priv fn authorization(request: http.ClientRequest) -> str { client_test_support.header(request, "authorization") }
+
+priv fn status_of<T>(result: Result<T, core.http.Error>) -> u16 {
+    match result {
+        .Err(error) => client_github.error_status(error) ?? 0,
+        .Ok(_) => 200,
+    }
+}
+
+priv fn message_of<T>(result: Result<T, core.http.Error>) -> str {
+    match result {
+        .Err(error) => "$error",
+        .Ok(_) => "no error",
+    }
+}

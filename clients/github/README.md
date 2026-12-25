@@ -28,11 +28,11 @@ itself holds no credential and no answer.
 | `transport` | `transport.blood`, `transport/` | ported, without the Copilot headers |
 | `cache` | `cache.blood` | ported |
 | `Client`, `open_pull_requests`, `pull_request_writes`, `rest_pages` | `client.blood`, `client/` | ported |
-| `bound` | `bound.blood` | ported, without `bound::packages` |
+| `bound` | `bound.blood` | ported |
 | `work` | `work.blood` | ported |
 | `actions` | `client_github.actions` | ported |
 | `lifecycle` | `client_github.lifecycle` | ported |
-| `bound::packages` | | not ported |
+| `bound::packages` | `client_github.packages` | ported, without the checkout of a folder through Git |
 | `copilot_agents`, `copilot_agent_sessions` | | deferred: only the Copilot Agents Space and the Copilot engine use them |
 | `issue_report` | | not ported: only `host/report-issue` uses it, and that crate is deferred |
 
@@ -96,6 +96,24 @@ provide { http.Client.Host, client_github.RequestLog } { .. }
 - `Client.with_api_url` decides where the credential goes. Never take it from input that a person did
   not choose. The live layers of `http.Client` refuse `http` and private addresses by default.
 
+## Packages
+
+`client_github.packages` reads releases and archives of an organisation's repositories with the one
+credential of a `BoundRead`:
+
+```blood
+let bound = client.bind_read("ann")?
+let found = client_github.packages.resolve(bound, "acme/board", .DefaultBranch)?
+let zip = client_github.packages.download_repository(bound, "acme/board", found.commit)?
+```
+
+- Each operation checks again that the account is an active member of the organisation and can read the
+  repository. That a repository is public is not enough.
+- A download follows at most five redirects, over `https` and only to the API or to the hosts that
+  GitHub uses for downloads. No redirect carries the credential.
+- An archive has at most 300 MiB, unless the caller passes another `DownloadLimit`, up to 1,024 MiB.
+- No error repeats a text of GitHub, an address or the cause of a failed connection.
+
 ## Workflow files
 
 `actions.parse_workflow_definition` reads text that anyone with write access to a repository can
@@ -129,6 +147,10 @@ are expanded.
 - A page link of `actions` must stay below the path of the API. Rust checks only its origin there.
 - An integer beyond 64 bits in a workflow file makes it unreadable. Rust reads one beyond 128 bits as a
   float. The text after `invalid workflow YAML:` comes from Blood's parser.
+- The operations of `packages` are functions that take the `BoundRead` first. The download limit is an
+  argument, not a setting of the binding.
+- Rust writes no log record for a package request. `RequestLog` writes one, without the path of a
+  redirect.
 - The functions of `lifecycle` take the client as their first argument. `merged_at` covers the years
   1677 to 2262. A date outside them makes the answer unreadable.
 - Two tests of the pinned credential read through Copilot calls in Rust. Here they use plain REST reads
