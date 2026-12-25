@@ -58,6 +58,9 @@ In each refused case the server got no request, so no token.
 The token was in no output, no file of the checkout or its `.git`, and no command line. The script
 reads the command line of every process while Git runs.
 
+`./scripts/live-github.py --only-tls` runs these cases without `gh` and without a token. They also pass on
+macOS 15 and 26: see [docs/macos.md](../../docs/macos.md).
+
 ## What the in-memory tests did not show
 
 - GitHub's link to the next page is `/repositories/ID/pulls`, not `/repos/OWNER/NAME/pulls`. The client

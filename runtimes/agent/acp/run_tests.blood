@@ -123,7 +123,7 @@ priv fn write_program(path: str, text: str) needs { std.sys.Fs, std.sys.Process 
     std.sys.set_file_mode(fd, 0o700)?
 }
 
-@target(os: "linux")
+@target(os: "linux", os: "macos")
 test "written fixture runs as a private executable" {
     provide { std.sys.Host } {
         let dir = std.test.TempDir.new()?
@@ -151,7 +151,7 @@ while read -r line; do :; done
 echo ended > "$HOME/ended"
 "#
 
-@target(os: "linux")
+@target(os: "linux", os: "macos")
 test "an agent process answers and ends with the last handle" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let dir = std.test.TempDir.new()?

@@ -24,6 +24,7 @@ blood run port_check.main -- architecture
 ```
 
 On Linux, set up the graphics library first: [docs/ui-setup.md](docs/ui-setup.md).
+[docs/macos.md](docs/macos.md) has the results on macOS.
 
 [AGENTS.md](AGENTS.md) has the layout, the layer rules and the port rules.
 

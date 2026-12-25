@@ -126,7 +126,7 @@ priv fn refused_open(result: Result<std.json.Value, Error>) -> str {
 }
 
 // The real disk: an in-memory file system has no permissions.
-@target(os: "linux")
+@target(os: "linux", os: "macos")
 test "board files and their folders are owner only" {
     provide { std.sys.Host, core.former_ids.Installed.Live, core.config.ChatDefault.Live } {
         let dir = std.test.TempDir.new()?
