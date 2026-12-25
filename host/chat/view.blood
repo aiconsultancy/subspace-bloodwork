@@ -7,8 +7,13 @@ priv const COLUMN: f32 = 760.0
 priv const BLOCK_GAP: f32 = 10.0
 /// The tallest an error grows before it scrolls.
 priv const ERROR_H: f32 = 120.0
-/// The same for the text of a request.
-priv const REQUEST_H: f32 = 320.0
+/// The least and the most height of the text of a request. The answers below it must stay in the window.
+priv const REQUEST_MIN_H: f32 = 80.0
+priv const REQUEST_MAX_H: f32 = 360.0
+/// What the rest of the window needs beside that text.
+priv const REQUEST_REST_H: f32 = 480.0
+/// How many pieces of a request draw as one part.
+priv const CARD_PART: u64 = 8
 /// Wider than the longest line of arguments, which the engine cuts at 120 characters.
 priv const LINE_W: f32 = 1600.0
 /// The tallest an open tool result grows before it scrolls.
@@ -23,8 +28,12 @@ impl dashboard.Space<Msg> for Panel {
 
     fn on(mut s: Self, move msg: Msg, mut out: dashboard.Outbox<Msg>) {
         let grows = msg is .Events { .. } | .Delivered { .. }
-        // The button that was used goes away, so the focus goes back to the message.
-        if msg is .Answer { .. } | .Stop | .Reconnect { out.cmds.focus(field_id()) }
+        // The button that was used goes away, so the focus goes to the message, or to the way back.
+        match msg {
+            .Choose { .. } | .Refuse { .. } | .Stop | .Reconnect | .Standing { option: .None, .. } => out.cmds.focus(field_id())
+            .Standing { option: .Some(at), .. } => out.cmds.focus(answers_id().child(option_key(at)).child("sure").child("line").child("back"))
+            _ => {}
+        }
         // The panel's own function, not this one.
         update(mut s, move msg, mut out)
         if grows { out.events.push(.Follow { id: rows_id() }) }
@@ -53,7 +62,7 @@ impl dashboard.Space<Msg> for Panel {
         v.col("page", ui.Box { h: .Fill, align: .Center }) { mut v =>
             if s.off is .Some(why) { draw_off(why, t, mut v) } else {
                 transcript(s, t, mut v)
-                if !s.cards.is_empty() { card_view(s.cards[0], s.cards.len(), t, mut v) }
+                if !s.cards.is_empty() { card_view(s, s.cards[0], t, mut v) }
                 if s.error is .Some(error) { error_view(error, s.can_reconnect(), t, mut v) }
                 composer(s, t, mut v)
             }
@@ -64,6 +73,12 @@ impl dashboard.Space<Msg> for Panel {
 priv fn page_id() -> ui.Id { dashboard.space_root("chat").child("page") }
 priv fn rows_id() -> ui.Id { page_id().child("rows") }
 priv fn list_id() -> ui.Id { rows_id().child("middle").child("list") }
+priv fn frame_id() -> ui.Id { page_id().child("card").child("frame") }
+/// The scroll container of a request. Each request has its own, so that a new one starts at its top.
+priv fn request_area(card: Card) -> ui.Id { frame_id().child(area_key(card)) }
+priv fn area_key(card: Card) -> str { "request-${card.request.request_id}" }
+priv fn answers_id() -> ui.Id { frame_id().child("answers") }
+priv fn option_key(i: u64) -> str { "option-$i" }
 priv fn field_id() -> ui.Id { page_id().child("composer").child("line").child("message") }
 
 /// One line about the agent, for the status bar.
@@ -71,7 +86,8 @@ pub fn Panel.status(p: Panel) -> str {
     if p.off is .Some(_) { return "Chat is off" }
     match p.run {
         .Starting => "${p.engine} is starting"
-        .Idle => "${p.engine} is ready"
+        // Ready is said only when nothing speaks against it.
+        .Idle => if p.error is .Some(_) { "${p.engine} reported a problem" } else if p.was_stopped { "${p.engine} stopped" } else { "${p.engine} is ready" }
         .Running => if p.cards.is_empty() { "${p.engine} is working" } else { "${p.engine} waits for your answer" }
         .Disconnected => "${p.engine} is not running"
     }
@@ -117,18 +133,18 @@ priv fn row_view(p: Panel, i: u64, t: dashboard.Tokens, mut v: ui.View<Msg>) {
     let row = p.rows[i]
     v.col(row.key, ui.Box { gap: BLOCK_GAP }) { mut v =>
         for g in 0..row.finished_parts() {
-            part(p, part_key(g), t, mut v) { mut v => for b in g * PART..(g + 1) * PART { indexed(row.text.done[b], b, t.fg, t, mut v) } }
+            part(p.sight, part_key(g), BLOCK_GAP, mut v) { mut v => for b in g * PART..(g + 1) * PART { indexed(row.text.done[b], b, t.fg, t, mut v) } }
         }
-        part(p, REST, t, mut v) { mut v => rest_view(p, row, t, mut v) }
+        part(p.sight, REST, BLOCK_GAP, mut v) { mut v => rest_view(p, row, t, mut v) }
     }
 }
 
 /// Draws a part, or an empty box of its height when it is far from the window.
 @inline
-priv fn part(p: Panel, key: str, t: dashboard.Tokens, mut v: ui.View<Msg>, body: |mut ui.View<Msg>| -> ()) {
-    match p.sight.skipped(v.scope_id().child(key)) {
+priv fn part(sight: Sight, key: str, gap: f32, mut v: ui.View<Msg>, body: |mut ui.View<Msg>| -> ()) {
+    match sight.skipped(v.scope_id().child(key)) {
         .Some(height) => v.spacer(key, .Fill, .Fixed { pt: height })
-        .None => v.col(key, ui.Box { gap: BLOCK_GAP }) { mut v => body(mut v) }
+        .None => v.col(key, ui.Box { gap }) { mut v => body(mut v) }
     }
 }
 
@@ -215,36 +231,6 @@ priv fn block(b: Block, ink: ui.Color, t: dashboard.Tokens, mut v: ui.View<Msg>)
         }
         .Code { text, .. } | .Table { text } => code_box(mut v, "code", text, ink, t)
         .Rule => dashboard.hairline(mut v, "rule", t)
-    }
-}
-
-/// One request of the agent. Refuse comes first, and nothing here has the focus.
-priv fn card_view(card: Card, count: u64, t: dashboard.Tokens, mut v: ui.View<Msg>) {
-    let look = v.style(ui.Style { bg: .Some(t.surface), radius: t.surface_radius, border_w: 1.0, border: .Some(t.yellow), pad: ui.Insets.all(14.0) })
-    v.col("card", ui.Box { max_w: COLUMN, pad: ui.Insets { left: 20.0, top: 0.0, right: 20.0, bottom: 10.0 } }) { mut v =>
-        v.col("frame", ui.Box { gap: 10.0, style: look }) { mut v =>
-            v.row("head", ui.Box { align: .Center }) { mut v =>
-                dashboard.body_text(mut v, "title", "Approve this action?", t.fg_strong, t)
-                v.space()
-                if count > 1 { dashboard.caption(mut v, "count", "1 of $count", t.muted, t) }
-            }
-            // The whole request can be long, and the answers must stay in the window.
-            v.scroll("request", ui.Box { max_h: REQUEST_H, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
-                v.text("summary", card.summary, v.style(ui.Style { color: .Some(t.fg), font: mono_font(t) }))
-            }
-            dashboard.caption(mut v, "about", if card.cut {
-                "This request can only be denied: its text is not complete, or the agent offers no approval for one time."
-            } else {
-                "This is how the agent describes the action. Scroll to read all of it. [redacted] stands for a secret."
-            }, if card.cut { t.yellow } else { t.muted }, t)
-            v.row("answers", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-                dashboard.button(mut v, "deny", "Deny", .Neutral, t, .Answer { id: card.id.clone(), allow: false })
-                if !card.cut {
-                    if card.armed { dashboard.button(mut v, "allow", "Allow", .Neutral, t, .Answer { id: card.id.clone(), allow: true }) }
-                    else { dashboard.button_off(mut v, "allow", "Allow", t) }
-                }
-            }
-        }
     }
 }
 

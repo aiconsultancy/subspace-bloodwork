@@ -4,12 +4,14 @@
 /// usable while an agent writes.
 namespace chat
 
-/// How soon to look for events while the engine works, and while it does not.
-priv const BUSY_MS: u64 = 16
-priv const IDLE_MS: u64 = 75
+/// The most streamed text that the panel gets in one turn. A fast agent can have megabytes ready, and the window
+/// must draw and take keys between them.
+priv const TURN_TEXT: u64 = 65_536
 
 priv struct Slot {
     handle: Option<agent.Handle>
+    /// Events that the engine gave and the panel did not get yet.
+    waiting: Vec<agent.Event>
     /// The window closed. An engine that starts now ends at once.
     closed: bool
 }
@@ -17,19 +19,22 @@ priv struct Slot {
 pub struct Line {
     priv starts: std.sync.Channel<()>
     priv slot: std.sync.Mutex<Slot>
+    /// Rings when an engine has events. It serves one engine after another.
+    priv bell: agent.Bell
 }
 
 /// What the engine needs.
 priv bundle EngineHost = {
     agent.AgentProcesses, agent.ChatApprovals, agent_tools.ChatToolServer, std.sys.Fs, std.sys.Clock, std.Log,
-    std.tasks.Tasks, std.sys.Poll, std.sys.Env, std.sys.Process, product.Naming,
+    std.tasks.Tasks, std.sys.Poll, std.sys.Env, std.sys.Process, std.sys.Net, product.Naming,
 }
 
 /// Runs `body` with a line for its panel, and ends the engine after it. Every request that waits for an
 /// answer then is refused.
 @inline
-pub fn with_line<R>(setup: agent.AcpSetup, body: |Line| -> R) -> R needs { EngineHost } {
-    let line = Line { starts: std.sync.Channel.new<()>(1), slot: std.sync.Mutex.new(Slot { handle: .None, closed: false }) }
+pub fn with_line<R>(setup: agent.AcpSetup, body: |Line| -> R) -> R needs { EngineHost, std.sys.Unix } fails { std.sys.IoError } {
+    let bell = agent.Bell.open()?
+    let line = Line { starts: std.sync.Channel.new<()>(1), slot: std.sync.Mutex.new(Slot { handle: .None, waiting: [], closed: false }), bell: move bell }
     let result = scope {
         let engine = fork { line.keep_engine(setup) }
         let result = body(line)
@@ -37,7 +42,8 @@ pub fn with_line<R>(setup: agent.AcpSetup, body: |Line| -> R) -> R needs { Engin
         engine.join_ok()
         result
     }
-    let Line { starts, slot } = move line
+    let Line { starts, slot, bell } = move line
+    bell.close()
     std.sync.Channel.release(move starts)
     let Slot { handle, .. } = std.sync.Mutex.into_inner(move slot)
     close_handle(move handle)
@@ -55,7 +61,13 @@ priv fn close_handle(move handle: Option<agent.Handle>) {
 priv fn Line.keep_engine(line: Line, setup: agent.AcpSetup) needs { EngineHost } {
     while (try line.starts.recv()) is .Ok(_) {
         let (handle, link) = agent.connect(.Acp)
-        if line.put(move handle) { agent.run(link, setup, core.path.Finder.new()) }
+        if line.put(move handle) {
+            scope {
+                let ringing = fork { link.ring(line.bell) }
+                agent.run(link, setup, core.path.Finder.new())
+                ringing.join_ok()
+            }
+        }
         link.close()
     }
 }
@@ -79,30 +91,60 @@ priv fn Line.hang_up(line: Line) {
     close_handle(move handle)
 }
 
-/// Gives the engine what `p` asked for, and gives back what the engine did and how soon to call this
-/// again. `scene` is the last frame.
-pub fn Line.attend<M>(line: Line, mut p: Panel, scene: ui.Scene<M>) -> (Vec<Msg>, u64) {
+/// The file descriptor that becomes readable when [[Line.attend]] has something to do.
+pub fn Line.news(line: Line) -> i32 { line.bell.fd() }
+
+/// Gives the engine what `p` asked for, and gives back what the engine did. `scene` is the last frame.
+pub fn Line.attend<M>(line: Line, mut p: Panel, scene: ui.Scene<M>) -> Vec<Msg> needs { std.sys.Net } {
     let out: Vec<Msg> = []
     if p.look(scene) { out.push(.Looked) }
     for request in std.mem.take(mut p.requests) {
         match request {
             .Connect => {
                 // The one that stopped must not say again that it stopped.
-                close_handle(move line.slot.with { mut s => std.mem.replace<Option<agent.Handle>>(mut s.handle, .None) })
+                close_handle(move line.slot.with { mut s =>
+                    s.waiting = []
+                    std.mem.replace<Option<agent.Handle>>(mut s.handle, .None)
+                })
                 let _ = line.starts.try_send(())
             }
             .Send { command } => out.push(.Delivered { command: command.clone(), error: line.send(command) })
         }
     }
+    // First quiet, then look: what comes later rings again.
+    line.bell.hush()
     let (events, stopped) = line.slot.with { mut s =>
-        match s.handle {
-            .Some(h) => (h.take_events(), h.is_stopped())
-            .None => (Vec.new<agent.Event>(), false)
+        let has_stopped = match s.handle {
+            .Some(h) => {
+                if s.waiting.is_empty() { s.waiting = h.take_events() }
+                h.is_stopped()
+            }
+            .None => false
         }
+        let part = take_turn(mut s.waiting)
+        (move part, has_stopped && s.waiting.is_empty())
     }
     if !events.is_empty() { out.push(.Events { events: move events }) }
     if stopped && !(p.run is .Disconnected) { out.push(.Stopped) }
-    (move out, if p.run is .Running | .Starting { BUSY_MS } else { IDLE_MS })
+    out
+}
+
+/// The events for one turn, at least one when some wait. After a turn with events there is always another one, so
+/// the rest needs no ring of the bell.
+priv fn take_turn(mut waiting: Vec<agent.Event>) -> Vec<agent.Event> {
+    let now: Vec<agent.Event> = []
+    let later: Vec<agent.Event> = []
+    let size: u64 = 0
+    for event in std.mem.take(mut waiting) {
+        if size >= TURN_TEXT {
+            later.push(event.clone())
+            continue
+        }
+        if event is .Chat { event: .Delta { text, .. }, .. } { size += text.len() }
+        now.push(event.clone())
+    }
+    waiting = move later
+    now
 }
 
 /// Why the engine did not take the command.

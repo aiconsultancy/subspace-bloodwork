@@ -1,0 +1,197 @@
+/// The card of one request: its text, what the person must know about it, and the answers.
+namespace chat
+
+/// The space above and below the text of a request.
+priv const REQUEST_PAD: f32 = 8.0
+/// The room for the names of arguments.
+priv const NAME_W: f32 = 190.0
+/// How far each level moves its names to the right. The values stay in one column.
+priv const INDENT: f32 = 12.0
+/// The room for the buttons, so that their words start at one line.
+priv const ANSWER_W: f32 = 120.0
+/// A value that is deeper than this says its level, and does not move further to the right.
+priv const DEEP: u64 = 8
+
+/// How many parts the pieces of a request draw as. See [[Sight]].
+priv fn card_parts(card: Card) -> u64 { (card.pieces.len() + CARD_PART - 1) / CARD_PART }
+
+/// A no comes first, and nothing here takes the focus.
+priv fn card_view(p: Panel, card: Card, t: dashboard.Tokens, mut v: ui.View<Msg>) {
+    let look = v.style(ui.Style { bg: .Some(t.surface), radius: t.surface_radius, border_w: 1.0, border: .Some(t.yellow), pad: ui.Insets.all(14.0) })
+    v.col("card", ui.Box { max_w: COLUMN, pad: ui.Insets { left: 20.0, top: 0.0, right: 20.0, bottom: 10.0 } }) { mut v =>
+        v.col("frame", ui.Box { gap: 8.0, style: look }) { mut v =>
+            v.row("head", ui.Box { align: .Center }) { mut v =>
+                dashboard.body_text(mut v, "title", "Approve this action?", t.fg_strong, t)
+                v.space()
+                if p.cards.len() > 1 { dashboard.caption(mut v, "count", "1 of ${p.cards.len()}", t.muted, t) }
+            }
+            request_view(p, card, t, mut v)
+            let notices = card.notices()
+            for i in 0..notices.len() { dashboard.caption(mut v, "notice-$i", notices[i].0, if notices[i].1 { t.yellow } else { t.muted }, t) }
+            answers_view(card, t, mut v)
+        }
+    }
+}
+
+/// The text of the request, and a line that always says how much of it is out of view.
+priv fn request_view(p: Panel, card: Card, t: dashboard.Tokens, mut v: ui.View<Msg>) {
+    let height = std.num.min<f32>(std.num.max<f32>(p.window_h - REQUEST_REST_H, REQUEST_MIN_H), REQUEST_MAX_H)
+    let look = v.style(ui.Style { bg: .Some(t.bg), radius: t.control_radius, border_w: 1.0, border: .Some(t.line), clip_children: true })
+    v.scroll(area_key(card), ui.Box { max_h: height, style: look }) { mut v =>
+        v.col("list", ui.Box { gap: 4.0, pad: ui.Insets.xy(10.0, REQUEST_PAD) }) { mut v =>
+            for g in 0..card_parts(card) {
+                part(p.card_sight, part_key(g), 4.0, mut v) { mut v =>
+                    for i in g * CARD_PART..std.num.min((g + 1) * CARD_PART, card.pieces.len()) {
+                        v.col_ix(i, ui.Box {}) { mut v => piece_view(p, card, card.pieces[i], t, mut v) }
+                    }
+                }
+            }
+        }
+    }
+    v.row("reach", ui.Box { h: .Fixed { pt: 26.0 }, gap: 8.0, align: .Center }) { mut v =>
+        let (text, warns) = reach_text(p.reach)
+        dashboard.caption(mut v, "text", text, if warns { t.yellow } else { t.muted }, t)
+        v.space()
+        if p.reach is .Some(reach) && reach.above + reach.below > 0.0 {
+            dashboard.button(mut v, "up", "Page up", .Quiet, t, .Page { down: false })
+            dashboard.button(mut v, "down", "Page down", .Quiet, t, .Page { down: true })
+        }
+    }
+}
+
+/// Before the first look nobody knows, and the line says that.
+priv fn reach_text(reach: Option<Reach>) -> (str, bool) {
+    let .Some(r) = reach else { return ("There can be more text below.", true) }
+    if r.below > 0.0 { return ("More below: about ${lines_in(r.below)}. Scroll to read them.", true) }
+    if r.above > 0.0 { return ("This is the end of the request.", false) }
+    ("This is all of the request.", false)
+}
+
+priv fn lines_in(points: f32) -> str {
+    let count = (points / 18.0).ceil().to_u64()
+    if count == 1 { "1 line" } else { "$count lines" }
+}
+
+priv fn piece_view(p: Panel, card: Card, piece: Piece, t: dashboard.Tokens, mut v: ui.View<Msg>) {
+    match piece {
+        .Head { label, about, note } => v.col("head", ui.Box { gap: 2.0, pad: ui.Insets { left: 0.0, top: 8.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+            v.row("line", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                dashboard.caption(mut v, "label", label, t.accent, t)
+                if note != "" { dashboard.caption(mut v, "note", note, t.muted, t) }
+            }
+            if about != "" { mono(mut v, "about", about, t.fg_strong, t) }
+        }
+        .Value { depth, name, note, text } => v.row("value", ui.Box { gap: 8.0 }) { mut v =>
+            if name is .Some(name) {
+                v.col("name", ui.Box { w: .Fixed { pt: NAME_W }, pad: ui.Insets { left: std.num.min(depth, DEEP).to_f32() * INDENT, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v => if name != "" { mono(mut v, "text", name, t.muted, t) } }
+            }
+            v.col("said", ui.Box { gap: 2.0 }) { mut v =>
+                let said = if depth > DEEP { "level $depth${if note == "" { "" } else { ", $note" }}" } else { note.clone() }
+                if said != "" { dashboard.caption(mut v, "note", said, t.muted, t) }
+                if text != "" { mono(mut v, "text", text, t.fg, t) }
+            }
+        }
+        .Lines { kind, note, text } => lines_view(kind, note, text, t, mut v)
+        .Folded { at, count, texts } => {
+            let key = "${card.request.request_id}/$at"
+            let open = p.expanded.contains(key)
+            let label = if open { "Hide $count unchanged lines" } else { "Show $count unchanged lines" }
+            v.col("folded", ui.Box { gap: 2.0 }) { mut v =>
+                dashboard.button(mut v, "toggle", label, .Quiet, t, .Toggle { id: key })
+                if open { for i in 0..texts.len() { v.col_ix(i, ui.Box {}) { mut v => lines_view(.Same, "", texts[i], t, mut v) } } }
+            }
+        }
+    }
+}
+
+priv fn mono(mut v: ui.View<Msg>, key: str, text: str, ink: ui.Color, t: dashboard.Tokens) {
+    v.text(key, text, v.style(ui.Style { color: .Some(ink), font: mono_font(t) }))
+}
+
+/// Lines of a file beside a word for what happens to them. The word and the colour are outside the box of the text.
+priv fn lines_view(kind: LineKind, note: str, text: str, t: dashboard.Tokens, mut v: ui.View<Msg>) {
+    let (word, ink) = match kind {
+        .Same => ("", t.muted)
+        .Removed => ("Removed", t.red)
+        .Added => ("Added", t.green)
+        .Unclear => ("Can differ", t.yellow)
+    }
+    v.row("lines", ui.Box { gap: 8.0 }) { mut v =>
+        v.col("word", ui.Box { w: .Fixed { pt: 64.0 } }) { mut v => if word != "" { dashboard.caption(mut v, "text", word, ink, t) } }
+        v.rect("rule", ui.Box { w: .Fixed { pt: 2.0 }, h: .Fill, style: v.style(ui.Style { bg: .Some(if kind is .Same { t.line } else { ink }) }) })
+        v.col("said", ui.Box { gap: 2.0 }) { mut v =>
+            mono(mut v, "text", text, if kind is .Same { t.muted } else { t.fg }, t)
+            if note != "" { dashboard.caption(mut v, "note", note, t.muted, t) }
+        }
+    }
+}
+
+// --- The answers ---
+
+priv fn answers_view(card: Card, t: dashboard.Tokens, mut v: ui.View<Msg>) {
+    let options = card.request.options
+    let id = card.request.request_id
+    v.col("answers", ui.Box { gap: 6.0 }) { mut v =>
+        if !options.any({ option => !option.kind.allows() }) {
+            v.row("refuse", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                v.row("place", ui.Box { w: .Fixed { pt: ANSWER_W } }) { mut v => dashboard.button(mut v, "press", "Deny", .Neutral, t, .Refuse { id: id.clone() }) }
+                dashboard.caption(mut v, "words", "The agent offers no such answer. The app refuses the request.", t.muted, t)
+            }
+        }
+        let order: [agent.ApprovalKind; 4] = [.RejectOnce, .RejectAlways, .AllowOnce, .AllowAlways]
+        for kind in order {
+            if kind.allows() && !card.request.is_complete { continue }
+            for i in 0..options.len() { if options[i].kind == kind { answer_view(card, i, t, mut v) } }
+        }
+    }
+}
+
+/// One answer that the agent offers: what it does, in the words of the app on the button, and beside it the words of the
+/// agent.
+priv fn answer_view(card: Card, i: u64, t: dashboard.Tokens, mut v: ui.View<Msg>) {
+    let option = card.request.options[i]
+    let id = card.request.request_id
+    let words = if short_name(option.name) is .Some(name) { "The agent calls it “$name”." } else { "The words of the agent are above." }
+    if option.kind is .AllowAlways {
+        standing_view(card, i, words, t, mut v)
+        return
+    }
+    v.row(option_key(i), ui.Box { gap: 10.0, align: .Center }) { mut v =>
+        v.row("place", ui.Box { w: .Fixed { pt: ANSWER_W } }) { mut v =>
+            match option.kind {
+                .RejectOnce => dashboard.button(mut v, "press", "Deny", .Neutral, t, .Choose { id: id.clone(), option: i })
+                .RejectAlways => dashboard.button(mut v, "press", "Always deny", .Neutral, t, .Choose { id: id.clone(), option: i })
+                _ => if card.can_choose(i) { dashboard.button(mut v, "press", "Allow once", .Neutral, t, .Choose { id: id.clone(), option: i }) }
+                    else { dashboard.button_off(mut v, "press", "Allow once", t) }
+            }
+        }
+        dashboard.caption(mut v, "words", words, t.muted, t)
+    }
+}
+
+/// A standing yes looks different from the other answers, and needs a second press on another place.
+priv fn standing_view(card: Card, i: u64, words: str, t: dashboard.Tokens, mut v: ui.View<Msg>) {
+    let id = card.request.request_id
+    v.col(option_key(i), ui.Box { gap: 6.0 }) { mut v =>
+        dashboard.hairline(mut v, "line", t)
+        if card.standing != .Some(i) {
+            v.row("ask", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                v.row("place", ui.Box { w: .Fixed { pt: ANSWER_W } }) { mut v => dashboard.button(mut v, "press", "Always allow…", .Danger, t, .Standing { id: id.clone(), option: .Some(i) }) }
+                dashboard.caption(mut v, "words", "Not only this time. $words", t.red, t)
+            }
+            return
+        }
+        v.col("sure", ui.Box { gap: 6.0 }) { mut v =>
+            dashboard.body_text(mut v, "title", "Always allow this, and all that the agent counts as the same?", t.red, t)
+            dashboard.caption(mut v, "about", "The agent decides what counts as the same and how long it remembers this. This app cannot take it back. $words", t.fg, t)
+            v.row("line", ui.Box { gap: 8.0 }) { mut v => sure_buttons(card, i, t, mut v) }
+        }
+    }
+}
+
+priv fn sure_buttons(card: Card, i: u64, t: dashboard.Tokens, mut v: ui.View<Msg>) {
+    let id = card.request.request_id
+    dashboard.button(mut v, "back", "Back", .Neutral, t, .Standing { id: id.clone(), option: .None })
+    if card.can_choose(i) { dashboard.button(mut v, "yes", "Yes, always allow", .Danger, t, .Choose { id: id.clone(), option: i }) }
+    else { dashboard.button_off(mut v, "yes", "Yes, always allow", t) }
+}

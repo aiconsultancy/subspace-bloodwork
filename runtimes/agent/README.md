@@ -59,7 +59,7 @@ for event in handle.take_events() { .. }
 ```
 
 It rings one time for all events that wait, and one time when the engine stops. The tests watch the descriptor with
-`std.sys.Poll`. No window uses it yet.
+`std.sys.Poll`. `host/chat` uses it in the window of the demo.
 
 ## Only ACP
 

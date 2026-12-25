@@ -45,12 +45,37 @@ pub fn Desk.click(mut d: Desk, id: ui.Id) fails { std.NotFound } {
     d.play([.Move { x, y }, .Down { x, y }, .Up { x, y }])
 }
 
-/// The answers to cards that the panel asked for.
-pub fn Desk.answers(d: Desk) -> Vec<bool> {
-    let out: Vec<bool> = []
-    for request in d.app.spaces.chat.requests { if request is .Send { command: .Approve { allow, .. } } { out.push(allow) } }
+/// The answers to cards that the panel asked for: the position of the option, or `.None` for a plain no.
+pub fn Desk.answers(d: Desk) -> Vec<Option<u64>> {
+    let out: Vec<Option<u64>> = []
+    for request in d.app.spaces.chat.requests {
+        match request {
+            .Send { command: .Choose { option, .. } } => out.push(.Some(option))
+            .Send { command: .Approve { allow, .. } } => {
+                assert !allow
+                out.push(.None)
+            }
+            _ => {}
+        }
+    }
     out
 }
+
+/// Looks at the frames until nothing changes, as the window does.
+pub fn Desk.settle(mut d: Desk) -> u64 {
+    for i in 0..20u64 {
+        if !d.app.spaces.chat.look(d.scene) { return i }
+        d.send(.Looked)
+    }
+    20
+}
+
+pub fn Desk.ask(mut d: Desk, request: agent.ApprovalRequest) {
+    d.hear(.Approval { request: request.clone() })
+    let _ = d.settle()
+}
+
+pub fn Desk.speaks(d: Desk, id: ui.Id) -> str { d.scene.a11y.speak(id) }
 
 priv fn desk(config: core.config.Config) -> Desk fails { product.Error, shell.RegistrationError } {
     let only = product.Descriptor {
@@ -72,13 +97,21 @@ priv fn ready_desk() -> Desk fails { product.Error, shell.RegistrationError } {
     d
 }
 
-priv fn answer_button(key: str) -> ui.Id { page_id().child("card").child("frame").child("answers").child(key) }
+/// The button for the answer at `option`.
+priv fn answer_button(option: u64) -> ui.Id { answers_id().child(option_key(option)).child("place").child("press") }
+priv fn reach_line() -> ui.Id { frame_id().child("reach").child("text") }
+
+priv fn long_request(lines: u64) -> agent.ApprovalRequest {
+    let text = ""
+    for i in 0..lines { text.push("echo $i\n") }
+    agent.ApprovalRequest { parts: [.Text { text }], ..usual("run:1") }
+}
 
 test "a card does not take the focus, and Enter in the message field does not allow it" {
     let d = ready_desk()?
     assert d.scene.focused() == field_id()
     d.hear(approval("write:1"))
-    assert d.shows(answer_button("allow"))
+    assert d.shows(answer_button(YES))
     assert d.scene.focused() == field_id()
     d.wait(1000)
     d.play([.Key { key: .Enter }, .Commit { text: "yes" }, .Key { key: .Enter }, .Key { key: .Space }])
@@ -88,43 +121,139 @@ test "a card does not take the focus, and Enter in the message field does not al
 test "a click on Allow counts only after the card was on screen for a moment" {
     let d = ready_desk()?
     d.hear(approval("write:1"))
-    d.click(answer_button("allow"))?
+    d.click(answer_button(YES))?
     assert d.answers().is_empty()
     d.wait(ARM_MS.to_u64() + 10)
-    d.click(answer_button("allow"))?
-    assert d.answers() == [true]
+    d.click(answer_button(YES))?
+    assert d.answers() == [Option.Some(YES)]
 }
 
 test "a double click on Allow does not allow the next request" {
     let d = ready_desk()?
     d.hear(approval("write:1"))
-    d.wait(ARM_MS.to_u64() + 10)
     d.hear(approval("write:2"))
-    d.click(answer_button("allow"))?
-    assert d.answers() == [true]
-    d.send(.Delivered { command: .Approve { request_id: "write:1", allow: true }, error: .None })
-    assert d.app.spaces.chat.cards[0].id == "write:2"
-    d.click(answer_button("allow"))?
-    assert d.answers() == [true]
+    // The second card waits as long as the first one, but nobody sees it.
+    d.wait(ARM_MS.to_u64() + 10)
+    d.click(answer_button(YES))?
+    assert d.answers() == [Option.Some(YES)]
+    d.send(.Delivered { command: .Choose { request_id: "write:1", option: YES }, error: .None })
+    assert d.app.spaces.chat.cards[0].request.request_id == "write:2"
+    d.click(answer_button(YES))?
+    assert d.answers() == [Option.Some(YES)]
+    d.wait(ARM_MS.to_u64() + 10)
+    d.click(answer_button(YES))?
+    assert d.answers() == [Option.Some(YES), .Some(YES)]
 }
 
-test "Deny works at once, and a cut request has no Allow" {
+test "Deny works at once, and a request that is not complete has no way to allow it" {
     let d = ready_desk()?
-    d.hear(.Approval { request: agent.ApprovalRequest { is_complete: false, ..agent.ApprovalRequest.new("run:1", "OpenCode asks to Run a command") } })
-    assert !d.shows(answer_button("allow"))
-    d.click(answer_button("deny"))?
-    assert d.answers() == [false]
+    d.ask(agent.ApprovalRequest { is_complete: false, ..usual("run:1") })
+    assert !d.shows(answer_button(0)) && !d.shows(answers_id().child(option_key(1)))
+    d.click(answer_button(2))?
+    assert d.answers() == [Option.Some(2u64)]
     assert d.scene.focused() == field_id()
 }
 
-test "a card that nobody answers goes away after five minutes" {
+test "an agent that offers no refusal can still be refused" {
     let d = ready_desk()?
-    d.hear(approval("write:1"))
-    d.wait(299_000)
-    assert d.shows(answer_button("deny"))
-    d.wait(2_000)
-    assert !d.shows(answer_button("deny"))
+    d.ask(agent.ApprovalRequest { options: [agent.ApprovalOption { name: "Go", kind: .AllowOnce }], ..usual("run:1") })
+    d.click(answers_id().child("refuse").child("place").child("press"))?
+    assert d.answers() == [Option<u64>.None]
+}
+
+test "a double click on Always allow asks, and does not allow" {
+    let d = ready_desk()?
+    d.ask(usual("run:1"))
+    d.wait(ARM_MS.to_u64() + 10)
+    let ask = answers_id().child(option_key(1)).child("ask").child("place").child("press")
+    let .Some(b) = d.scene.rect_of(ask) else { fail std.NotFound {} }
+    let (x, y) = (b.x + b.w * 0.5, b.y + b.h * 0.5)
+    d.play([.Move { x, y }, .Down { x, y }, .Up { x, y }])
+    let sure = answers_id().child(option_key(1)).child("sure").child("line")
+    assert d.shows(sure.child("yes"))
+    assert d.scene.focused() == sure.child("back")
+    d.play([.Down { x, y }, .Up { x, y }])
     assert d.answers().is_empty()
+    d.click(sure.child("yes"))?
+    assert d.answers().is_empty()
+    d.wait(ARM_MS.to_u64() + 10)
+    d.click(sure.child("yes"))?
+    assert d.answers() == [Option.Some(1u64)]
+}
+
+test "the words of the agent show beside each answer" {
+    let d = ready_desk()?
+    d.ask(usual("run:1"))
+    assert d.speaks(answers_id().child(option_key(0)).child("words")).contains("Allow once")
+    assert d.speaks(answers_id().child(option_key(2)).child("words")).contains("Reject")
+    let always = d.speaks(answers_id().child(option_key(1)).child("ask").child("words"))
+    assert always.contains("Not only this time") && always.contains("Always allow")
+}
+
+test "a line says that there is more of a request until its end is in view" {
+    let d = ready_desk()?
+    d.ask(usual("run:0"))
+    assert d.speaks(reach_line()).contains("This is all of the request.")
+    d.send(choose("run:0", 2))
+    d.send(.Delivered { command: .Choose { request_id: "run:0", option: 2 }, error: .None })
+    d.hear(.Approval { request: long_request(500) })
+    // Before the first look nobody knows.
+    assert d.speaks(reach_line()).contains("There can be more text below.")
+    let _ = d.settle()
+    assert d.speaks(reach_line()).contains("More below: about ")
+    let .Some(area) = d.scene.rect_of(request_area(d.app.spaces.chat.cards[0])) else { fail std.NotFound {} }
+    d.play([.Wheel { x: area.x + 50.0, y: area.y + 30.0, dy: 1.0e6 }])
+    d.wait(2_000)
+    assert d.settle() < 20
+    assert d.speaks(reach_line()).contains("This is the end of the request.")
+    d.click(frame_id().child("reach").child("down"))?
+    assert d.app.to_page == .Some((request_area(d.app.spaces.chat.cards[0]), true))
+}
+
+test "the line about the rest changes when one line is out of view" {
+    let d = ready_desk()?
+    let at_end = "This is all of the request."
+    let seen_all: Vec<bool> = []
+    for lines in 1..30u64 {
+        d.ask(long_request(lines))
+        let card = d.app.spaces.chat.cards[0].clone()
+        let .Some(area) = d.scene.rect_of(request_area(card)) else { fail std.NotFound {} }
+        let .Some(text) = d.scene.rect_of(request_area(card).child("list")) else { fail std.NotFound {} }
+        let fits = text.y + text.h - REQUEST_PAD <= area.y + area.h + 1.0
+        assert d.speaks(reach_line()).contains(at_end) == fits
+        seen_all.push(fits)
+        d.send(choose("run:1", 2))
+        d.app.spaces.chat.requests = []
+        d.send(.Delivered { command: .Choose { request_id: "run:1", option: 2 }, error: .None })
+    }
+    assert seen_all[0] && !seen_all[seen_all.len() - 1]
+}
+
+test "the answers stay in the window, and only the text near the window is drawn" {
+    for height in [480.0f32, 700.0, 1200.0] {
+        let d = ready_desk()?
+        d.play([.Resize { width: 1000.0, height }])
+        d.ask(long_request(10_000))
+        assert d.settle() < 20
+        for option in 0..3u64 {
+            let id = answers_id().child(option_key(option))
+            let .Some(b) = d.scene.rect_of(id) else { fail std.NotFound {} }
+            assert b.y > 0.0 && b.y + b.h < height
+        }
+        assert d.scene.node_count() < 400
+    }
+}
+
+test "folded lines of a change show after a press" {
+    let d = ready_desk()?
+    let (old, new) = ("", "")
+    for i in 0..30u64 { old.push("line $i\n") }
+    new = "${old}one more\n"
+    d.ask(agent.ApprovalRequest { parts: [.Change { path: "/a", before: .Some(old), after: new }], ..usual("run:1") })
+    let folded = request_area(d.app.spaces.chat.cards[0]).child("list").child(part_key(0)).index(2).child("folded")
+    assert !d.shows(folded.index(0))
+    d.click(folded.child("toggle"))?
+    assert d.shows(folded.index(0))
 }
 
 test "a person types and sends with the keyboard, and stops with the button" {

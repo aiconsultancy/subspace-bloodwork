@@ -1,4 +1,4 @@
-/// Which parts of a long transcript the window draws.
+/// Which parts of a long text the window draws, and how much of a request is out of view.
 ///
 /// `ui` lays out and paints each node of a scroll container, also far outside the window, so a frame of
 /// a long conversation takes long. A part outside the window is an empty box of the same height instead.
@@ -14,12 +14,17 @@ pub struct PartSize {
     pub near: bool
 }
 
-/// The parts that a frame showed, by view id. A part that is not here is drawn, and so measured.
+/// The parts of one scroll container that a frame showed, by view id. A part that is not here is drawn, and so
+/// measured.
 pub struct Sight {
     pub parts: std.BTreeMap<u64, PartSize> = std.BTreeMap.new()
     /// The width at which the heights are true.
     pub width: f32 = 0.0
 }
+
+/// How many points of the text of a request are above and below its visible part.
+@derive(Copy, Eq, Show)
+pub struct Reach { pub above: f32, pub below: f32 }
 
 /// The height of the empty box to draw for the part `id`, or `.None` to draw the part.
 pub fn Sight.skipped(s: Sight, id: ui.Id) -> Option<f32> {
@@ -29,25 +34,56 @@ pub fn Sight.skipped(s: Sight, id: ui.Id) -> Option<f32> {
     }
 }
 
-/// Looks at the last frame. True when the next one must draw other parts.
+/// Looks at the last frame. True when the next one must be different.
 pub fn Panel.look<M>(mut p: Panel, scene: ui.Scene<M>) -> bool {
-    let .Some(window) = scene.rect_of(rows_id()) else { return false }
-    let .Some(list) = scene.rect_of(list_id()) else { return false }
-    if list.w != p.sight.width {
-        let had = !p.sight.parts.is_empty()
-        p.sight.parts = std.BTreeMap.new()
-        p.sight.width = list.w
+    let window_h = scene.vp().h
+    let resized = window_h != p.window_h
+    p.window_h = window_h
+    let rows: Vec<ui.Id> = []
+    for row in p.rows {
+        let id = list_id().child(row.key)
+        for g in 0..row.finished_parts() { rows.push(id.child(part_key(g))) }
+        // The row that still grows is not one part.
+        if !is_streaming(row.id) { rows.push(id.child(REST)) }
+    }
+    let moved = p.sight.look(scene, rows_id(), list_id(), rows)
+    let read = p.look_at_card(scene)
+    resized || moved || read
+}
+
+priv fn Panel.look_at_card<M>(mut p: Panel, scene: ui.Scene<M>) -> bool {
+    if p.cards.is_empty() { return false }
+    let area = request_area(p.cards[0])
+    let list = area.child("list")
+    let parts: Vec<ui.Id> = [list.child(part_key(g)) for g in 0..card_parts(p.cards[0])]
+    let moved = p.card_sight.look(scene, area, list, parts)
+    let .Some(window) = scene.rect_of(area) else { return moved }
+    let .Some(text) = scene.rect_of(list) else { return moved }
+    // The space around the text is no text that somebody misses.
+    let (top, bottom) = (text.y + REQUEST_PAD, text.y + text.h - REQUEST_PAD)
+    let reach = Reach { above: hidden_part(window.y - top), below: hidden_part(bottom - window.y - window.h) }
+    if p.reach == .Some(reach) { return moved }
+    p.reach = .Some(reach)
+    true
+}
+
+/// Less than a point is a rounding error of the layout.
+priv fn hidden_part(points: f32) -> f32 { if points < 1.0 { 0.0 } else { points } }
+
+/// Notes the size and the place of each part of `list` in the scroll container `area`.
+priv fn Sight.look<M>(mut s: Sight, scene: ui.Scene<M>, area: ui.Id, list: ui.Id, parts: Vec<ui.Id>) -> bool {
+    let .Some(window) = scene.rect_of(area) else { return false }
+    let .Some(content) = scene.rect_of(list) else { return false }
+    if content.w != s.width {
+        let had = !s.parts.is_empty()
+        s.parts = std.BTreeMap.new()
+        s.width = content.w
         if had { return true }
     }
     let top = window.y - window.h * MARGIN
     let bottom = window.y + window.h * (1.0 + MARGIN)
     let changed = false
-    for row in p.rows {
-        let id = list_id().child(row.key)
-        for g in 0..row.finished_parts() { if p.sight.note(scene, id.child(part_key(g)), top, bottom) { changed = true } }
-        // The row that still grows is not one part.
-        if !is_streaming(row.id) && p.sight.note(scene, id.child(REST), top, bottom) { changed = true }
-    }
+    for id in parts { if s.note(scene, id, top, bottom) { changed = true } }
     changed
 }
 

@@ -26,6 +26,8 @@ pub enum Msg<M> {
     FocusSoon { id: ui.Id }
     Focus { id: ui.Id }
     ScrollPage { down: bool }
+    /// What the host watches for [[run_attended]] has news. The host looks after each turn.
+    Heard
     SetTheme { theme: dashboard.Theme }
     SetDensity { density: dashboard.Density }
     SwitchSpace { ix: u64 }
@@ -77,6 +79,8 @@ pub struct App<S, M> {
     pub following: Option<dashboard.Follow> = .None
     /// One page to scroll, down when true. [[run]] takes it.
     pub to_scroll: Option<bool> = .None
+    /// The same for one container of a Space.
+    pub to_page: Option<(ui.Id, bool)> = .None
     /// What to save or open. [[run]] takes them after each turn, because only it can reach the files.
     pub requests: Vec<Request> = []
     /// Whether the choices go to files. Without files they last for the run.
@@ -186,6 +190,7 @@ pub fn update<S: dashboard.SpaceSet<M>, M: std.Clone + std.Storable>(mut a: App<
         .FocusSoon { id } => cmds.after(std.time.millis(0), .Focus { id })
         .Focus { id } => cmds.focus(id)
         .ScrollPage { down } => a.to_scroll = .Some(down)
+        .Heard => {}
         .SetTheme { theme } => {
             a.theme = theme
             save_appearance_now(mut a)
@@ -247,6 +252,7 @@ priv fn settle<S: dashboard.SpaceSet<M>, M: std.Clone + std.Storable>(mut a: App
             .Opened { id } => a.recent_items[from_ix] = core.palette.push_recent(a.recent_items[from_ix], move id, MAX_RECENT)
             .Copy { text } => a.to_copy = .Some(move text)
             .Reveal { id } => a.to_reveal = .Some(id)
+            .Page { id, down } => a.to_page = .Some((id, down))
             .Follow { id } => if !(a.following is .Some(f) && f.id == id) { a.following = .Some(dashboard.Follow { id }) }
             .Navigate { space, item } => match a.find(space) {
                 .Some(ix) if a.on[ix] => cmds.send(.Show { ix, item: move item })

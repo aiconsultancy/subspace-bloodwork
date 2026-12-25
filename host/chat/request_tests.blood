@@ -1,0 +1,128 @@
+namespace chat
+
+priv fn asking(move parts: Vec<agent.ApprovalPart>) -> agent.ApprovalRequest {
+    agent.ApprovalRequest { call_id: .Some("c1"), parts, ..agent.ApprovalRequest.new("r-1", "OpenCode asks to Run") }
+}
+
+/// The pieces after the title.
+priv fn pieces_of(move parts: Vec<agent.ApprovalPart>) -> Vec<Piece> { request_pieces(asking(move parts))[1..].to_vec() }
+
+priv fn value(depth: u64, name: str, note: str, text: str) -> Piece { .Value { depth, name: .Some(name.clone()), note: note.clone(), text: text.clone() } }
+
+test "arguments show each list, object and value" {
+    let json = r#"{"command":"ls -la","options":{"depth":2,"flags":["-r",null,true],"none":{}},"empty":[],"seven":"7","blank":"","padded":" x"}"#
+    assert pieces_of([.Arguments { json }]) == [
+        Piece.Head { label: "Arguments", about: "", note: "" }
+        value(0, "command", "", "ls -la")
+        value(0, "options", "3 fields", "")
+        value(1, "depth", "", "2")
+        value(1, "flags", "list, 3 items", "")
+        value(2, "1.", "", "-r")
+        value(2, "2.", "", "null")
+        value(2, "3.", "", "true")
+        value(1, "none", "no fields", "")
+        value(0, "empty", "list, empty", "")
+        value(0, "seven", "text", "7")
+        value(0, "blank", "empty text", "")
+        value(0, "padded", "white space at an end", " x")
+    ]
+}
+
+test "a name that comes two times shows two times" {
+    let pieces = pieces_of([.Arguments { json: r#"{"path":"a","path":"b"}"# }])
+    assert pieces[1..].to_vec() == [value(0, "path", "", "a"), value(0, "path", "", "b")]
+}
+
+test "arguments that were cut show as they came" {
+    let json = r#"{"command":"echo one && ec"#
+    assert pieces_of([.Arguments { json: json.clone() }])[1] == .Value { depth: 0, name: .None, note: "", text: json }
+}
+
+test "a value shows its lines, and what does not show" {
+    let json = "{\"command\":${std.json.encode("ls \u{202e}x\u{a0}y\n\trm \\n")}}"
+    assert pieces_of([.Arguments { json }])[1] == value(0, "command", "", "ls \\u{202e}x\\u{00a0}y\n→   rm \\n")
+}
+
+/// The text of all pieces, with a line break only where the request has one.
+priv fn read_back(pieces: Vec<Piece>) -> str {
+    let out = ""
+    let first = true
+    for piece in pieces {
+        let (note, text): (str, str) = match piece {
+            .Value { note, text, .. } | .Lines { note, text, .. } => (note.clone(), text.clone())
+            _ => { continue }
+        }
+        if !first && note != "the same line" { out.push("\n") }
+        out.push(text)
+        first = false
+    }
+    out
+}
+
+test "a long text is whole, in pieces that a window can draw" {
+    let many = ""
+    for i in 0..5000u64 { many.push("line $i é\n") }
+    for text in [many, "é".repeat(50_000), "x\n".repeat(39), "", "\n\n"] {
+        let pieces = pieces_of([.Text { text: text.clone() }])[1..].to_vec()
+        assert read_back(pieces) == text
+        for piece in pieces { assert piece is .Value { text: shown, .. } && shown.len() <= PIECE_BYTES + 1 && std.text.lines(shown).len() <= PIECE_LINES }
+    }
+}
+
+test "each piece of a long argument stays in the column of the values" {
+    let json = "{\"command\":${std.json.encode("echo\n".repeat(100))}}"
+    let pieces = pieces_of([.Arguments { json }])[1..].to_vec()
+    assert pieces.len() == 3
+    for i in 0..3u64 { assert pieces[i] is .Value { name: .Some(name), .. } && name == (if i == 0 { "command" } else { "" }) }
+}
+
+priv fn change(before: Option<str>, after: str) -> Vec<Piece> { pieces_of([.Change { path: "/work/a.txt", before: before.clone(), after: after.clone() }]) }
+
+test "a change shows the lines that go and come, and folds a long unchanged run" {
+    let (old, new) = ("", "")
+    for i in 1..41u64 {
+        old.push("line $i\n")
+        new.push(if i == 20 { "line twenty\n" } else { "line $i\n" })
+    }
+    let pieces = change(.Some(old), new)
+    assert pieces[0] == .Head { label: "Change of a file", about: "/work/a.txt", note: "1 removed, 1 added" }
+    assert pieces[1] is .Folded { count: 16, texts, .. } && texts[0].starts_with("line 1\n") && texts[0].ends_with("line 16")
+    assert pieces[2] == .Lines { kind: .Same, note: "", text: "line 17\nline 18\nline 19" }
+    assert pieces[3] == .Lines { kind: .Removed, note: "", text: "line 20" }
+    assert pieces[4] == .Lines { kind: .Added, note: "", text: "line twenty" }
+    assert pieces[5] == .Lines { kind: .Same, note: "", text: "line 21\nline 22\nline 23" }
+    assert pieces[6] is .Folded { count: 17, .. }
+    assert pieces.len() == 7
+}
+
+test "a change of only the last line break or of nothing says so" {
+    let pieces = change(.Some("a\n"), "a")
+    assert pieces[1] == .Lines { kind: .Removed, note: "", text: "a" }
+    assert pieces[2] == .Lines { kind: .Added, note: "no line break at the end", text: "a" }
+    assert change(.Some("a\n"), "a\n")[0] == .Head { label: "Change of a file", about: "/work/a.txt", note: "the text before and after is the same" }
+    assert change(.None, "")[0] == .Head { label: "New file, as the agent says", about: "/work/a.txt", note: "empty" }
+    assert change(.None, "a\nb\n")[1] == .Lines { kind: .Added, note: "", text: "a\nb" }
+}
+
+test "a masked line that looks unchanged says that it can differ" {
+    let text = "a\ntoken=[redacted]\nb\n"
+    let request = agent.ApprovalRequest { is_masked: true, ..asking([.Change { path: "a", before: .Some(text.clone()), after: text.clone() }]) }
+    let pieces = request_pieces(request)
+    assert pieces[1] is .Head { note, .. } && note == "only masked text can differ"
+    assert pieces.contains(.Lines { kind: .Unclear, note: "", text: "token=[redacted]" })
+    // The agent can write the same word itself. Then nothing is behind it.
+    assert !change(.Some(text.clone()), text).any({ piece => piece is .Lines { kind: .Unclear, .. } })
+}
+
+test "every other part shows, and the long words of an answer" {
+    let long = "Allow ${"very ".repeat(20)}much"
+    let request = agent.ApprovalRequest {
+        options: [agent.ApprovalOption { name: long.clone(), kind: .AllowOnce }]
+        ..asking([.Text { text: "Why" }, .Places { paths: ["/a:3", "/b"] }, .Other { json: r#"{"type":"terminal","terminalId":"t-1"}"# }])
+    }
+    let pieces = request_pieces(request)
+    for text in ["OpenCode asks to Run", "Why", "/a:3", "/b", "terminal", "t-1", long.clone()] {
+        assert pieces.any({ piece => piece is .Value { text: shown, .. } && shown == text })
+    }
+    assert short_name(long) is .None && short_name("Always\nallow") == .Some("Always\\nallow")
+}

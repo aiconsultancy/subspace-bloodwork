@@ -33,8 +33,8 @@ priv fn Row.push(mut row: Row, more: str) {
     if row.kind is .Thinking { row.text.source.push(more) } else { row.text.append(more) }
 }
 
-/// A complete row takes the place of the streamed row of its kind, and then of the row that it
-/// updates: a tool call by its `call_id`, another row by its id.
+/// A complete row takes the place of the streamed row of its kind, and then of the row with its id. The id of a tool
+/// call is unique in the chat; its `call_id` is not, because an agent that was replaced can use it again.
 pub fn upsert(mut rows: Vec<Row>, row: agent.TranscriptEntry) {
     let kind = row.entry.kind()
     if !(row.entry is .Tool { .. }) && rows.find_index({ known => is_streaming(known.id) && known.kind == kind }) is .Some(at)
@@ -45,10 +45,7 @@ pub fn upsert(mut rows: Vec<Row>, row: agent.TranscriptEntry) {
     }
     let next = Row.new(row.id, row.entry)
     rows.retain { known => !(is_streaming(known.id) && known.kind == next.kind) }
-    let at = match next.call {
-        .Some(call) => rows.find_index { known => known.call is .Some(open) && open.call_id == call.call_id }
-        .None => rows.find_index { known => known.id == next.id }
-    }
+    let at = rows.find_index { known => known.id == next.id }
     match at {
         .Some(i) => rows[i] = next
         .None => rows.push(next)

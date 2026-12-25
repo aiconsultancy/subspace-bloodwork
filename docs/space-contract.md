@@ -82,6 +82,7 @@ A Space asks the shell for something with `out.events`:
 | `Navigate` | shows another Space and opens an item in it |
 | `Copy` | puts the text on the clipboard |
 | `Reveal` | scrolls until a control is in view, then gives it the focus |
+| `Page` | moves a scroll container by one page |
 | `Follow` | keeps the end of a scroll container in view while it grows, until the person scrolls up |
 
 `out.cmds` holds `ui` effects, such as a timer or a focus change. The shell
@@ -109,8 +110,8 @@ duplicate id, a missing title, and a board of the product that has no Space.
 and `shell.update` are ordinary functions, so a test can run the full app
 without a window. `shell.run` opens the window and serves the files through
 `shell.Store`: `Store.system().load()` gives the saved choices for `App.new` and
-`App.restore`. `shell.run_attended` also calls the app after each frame. The app can then give a
-Space the events of work on another task, as `chat` does.
+`App.restore`. `shell.run_attended` also watches a file descriptor and calls the app after each
+turn. The app can then give a Space the events of work on another task, as `chat` does.
 
 Settings saves to `config.json` and `state.json` in the folders of the product. When
 `config.json` changed after Settings opened, the save is refused, the dialog shows

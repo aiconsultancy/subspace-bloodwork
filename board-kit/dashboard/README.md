@@ -30,6 +30,8 @@ commands, `contrast`, and parts of `tokens`, `action`, `icon_button`, `fields`,
 - `contrast.parse` reads `#` colours, `black` and `white`, with an opacity in
   percent. It does not read the Tailwind colour names of GPUI Kit.
 - `Density` has two values, not the table of density tokens.
+- `Event.Page` is new, for a button that moves a scroll container.
+- `Intent.Danger` is new, for an action with a lasting effect.
 - `Event.Follow` is new. A Space here cannot hold a scroll handle, so the shell keeps
   the end of a growing container in view.
 - `button_off` is new: a button that does nothing yet, which `ui` cannot draw.

@@ -29,6 +29,14 @@ test "a tool call keeps one row from start to completion" {
     assert rows.len() == 2
 }
 
+test "a call of a new agent does not change the row of an old one" {
+    let rows: Vec<Row> = []
+    upsert(mut rows, row("tool:0:c1", call("c1", .Done, "3 risks")))
+    upsert(mut rows, row("tool:1:c1", call("c1", .Running, "")))
+    assert rows.len() == 2
+    assert rows[0].call is .Some(old) && old.status is .Done
+}
+
 test "reasoning deltas stream into one thinking row" {
     let rows: Vec<Row> = []
     for text in ["step ", "one"] { append(mut rows, .Thinking, text) }
