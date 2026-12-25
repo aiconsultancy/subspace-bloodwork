@@ -1,0 +1,459 @@
+/// `Date.parse` as V8 does it: the ES5 date time format first, then the legacy
+/// parser that accepts `Sep 1, 2026`, `1/9/2026` and much else. The chart
+/// depends on it to know which columns are dates and where a date falls.
+// greybeard: a time with no zone reads as UTC, where JavaScript takes the
+// machine's zone; a non-ASCII byte reads as a letter.
+namespace charts.flint
+
+@derive(Copy, Eq)
+priv enum TokenKind {
+    Number
+    Symbol
+    Month
+    AmPm
+    Zone
+    TimeMark
+    Word
+    Space
+    Other
+    End
+}
+
+/// `value` is the number, the symbol's byte or the keyword's value; `len` the
+/// bytes the token took.
+@derive(Copy)
+priv struct Token {
+    kind: TokenKind
+    value: i64 = 0
+    len: u64 = 0
+}
+
+priv struct Scanner {
+    text: Vec<u8>
+    at: u64 = 0
+    next: Token = Token { kind: .End }
+}
+
+priv fn keyword(word: str, len: u64) -> Token {
+    let token = match word {
+        "jan" => Token { kind: .Month, value: 1 },
+        "feb" => Token { kind: .Month, value: 2 },
+        "mar" => Token { kind: .Month, value: 3 },
+        "apr" => Token { kind: .Month, value: 4 },
+        "may" => Token { kind: .Month, value: 5 },
+        "jun" => Token { kind: .Month, value: 6 },
+        "jul" => Token { kind: .Month, value: 7 },
+        "aug" => Token { kind: .Month, value: 8 },
+        "sep" => Token { kind: .Month, value: 9 },
+        "oct" => Token { kind: .Month, value: 10 },
+        "nov" => Token { kind: .Month, value: 11 },
+        "dec" => Token { kind: .Month, value: 12 },
+        "am" => Token { kind: .AmPm },
+        "pm" => Token { kind: .AmPm, value: 12 },
+        "ut" => Token { kind: .Zone },
+        "utc" => Token { kind: .Zone },
+        "gmt" => Token { kind: .Zone },
+        "z" => Token { kind: .Zone },
+        "cdt" => Token { kind: .Zone, value: -5 },
+        "cst" => Token { kind: .Zone, value: -6 },
+        "edt" => Token { kind: .Zone, value: -4 },
+        "est" => Token { kind: .Zone, value: -5 },
+        "mdt" => Token { kind: .Zone, value: -6 },
+        "mst" => Token { kind: .Zone, value: -7 },
+        "pdt" => Token { kind: .Zone, value: -7 },
+        "pst" => Token { kind: .Zone, value: -8 },
+        "t" => Token { kind: .TimeMark },
+        _ => Token { kind: .Word },
+    }
+    // Only a month's name may be longer than its three letters.
+    let kind = if len > 3 && token.kind != .Month { TokenKind.Word } else { token.kind }
+    Token { kind, value: token.value, len }
+}
+
+priv fn is_space(b: u8) -> bool { b == ' ' || (b >= 9 && b <= 13) }
+
+priv fn scan(mut s: Scanner) -> Token {
+    let n = s.text.len()
+    let from = s.at
+    if from >= n { return Token { kind: .End } }
+    let first = s.text[from]
+    if is_digit(first) {
+        let value: i64 = 0
+        let significant: u64 = 0
+        while s.at < n && s.text[s.at] == '0' { s.at += 1 }
+        while s.at < n && is_digit(s.text[s.at]) {
+            if significant < 9 { value = value * 10 + (s.text[s.at] - '0').to_i64() }
+            significant += 1
+            s.at += 1
+        }
+        return Token { kind: .Number, value, len: s.at - from }
+    }
+    if first == ':' || first == '-' || first == '+' || first == '.' || first == ')' {
+        s.at += 1
+        return Token { kind: .Symbol, value: first.to_i64(), len: 1 }
+    }
+    if first >= 'A' {
+        let word = ""
+        while s.at < n && s.text[s.at] >= 'A' {
+            if s.at - from < 3 {
+                let b = s.text[s.at]
+                word.push(if b < 128 { letter(b) } else { "?" })
+            }
+            s.at += 1
+        }
+        return keyword(word, s.at - from)
+    }
+    if is_space(first) {
+        while s.at < n && is_space(s.text[s.at]) { s.at += 1 }
+        return Token { kind: .Space, len: s.at - from }
+    }
+    if first == '(' {
+        let balance: i64 = 0
+        loop {
+            if s.text[s.at] == ')' { balance -= 1 } else if s.text[s.at] == '(' { balance += 1 }
+            s.at += 1
+            if balance <= 0 || s.at >= n { break }
+        }
+        return Token { kind: .Other }
+    }
+    s.at += 1
+    Token { kind: .Other, len: 1 }
+}
+
+priv const LETTERS: str = "abcdefghijklmnopqrstuvwxyz"
+
+priv fn letter(b: u8) -> str {
+    let lower = std.text.ascii_lower(b)
+    if lower < 'a' || lower > 'z' { return "?" }
+    let at = (lower - 'a').to_u64()
+    LETTERS[at..at + 1].clone()
+}
+
+priv fn take(mut s: Scanner) -> Token {
+    let token = s.next
+    s.next = scan(mut s)
+    token
+}
+
+priv fn is_symbol(token: Token, symbol: u8) -> bool {
+    token.kind == .Symbol && token.value == symbol.to_i64()
+}
+
+priv fn skip_symbol(mut s: Scanner, symbol: u8) -> bool {
+    if !is_symbol(s.next, symbol) { return false }
+    let _ = take(mut s)
+    true
+}
+
+priv fn is_sign(token: Token) -> bool { is_symbol(token, '+') || is_symbol(token, '-') }
+
+priv fn is_zulu(token: Token) -> bool { token.kind == .Zone && token.len == 1 }
+
+priv fn fixed_number(token: Token, len: u64, lo: i64, hi: i64) -> bool {
+    token.kind == .Number && token.len == len && token.value >= lo && token.value <= hi
+}
+
+priv fn milliseconds(token: Token) -> i64 {
+    if token.len == 1 { return token.value * 100 }
+    if token.len == 2 { return token.value * 10 }
+    let value = token.value
+    let len = if token.len > 9 { 9 } else { token.len }
+    while len > 3 {
+        value = value / 10
+        len -= 1
+    }
+    value
+}
+
+/// The day, time and zone read so far.
+priv struct Parts {
+    day: Vec<i64> = []
+    month_name: Option<i64> = .None
+    iso: bool = false
+    time: Vec<i64> = []
+    hour_offset: Option<i64> = .None
+    sign: Option<i64> = .None
+    zone_hour: Option<i64> = .None
+    zone_minute: Option<i64> = .None
+}
+
+priv fn add_day(mut p: Parts, n: i64) -> bool {
+    if p.day.len() >= 3 { return false }
+    p.day.push(n)
+    true
+}
+
+priv fn add_time(mut p: Parts, n: i64) -> bool {
+    if p.time.len() >= 4 { return false }
+    p.time.push(n)
+    true
+}
+
+priv fn pad(mut list: Vec<i64>, len: u64, with: i64) {
+    list.reserve(len)
+    while list.len() < len { list.push(with) }
+}
+
+priv fn finish_time(mut p: Parts, n: i64) {
+    let _ = add_time(mut p, n)
+    pad(mut p.time, 4, 0)
+}
+
+priv fn expects_time(p: Parts, n: i64) -> bool {
+    let at = p.time.len()
+    (at == 1 && n >= 0 && n <= 59) || (at == 2 && n >= 0 && n <= 59) || (at == 3 && n >= 0 && n <= 999)
+}
+
+priv fn set_zone(mut p: Parts, hours: i64) {
+    p.sign = .Some(if hours < 0 { -1 } else { 1 })
+    p.zone_hour = .Some(if hours < 0 { -hours } else { hours })
+    p.zone_minute = .Some(0)
+}
+
+@derive(Copy)
+priv enum Es5 {
+    Done
+    Invalid
+    /// Leave this token and the rest to the legacy parser.
+    Legacy { token: Token }
+}
+
+priv fn es5(mut s: Scanner, mut p: Parts) -> Es5 {
+    if is_sign(s.next) {
+        let sign_token = take(mut s)
+        if !(s.next.kind == .Number && s.next.len == 6) { return .Legacy(sign_token) }
+        let sign: i64 = if is_symbol(sign_token, '-') { -1 } else { 1 }
+        let year = take(mut s).value
+        if sign < 0 && year == 0 { return .Legacy(sign_token) }
+        let _ = add_day(mut p, sign * year)
+    } else if s.next.kind == .Number && s.next.len == 4 {
+        let _ = add_day(mut p, take(mut s).value)
+    } else {
+        return .Legacy(take(mut s))
+    }
+    if skip_symbol(mut s, '-') {
+        if !fixed_number(s.next, 2, 1, 12) { return .Legacy(take(mut s)) }
+        let _ = add_day(mut p, take(mut s).value)
+        if skip_symbol(mut s, '-') {
+            if !fixed_number(s.next, 2, 1, 31) { return .Legacy(take(mut s)) }
+            let _ = add_day(mut p, take(mut s).value)
+        }
+    }
+    if s.next.kind != .TimeMark {
+        if s.next.kind != .End { return .Legacy(take(mut s)) }
+    } else {
+        let _ = take(mut s)
+        if !fixed_number(s.next, 2, 0, 24) { return .Invalid }
+        let midnight = s.next.value == 24
+        let _ = add_time(mut p, take(mut s).value)
+        if !skip_symbol(mut s, ':') { return .Invalid }
+        if !fixed_number(s.next, 2, 0, 59) || (midnight && s.next.value > 0) { return .Invalid }
+        let _ = add_time(mut p, take(mut s).value)
+        if skip_symbol(mut s, ':') {
+            if !fixed_number(s.next, 2, 0, 59) || (midnight && s.next.value > 0) { return .Invalid }
+            let _ = add_time(mut p, take(mut s).value)
+            if skip_symbol(mut s, '.') {
+                if s.next.kind != .Number || (midnight && s.next.value > 0) { return .Invalid }
+                let _ = add_time(mut p, milliseconds(take(mut s)))
+            }
+        }
+        if is_zulu(s.next) {
+            let _ = take(mut s)
+            set_zone(mut p, 0)
+        } else if is_sign(s.next) {
+            p.sign = .Some(if is_symbol(take(mut s), '-') { -1 } else { 1 })
+            if s.next.kind == .Number && s.next.len == 4 {
+                let both = take(mut s).value
+                if both / 100 > 23 || both % 100 > 59 { return .Invalid }
+                p.zone_hour = .Some(both / 100)
+                p.zone_minute = .Some(both % 100)
+            } else {
+                if !fixed_number(s.next, 2, 0, 23) { return .Invalid }
+                p.zone_hour = .Some(take(mut s).value)
+                if !skip_symbol(mut s, ':') { return .Invalid }
+                if !fixed_number(s.next, 2, 0, 59) { return .Invalid }
+                p.zone_minute = .Some(take(mut s).value)
+            }
+        }
+        if s.next.kind != .End { return .Invalid }
+    }
+    if p.sign.is_none() && p.time.is_empty() { set_zone(mut p, 0) }
+    p.iso = true
+    .Done
+}
+
+priv fn legacy(mut s: Scanner, mut p: Parts, first: Token) -> bool {
+    let has_number = !p.day.is_empty()
+    let token = first
+    while token.kind != .End {
+        if token.kind == .Number {
+            has_number = true
+            let n = token.value
+            if skip_symbol(mut s, ':') {
+                if skip_symbol(mut s, ':') {
+                    if !p.time.is_empty() { return false }
+                    let _ = add_time(mut p, n)
+                    let _ = add_time(mut p, 0)
+                } else {
+                    if !add_time(mut p, n) { return false }
+                    let _ = skip_symbol(mut s, '.')
+                }
+            } else if skip_symbol(mut s, '.') && expects_time(p, n) {
+                let _ = add_time(mut p, n)
+                if s.next.kind != .Number { return false }
+                finish_time(mut p, milliseconds(take(mut s)))
+            } else if p.zone_hour.is_some() && p.zone_minute.is_none() && n >= 0 && n <= 59 {
+                p.zone_minute = .Some(n)
+            } else if expects_time(p, n) {
+                finish_time(mut p, n)
+                let peek = s.next
+                if peek.kind != .End && peek.kind != .Space && !is_zulu(peek) && !is_sign(peek) { return false }
+            } else {
+                if !add_day(mut p, n) { return false }
+                let _ = skip_symbol(mut s, '-')
+            }
+        } else if token.kind == .AmPm && !p.time.is_empty() {
+            p.hour_offset = .Some(token.value)
+        } else if token.kind == .Month {
+            p.month_name = .Some(token.value)
+            let _ = skip_symbol(mut s, '-')
+        } else if token.kind == .Zone && has_number {
+            set_zone(mut p, token.value)
+        } else if token.kind == .Word || token.kind == .Zone || token.kind == .AmPm || token.kind == .TimeMark {
+            if has_number || s.next.kind == .Number { return false }
+        } else if is_sign(token) && (is_utc(p) || !p.time.is_empty()) {
+            p.sign = .Some(if is_symbol(token, '-') { -1 } else { 1 })
+            let n: i64 = 0
+            let len: u64 = 0
+            if s.next.kind == .Number {
+                let digits = take(mut s)
+                n = digits.value
+                len = digits.len
+            }
+            has_number = true
+            if is_symbol(s.next, ':') {
+                p.zone_hour = .Some(n)
+                p.zone_minute = .None
+            } else if len == 1 || len == 2 {
+                p.zone_hour = .Some(n)
+                p.zone_minute = .Some(0)
+            } else if len == 3 || len == 4 {
+                p.zone_hour = .Some(n / 100)
+                p.zone_minute = .Some(n % 100)
+            } else {
+                return false
+            }
+        } else if (is_sign(token) || is_symbol(token, ')')) && has_number {
+            return false
+        }
+        token = take(mut s)
+    }
+    true
+}
+
+priv fn is_utc(p: Parts) -> bool {
+    p.zone_hour == .Some(0) && (p.zone_minute ?? 0) == 0
+}
+
+/// Days since 1970-01-01; a day past the month's end runs into the next.
+priv fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = (if y >= 0 { y } else { y - 399 }) / 400
+    let year_of_era = y - era * 400
+    let shifted = (month + 9) % 12
+    let day_of_year = (153 * shifted + 2) / 5 + day - 1
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year
+    era * 146097 + day_of_era - 719468
+}
+
+priv fn compose(mut p: Parts) -> Option<f64> {
+    if p.day.is_empty() { return .None }
+    pad(mut p.day, 3, 1)
+    let a = p.day[0]
+    let b = p.day[1]
+    let c = p.day[2]
+    let year: i64 = 0
+    let month: i64 = 0
+    let day: i64 = 0
+    let is_day = a >= 1 && a <= 31
+    match p.month_name {
+        .None => {
+            if p.iso || !is_day {
+                year = a
+                month = b
+                day = c
+            } else {
+                month = a
+                day = b
+                year = c
+            }
+        },
+        .Some(named) => {
+            month = named
+            if !is_day {
+                year = a
+                day = b
+            } else {
+                day = a
+                year = b
+            }
+        },
+    }
+    if !p.iso {
+        if year >= 0 && year <= 49 { year += 2000 } else if year >= 50 && year <= 99 { year += 1900 }
+    }
+    if month < 1 || month > 12 || day < 1 || day > 31 || year < -300_000 || year > 300_000 { return .None }
+
+    pad(mut p.time, 4, 0)
+    let hour = p.time[0]
+    let minute = p.time[1]
+    let second = p.time[2]
+    let milli = p.time[3]
+    if p.hour_offset is .Some(offset) {
+        if hour < 0 || hour > 12 { return .None }
+        hour = hour % 12 + offset
+    }
+    let in_range = hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59 && second >= 0 && second <= 59
+        && milli >= 0 && milli <= 999
+    if !in_range && !(hour == 24 && minute == 0 && second == 0 && milli == 0) { return .None }
+
+    let offset: i64 = match p.sign {
+        .Some(sign) => sign * ((p.zone_hour ?? 0) * 3600 + (p.zone_minute ?? 0) * 60),
+        .None => 0,
+    }
+    let seconds = days_from_civil(year, month, day) * 86400 + hour * 3600 + minute * 60 + second - offset
+    let at = (seconds * 1000 + milli).to_f64()
+    if at.abs() > 8_640_000_000_000_000.0 { .None } else { .Some(at) }
+}
+
+/// `Date.parse(text)` in milliseconds since the epoch; `.None` for NaN.
+priv fn date_parse(text: str) -> Option<f64> {
+    let s = Scanner { text: std.bytes.of_str(text) }
+    s.next = scan(mut s)
+    let p = Parts {}
+    match es5(mut s, mut p) {
+        .Done => {},
+        .Invalid => return .None,
+        .Legacy { token } => {
+            if !legacy(mut s, mut p, token) { return .None }
+        },
+    }
+    compose(mut p)
+}
+
+priv fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// `new Date(ms).toISOString()` for a time between the years 0 and 9999.
+priv fn iso_string(ms: f64) -> str {
+    let total = ms.to_i64()
+    let days = total / 86_400_000
+    let rest = total % 86_400_000
+    if rest < 0 {
+        days -= 1
+        rest += 86_400_000
+    }
+    let date = std.time.format_date(std.time.civil_from_days(days))
+    let milli = rest % 1000
+    let pad = if milli < 10 { "00" } else if milli < 100 { "0" } else { "" }
+    "${date}T${two(rest / 3_600_000)}:${two(rest / 60_000 % 60)}:${two(rest / 1000 % 60)}.$pad${milli}Z"
+}

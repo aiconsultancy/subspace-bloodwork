@@ -1,0 +1,556 @@
+/// The eight Chart.js templates, written straight into the chart model.
+namespace charts.flint
+
+/// The chart types this compiler draws.
+@derive(Copy, Eq)
+priv enum Kind {
+    Bar
+    StackedBar
+    GroupedBar
+    Line
+    Area
+    Pie
+    Doughnut
+    Scatter
+}
+
+priv fn kind_of(name: str) -> Option<Kind> {
+    match name {
+        "Bar Chart" => .Some(.Bar),
+        "Stacked Bar Chart" => .Some(.StackedBar),
+        "Grouped Bar Chart" => .Some(.GroupedBar),
+        "Line Chart" => .Some(.Line),
+        "Area Chart" => .Some(.Area),
+        "Pie Chart" => .Some(.Pie),
+        "Doughnut Chart" => .Some(.Doughnut),
+        "Scatter Plot" => .Some(.Scatter),
+        _ => .None,
+    }
+}
+
+priv fn is_bar(kind: Kind) -> bool { kind == .Bar || kind == .StackedBar || kind == .GroupedBar }
+
+/// Everything about a chart but its rows.
+priv struct Chart {
+    kind: Kind
+    encodings: Vec<Encoding>
+    semantics: Vec<Sem>
+    /// The `chartProperties` object, with invalid options removed.
+    properties: std.json.Value
+    display_names: std.json.Value
+    width: f64
+    height: f64
+    stretch_x: f64
+    stretch_y: f64
+}
+
+/// A chart before its limits are checked.
+priv struct Drawing {
+    kind: charts.ChartKind
+    horizontal: bool = false
+    stacked: bool = false
+    labels: Vec<str> = []
+    /// Whether the chart has a list of labels for a note to go on.
+    takes_notes: bool = true
+    category_title: str = ""
+    value_title: str = ""
+    series: Vec<charts.Series> = []
+    legend: bool = false
+}
+
+priv fn property(chart: Chart, key: str) -> str {
+    text_member(chart.properties, key)
+}
+
+/// Whether the channel is drawn as categories: a grouped bar chart makes its
+/// banded axis discrete whatever the column is.
+priv fn drawn_discrete(chart: Chart, channel: str) -> bool {
+    let .Some(sem) = sem_of(chart.semantics, channel) else { return false }
+    if is_discrete(sem.typ) { return true }
+    chart.kind == .GroupedBar && banded_axis(chart) == channel
+}
+
+priv fn banded_axis(chart: Chart) -> str {
+    let .Some(x) = sem_of(chart.semantics, "x") else { return "" }
+    let .Some(y) = sem_of(chart.semantics, "y") else { return "" }
+    if is_discrete(x.typ) { return "x" }
+    if is_discrete(y.typ) { return "y" }
+    if x.typ == .Quantitative && y.typ != .Quantitative { return "y" }
+    "x"
+}
+
+priv fn palette(chart: Chart, table: Table, rows: [u64]) -> Vec<u32> {
+    let order: Vec<str> = if chart.kind == .GroupedBar { ["group", "color"] } else { ["color", "group"] }
+    for channel in order {
+        let .Some(sem) = sem_of(chart.semantics, channel) else { continue }
+        if encoding_of(chart.encodings, channel) is .Some(encoding) {
+            if named_palette(encoding.scheme) is .Some(named) { return named }
+        }
+        let scheme = if sem.scheme == .Categorical && (sem.semantic == "Rank" || (sem.typ == .Temporal && channel == "color")) {
+            Scheme.Sequential
+        } else {
+            sem.scheme
+        }
+        return palette_for(scheme, distinct_count(cells_at(table, sem.field, rows)))
+    }
+    palette_for(.Categorical, 0)
+}
+
+priv fn shown_name(chart: Chart, name: str) -> str {
+    if !name.is_empty() {
+        if chart.display_names.get_view(name) is .Some(shown) {
+            if shown.as_str() is .Some(text) { return text }
+        }
+    }
+    name.clone()
+}
+
+/// Add a dataset drawn on axes, numbering one without a name.
+priv fn push_series(
+    mut drawing: Drawing,
+    chart: Chart,
+    name: str,
+    move values: Vec<Option<f64>>,
+    move points: Vec<charts.Point>,
+    color: Option<u32>,
+) {
+    let shown = shown_name(chart, name)
+    let label = if shown.is_empty() { "Series ${drawing.series.len() + 1}" } else { shown }
+    drawing.series.push(charts.Series { label, values, points, color })
+}
+
+/// Text values in order of appearance, without the nulls.
+priv fn categories_of(values: [Cell], order: [str]) -> Vec<str> {
+    let seen = keys_new()
+    for value in values {
+        if !cell_nullish(value) { let _ = keys_add(mut seen, cell_text(value)) }
+    }
+    let out = seen.list.clone()
+    if !order.is_empty() {
+        let places = keys_new()
+        for name in order { let _ = keys_add(mut places, name) }
+        out.sort_by { a, b => (keys_find(places, a) ?? std.u64.MAX).cmp(keys_find(places, b) ?? std.u64.MAX) }
+    }
+    out
+}
+
+/// The sum of `values` for each category; `.None` where a category has none.
+priv fn aligned(names: [Cell], values: [Cell], picked: [u64], categories: [str]) -> Vec<Option<f64>> {
+    let totals = keys_new()
+    let sums: Vec<f64> = []
+    for i in picked {
+        if cell_nullish(values[i]) { continue }
+        let n = cell_number(values[i])
+        if n.is_nan() { continue }
+        let at = keys_add(mut totals, cell_or_empty(names[i]))
+        if at == sums.len() { sums.push(0.0) }
+        sums[at] += n
+    }
+    let out: Vec<Option<f64>> = []
+    for category in categories {
+        match keys_find(totals, category) {
+            .Some(at) => out.push(if sums[at].is_finite() { .Some(sums[at]) } else { .None }),
+            .None => out.push(.None),
+        }
+    }
+    out
+}
+
+/// The places of each distinct `String(cell ?? "")`, in order of appearance.
+priv struct Groups {
+    names: Keys
+    places: Vec<Vec<u64>>
+}
+
+priv fn grouped(values: [Cell]) -> Groups {
+    let names = keys_new()
+    let places: Vec<Vec<u64>> = []
+    for i in 0..values.len() {
+        let at = keys_add(mut names, cell_or_empty(values[i]))
+        if at == places.len() { places.push([]) }
+        places[at].push(i)
+    }
+    Groups { names, places }
+}
+
+priv fn number_value(cell: Cell) -> Option<f64> {
+    if cell is .Num(n) && n.is_finite() { .Some(n) } else { .None }
+}
+
+/// The two positional channels, which every chart on axes needs.
+priv fn positions(chart: Chart) -> (Sem, Sem) fails { Error } {
+    let .Some(x) = sem_of(chart.semantics, "x") else { fail .MissingField { path: "chart_spec.encodings.x" } }
+    let .Some(y) = sem_of(chart.semantics, "y") else { fail .MissingField { path: "chart_spec.encodings.y" } }
+    (x, y)
+}
+
+/// Refuse too many series before their values are laid out: a chart of many
+/// groups and many categories would not fit in memory.
+priv fn check_series(count: u64) fails { Error } {
+    if count > charts.chartjs.MAX_SERIES { fail .TooManySeries { count } }
+}
+
+priv fn draw(chart: Chart, table: Table, rows: [u64]) -> Drawing fails { Error } {
+    match chart.kind {
+        .Bar => draw_bars(chart, table, rows)?,
+        .StackedBar => draw_bars(chart, table, rows)?,
+        .GroupedBar => draw_bars(chart, table, rows)?,
+        .Line => draw_trend(chart, table, rows)?,
+        .Area => draw_trend(chart, table, rows)?,
+        .Pie => draw_round(chart, table, rows),
+        .Doughnut => draw_round(chart, table, rows),
+        .Scatter => draw_scatter(chart, table, rows)?,
+    }
+}
+
+priv fn draw_bars(chart: Chart, table: Table, rows: [u64]) -> Drawing fails { Error } {
+    let (x, y) = positions(chart)?
+    let horizontal = !is_discrete(x.typ) && is_discrete(y.typ)
+    let category = if horizontal { y.clone() } else { x.clone() }
+    let value = if horizontal { x.clone() } else { y.clone() }
+    let names = cells_at(table, category.field, rows)
+    let sizes = cells_at(table, value.field, rows)
+    let categories = categories_of(names, category.order)
+    let sort_channel = if horizontal { "y" } else { "x" }
+    if encoding_of(chart.encodings, sort_channel) is .Some(encoding) {
+        if !encoding.sort_by.is_empty() {
+            if sem_of(chart.semantics, encoding.sort_by) is .Some(by) {
+                sort_categories(mut categories, names, cells_at(table, by.field, rows), encoding.sort_order == "ascending")
+            }
+        }
+    }
+    let colors = palette(chart, table, rows)
+    let drawing = Drawing {
+        kind: .Bar,
+        horizontal,
+        labels: categories,
+        category_title: shown_name(chart, category.field),
+        value_title: shown_name(chart, value.field),
+    }
+    let split = match chart.kind {
+        .StackedBar => sem_of(chart.semantics, "color"),
+        .GroupedBar => match sem_of(chart.semantics, "group") {
+            .Some(group) => Option.Some(group),
+            .None => sem_of(chart.semantics, "color"),
+        },
+        .Bar | .Line | .Area | .Pie | .Doughnut | .Scatter => Option<Sem>.None,
+    }
+    drawing.stacked = chart.kind == .StackedBar && split.is_some()
+    drawing.legend = split.is_some()
+    let all = row_numbers(rows.len())
+    let .Some(by) = split else {
+        let values = aligned(names, sizes, all, drawing.labels)
+        push_series(mut drawing, chart, value.field, values, [], color_at(colors, 0))
+        return drawing
+    }
+    let members = cells_at(table, by.field, rows)
+    if chart.kind == .GroupedBar && dodges_locally(chart, names, members) {
+        draw_lanes(mut drawing, chart, names, members, sizes, colors)?
+        return drawing
+    }
+    let groups = grouped(members)
+    check_series(groups.places.len())?
+    for g in 0..groups.places.len() {
+        let values = aligned(names, sizes, groups.places[g], drawing.labels)
+        push_series(mut drawing, chart, groups.names.list[g], values, [], color_at(colors, g))
+    }
+    drawing
+}
+
+priv fn sort_categories(mut categories: Vec<str>, names: [Cell], sizes: [Cell], ascending: bool) {
+    let totals = keys_new()
+    let sums: Vec<f64> = []
+    for i in 0..names.len() {
+        let n = cell_number(sizes[i])
+        if !n.is_finite() { continue }
+        let at = keys_add(mut totals, cell_or_empty(names[i]))
+        if at == sums.len() { sums.push(0.0) }
+        sums[at] += n
+    }
+    categories.sort_by { a, b =>
+        let left = total_of(totals, sums, a)
+        let right = total_of(totals, sums, b)
+        if ascending { by_number(left, right) } else { by_number(right, left) }
+    }
+}
+
+priv fn total_of(totals: Keys, sums: [f64], name: str) -> f64 {
+    match keys_find(totals, name) { .Some(at) => sums[at], .None => 0.0 }
+}
+
+/// Whether a grouped bar chart packs each category's own groups side by side
+/// instead of keeping one lane per group.
+priv fn dodges_locally(chart: Chart, names: [Cell], members: [Cell]) -> bool {
+    let bands = keys_new()
+    let inside: Vec<Keys> = []
+    let everyone = keys_new()
+    for i in 0..names.len() {
+        let _ = keys_add(mut everyone, cell_key(members[i]))
+        let at = keys_add(mut bands, cell_key(names[i]))
+        if at == inside.len() { inside.push(keys_new()) }
+        let _ = keys_add(mut inside[at], cell_key(members[i]))
+    }
+    let most: u64 = 0
+    let single: u64 = 0
+    for band in inside {
+        if band.list.len() > most { most = band.list.len() }
+        if band.list.len() <= 1 { single += 1 }
+    }
+    if most <= 1 { return false }
+    let asked = property(chart, "dodge")
+    if asked == "none" || asked == "local" || asked == "global" { return asked == "local" }
+    let nested = if inside.is_empty() { 1.0 } else { single.to_f64() / inside.len().to_f64() }
+    nested < 0.9 && most < std.num.max(1, everyone.list.len())
+}
+
+/// One dataset per lane, named as Flint names them.
+priv fn draw_lanes(
+    mut drawing: Drawing,
+    chart: Chart,
+    names: [Cell],
+    members: [Cell],
+    sizes: [Cell],
+    colors: [u32],
+) fails { Error } {
+    let everyone = keys_new()
+    for member in members {
+        let name = cell_or_empty(member)
+        if !name.is_empty() { let _ = keys_add(mut everyone, name) }
+    }
+    let sorted = everyone.list.clone()
+    sorted.sort_by { a, b => code_unit_order(a, b) }
+    let places = keys_new()
+    for name in sorted { let _ = keys_add(mut places, name) }
+
+    let bands = keys_new()
+    for category in drawing.labels { let _ = keys_add(mut bands, category) }
+    let lanes: Vec<Keys> = []
+    for _ in 0..bands.list.len() { lanes.push(keys_new()) }
+    let values = keys_new()
+    let value_list: Vec<f64> = []
+    for i in 0..names.len() {
+        let name = cell_or_empty(members[i])
+        if !name.is_empty() && keys_find(bands, cell_or_empty(names[i])) is .Some(band) {
+            let _ = keys_add(mut lanes[band], name)
+        }
+        let n = cell_number(sizes[i])
+        if n.is_finite() {
+            let at = keys_add(mut values, lane_key(cell_text(names[i]), cell_text(members[i])))
+            if at == value_list.len() { value_list.push(n) } else { value_list[at] = n }
+        }
+    }
+    let most: u64 = 1
+    for band in mut lanes {
+        band.list.sort_by { a, b => code_unit_order(a, b) }
+        if band.list.len() > most { most = band.list.len() }
+    }
+    check_series(most)?
+    for lane in 0..most {
+        let data: Vec<Option<f64>> = []
+        let color: Option<u32> = .None
+        for c in 0..drawing.labels.len() {
+            let band = keys_find(bands, drawing.labels[c]) ?? 0
+            if lane >= lanes[band].list.len() {
+                data.push(.None)
+                continue
+            }
+            let name: str = lanes[band].list[lane].clone()
+            // The series takes the colour of its first category's group.
+            if c == 0 { color = color_at(colors, keys_find(places, name) ?? 0) }
+            match keys_find(values, lane_key(drawing.labels[c], name)) {
+                .Some(at) => data.push(.Some(value_list[at])),
+                .None => data.push(.None),
+            }
+        }
+        push_series(mut drawing, chart, "__lane$lane", data, [], color)
+    }
+}
+
+priv fn lane_key(category: str, member: str) -> str { "${category.len()}:$category$member" }
+
+/// The order of JavaScript's default `sort`, by UTF-16 code units.
+priv fn code_unit_order(a: str, b: str) -> Ordering {
+    let x = code_units(a)
+    let y = code_units(b)
+    for i in 0..std.num.min(x.len(), y.len()) {
+        if x[i] != y[i] { return x[i].cmp(y[i]) }
+    }
+    x.len().cmp(y.len())
+}
+
+priv fn code_units(text: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c in text.chars() {
+        let point: u32 = c
+        if point < 0x10000 {
+            out.push(point)
+        } else {
+            out.push(0xd800 + ((point - 0x10000) >> 10))
+            out.push(0xdc00 + ((point - 0x10000) & 0x3ff))
+        }
+    }
+    out
+}
+
+/// Where a continuous x value of a line or area chart falls.
+priv fn position(cell: Cell, temporal: bool) -> Option<f64> {
+    if !temporal { return number_value(cell) }
+    if cell_nullish(cell) { return .None }
+    if cell is .Num(n) {
+        return .Some(if n < 1_000_000_000_000.0 { (n * 1000.0 + 0.5).floor() } else { n })
+    }
+    date_parse(cell_text(cell))
+}
+
+priv fn points_at(xs: [Cell], ys: [Cell], picked: [u64], temporal: bool) -> Vec<charts.Point> {
+    let out: Vec<charts.Point> = []
+    for i in picked {
+        if position(xs[i], temporal) is .Some(x) && number_value(ys[i]) is .Some(y) {
+            out.push(charts.Point { x, y })
+        }
+    }
+    out
+}
+
+priv fn draw_trend(chart: Chart, table: Table, rows: [u64]) -> Drawing fails { Error } {
+    let (x, y) = positions(chart)?
+    let discrete = is_discrete(x.typ)
+    let temporal = x.typ == .Temporal
+    let area = chart.kind == .Area
+    let xs = cells_at(table, x.field, rows)
+    let ys = cells_at(table, y.field, rows)
+    let categories: Vec<str> = if discrete { categories_of(xs, x.order) } else { [] }
+    let colors = palette(chart, table, rows)
+    let color = sem_of(chart.semantics, "color")
+    let drawing = Drawing {
+        kind: .Line,
+        stacked: area && property(chart, "stackMode") != "layered",
+        labels: categories,
+        category_title: shown_name(chart, x.field),
+        value_title: shown_name(chart, y.field),
+        legend: color.is_some(),
+    }
+    if color is .Some(by) {
+        let groups = grouped(cells_at(table, by.field, rows))
+        check_series(groups.places.len())?
+        for g in 0..groups.places.len() {
+            let values = if discrete { aligned(xs, ys, groups.places[g], drawing.labels) } else { [] }
+            let points = if discrete { [] } else { points_at(xs, ys, groups.places[g], temporal) }
+            push_series(mut drawing, chart, groups.names.list[g], values, points, color_at(colors, g))
+        }
+        // Without a dataset there is nothing that fills.
+        if area && !groups.places.is_empty() { drawing.kind = .Area }
+        return drawing
+    }
+    if area { drawing.kind = .Area }
+    let values: Vec<Option<f64>> = []
+    if discrete {
+        let first = keys_new()
+        let found: Vec<Option<f64>> = []
+        for i in 0..xs.len() {
+            if keys_add(mut first, cell_text(xs[i])) == found.len() { found.push(number_value(ys[i])) }
+        }
+        for category in drawing.labels {
+            values.push(match keys_find(first, category) { .Some(at) => found[at], .None => .None })
+        }
+    }
+    let points = if discrete { [] } else { points_at(xs, ys, row_numbers(rows.len()), temporal) }
+    push_series(mut drawing, chart, y.field, values, points, color_at(colors, 0))
+    drawing
+}
+
+priv fn draw_scatter(chart: Chart, table: Table, rows: [u64]) -> Drawing fails { Error } {
+    let (x, y) = positions(chart)?
+    let xs = cells_at(table, x.field, rows)
+    let ys = cells_at(table, y.field, rows)
+    let colors = palette(chart, table, rows)
+    let drawing = Drawing {
+        kind: .Scatter,
+        takes_notes: false,
+        category_title: shown_name(chart, x.field),
+        value_title: shown_name(chart, y.field),
+    }
+    let groups = match sem_of(chart.semantics, "color") {
+        .Some(by) => {
+            drawing.legend = true
+            grouped(cells_at(table, by.field, rows))
+        },
+        .None => {
+            let names = keys_new()
+            let _ = keys_add(mut names, "")
+            let places: Vec<Vec<u64>> = [row_numbers(rows.len())]
+            Groups { names, places }
+        },
+    }
+    check_series(groups.places.len())?
+    for g in 0..groups.places.len() {
+        let points = points_at(xs, ys, groups.places[g], false)
+        push_series(mut drawing, chart, groups.names.list[g], [], points, color_at(colors, g))
+    }
+    drawing
+}
+
+priv fn amount(cell: Cell) -> f64 {
+    let n = cell_number(cell)
+    if n.is_nan() { 0.0 } else { n }
+}
+
+/// Pie and doughnut charts: one series for each slice.
+priv fn draw_round(chart: Chart, table: Table, rows: [u64]) -> Drawing {
+    let color = sem_of(chart.semantics, "color")
+    let size = sem_of(chart.semantics, "size")
+    let colors = palette(chart, table, rows)
+    let labels: Vec<str> = []
+    let sizes: Vec<f64> = []
+    let weights: Vec<Cell> = match size {
+        .Some(by) => cells_at(table, by.field, rows),
+        .None => [],
+    }
+    if color is .Some(by) {
+        let names = cells_at(table, by.field, rows)
+        let totals = keys_new()
+        let sums: Vec<f64> = []
+        for i in 0..names.len() {
+            let at = keys_add(mut totals, cell_or_empty(names[i]))
+            if at == sums.len() { sums.push(0.0) }
+            sums[at] += if size.is_some() { amount(weights[i]) } else { 1.0 }
+        }
+        for category in categories_of(names, by.order) {
+            sizes.push(match keys_find(totals, category) { .Some(at) => sums[at], .None => 0.0 })
+            labels.push(category.clone())
+        }
+    } else if size.is_some() {
+        for i in 0..weights.len() {
+            let n = amount(weights[i])
+            labels.push(js_number(n))
+            sizes.push(n)
+        }
+    }
+    let order = row_numbers(sizes.len())
+    match property(chart, "sortSlices") {
+        "descending" => order.sort_by { a, b => by_number(sizes[b], sizes[a]) },
+        "ascending" => order.sort_by { a, b => by_number(sizes[a], sizes[b]) },
+        _ => {},
+    }
+    let hollow = chart.kind == .Doughnut || inner_radius(chart) > 0.0
+    let drawing = Drawing { kind: if hollow { .Doughnut } else { .Pie }, legend: true }
+    for i in 0..order.len() {
+        let at = order[i]
+        let name: str = labels[at].clone()
+        drawing.series.push(charts.Series {
+            label: if name.is_empty() { "Slice ${i + 1}" } else { name.clone() },
+            values: [if sizes[at].is_finite() { .Some(sizes[at]) } else { .None }],
+            color: color_at(colors, i),
+        })
+        drawing.labels.push(name)
+    }
+    drawing
+}
+
+priv fn inner_radius(chart: Chart) -> f64 {
+    let .Some(radius) = chart.properties.get_view("innerRadius") else { return 0.0 }
+    match cell_of(radius) {
+        .Some(cell) => cell_number(cell),
+        .None => 0.0,
+    }
+}

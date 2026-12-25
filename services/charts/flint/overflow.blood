@@ -1,0 +1,226 @@
+/// How Flint drops categories that do not fit: it keeps the first ones by the
+/// encoding's sort and writes a note in place of the rest.
+namespace charts.flint
+
+/// The categories of a colour channel that fit.
+priv const MAX_COLORS: u64 = 24
+
+/// ASCII punctuation in the order `localeCompare` puts it, before digits and
+/// letters.
+priv const PUNCTUATION: str = r##" _-,;:!?.'"()[]{}@*/\&#%`^+<=>|~$"##
+
+/// The place of a byte in a collation: punctuation, then digits, then letters.
+priv fn weight(b: u8) -> u64 fails { Error } {
+    if is_digit(b) { return 100 }
+    let lower = std.text.ascii_lower(b)
+    if lower >= 'a' && lower <= 'z' { return 200 + (lower - 'a').to_u64() }
+    let marks: [u8] = PUNCTUATION
+    for i in 0..marks.len() {
+        if marks[i] == b { return i }
+    }
+    fail .Unsupported { what: "sorting more categories than fit when a name is not ASCII" }
+}
+
+/// The digits at `at`, without leading zeros, and where they end.
+priv fn digit_run(b: [u8], at: u64) -> (u64, u64) {
+    let from = at
+    while from < b.len() && b[from] == '0' { from += 1 }
+    let to = from
+    while to < b.len() && is_digit(b[to]) { to += 1 }
+    (from, to)
+}
+
+/// `a.localeCompare(b, undefined, { numeric: true })` for ASCII text.
+// greybeard: anything else is refused rather than ordered differently.
+priv fn collate(a: str, b: str) -> Ordering fails { Error } {
+    let x: [u8] = a
+    let y: [u8] = b
+    let i: u64 = 0
+    let j: u64 = 0
+    let case_order: Ordering = .Equal
+    while i < x.len() && j < y.len() {
+        let left = weight(x[i])?
+        let right = weight(y[j])?
+        if left != right { return left.cmp(right) }
+        if is_digit(x[i]) {
+            let (from_x, to_x) = digit_run(x, i)
+            let (from_y, to_y) = digit_run(y, j)
+            if to_x - from_x != to_y - from_y { return (to_x - from_x).cmp(to_y - from_y) }
+            for k in 0..(to_x - from_x) {
+                if x[from_x + k] != y[from_y + k] { return x[from_x + k].cmp(y[from_y + k]) }
+            }
+            i = to_x
+            j = to_y
+        } else {
+            // Lower case sorts first when nothing else differs.
+            if case_order == .Equal && x[i] != y[j] { case_order = y[j].cmp(x[i]) }
+            i += 1
+            j += 1
+        }
+    }
+    let rest = (x.len() - i).cmp(y.len() - j)
+    if rest == .Equal { case_order } else { rest }
+}
+
+priv fn by_number(a: f64, b: f64) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+/// What the overflow rules read of the encodings.
+priv struct Overflow {
+    /// The rows that are still drawn.
+    rows: Vec<u64>
+    /// The notes that stand for the dropped categories.
+    notes: Vec<str> = []
+}
+
+/// The most categories a positional channel holds in the plot Flint would
+/// draw.
+priv fn axis_room(size: f64, stretch: f64, groups: u64) -> u64 {
+    let step: f64 = if groups > 1 { std.num.max(30.0, 2.0 * groups.to_f64()) } else { 6.0 }
+    (std.num.max(60.0, size * stretch) / step).floor().to_u64()
+}
+
+/// The categories of `channel` that are kept when there are more than
+/// `room`: the identities of `uniques` that survive.
+priv fn kept_categories(
+    chart: Chart,
+    table: Table,
+    channel: str,
+    column: Sem,
+    uniques: [Cell],
+    room: u64,
+) -> Keys fails { Error } {
+    let encoding = encoding_of(chart.encodings, channel)
+    let sort_by = match encoding { .Some(e) => e.sort_by.clone(), .None => "" }
+    let sort_order = match encoding { .Some(e) => e.sort_order.clone(), .None => "" }
+    let measure: Option<Sem> = .None
+    let descending = false
+    if !sort_by.is_empty() {
+        if sort_by == "x" || sort_by == "y" || sort_by == "color" {
+            measure = sem_of(chart.semantics, sort_by)
+            descending = sort_order == "descending" || (sort_order != "ascending" && sort_by != channel)
+        } else {
+            if listed_order(sort_by, sort_order, uniques, room) is .Some(kept) { return kept }
+            descending = sort_order == "descending"
+        }
+    }
+    let kept = keys_new()
+    if measure is .Some(by) && by.typ == .Quantitative {
+        let color_field = match sem_of(chart.semantics, "color") { .Some(c) => c.field.clone(), .None => "" }
+        let summed = is_bar(chart.kind) && by.field != color_field
+        let names = all_cells(table, column.field)
+        let sizes = all_cells(table, by.field)
+        let found = keys_new()
+        let totals: Vec<(f64, str)> = []
+        for i in 0..names.len() {
+            let key = cell_key(names[i])
+            let size = if cell_nullish(sizes[i]) { 0.0 } else { cell_number(sizes[i]) }
+            let at = keys_add(mut found, key)
+            if at == totals.len() { totals.push((if summed { 0.0 } else { std.f64.NEG_INFINITY }, key)) }
+            let so_far = totals[at].0
+            totals[at].0 = if summed {
+                so_far + size
+            } else if size.is_nan() || so_far.is_nan() {
+                std.f64.NAN
+            } else {
+                std.num.max(so_far, size)
+            }
+        }
+        totals.sort_by { a, b => if descending { by_number(b.0, a.0) } else { by_number(a.0, b.0) } }
+        for i in 0..std.num.min(room, totals.len()) { let _ = keys_add(mut kept, totals[i].1) }
+        return kept
+    }
+    if sort_by.is_empty() && sort_order.is_empty() && !column.order.is_empty() {
+        let present = keys_new()
+        for value in uniques { let _ = keys_add(mut present, cell_key(value)) }
+        for name in column.order {
+            if kept.list.len() < room && keys_find(present, "s$name").is_some() { let _ = keys_add(mut kept, "s$name") }
+        }
+        for value in uniques {
+            if kept.list.len() < room { let _ = keys_add(mut kept, cell_key(value)) }
+        }
+        return kept
+    }
+    let numeric = infer_category(all_cells(table, column.field)) == .Quantitative || channel == "color"
+    let sorted = numeric || sort_order == "descending" || sort_order == "ascending"
+    // JavaScript's `sort` leaves `undefined` at the end.
+    let ordered: Vec<Cell> = []
+    for value in uniques {
+        if !(sorted && value is .Undefined) { ordered.push(value.clone()) }
+    }
+    if numeric {
+        ordered.sort_by { a, b => by_number(cell_number(a), cell_number(b)) }
+    } else if sort_order == "descending" {
+        ordered.sort_by { a, b => collate(cell_text(b), cell_text(a))? }?
+    } else if sort_order == "ascending" {
+        ordered.sort_by { a, b => collate(cell_text(a), cell_text(b))? }?
+    }
+    for value in uniques {
+        if sorted && value is .Undefined { ordered.push(.Undefined) }
+    }
+    for i in 0..std.num.min(room, ordered.len()) { let _ = keys_add(mut kept, cell_key(ordered[i])) }
+    kept
+}
+
+/// A `sortBy` that is itself a JSON array of categories.
+priv fn listed_order(sort_by: str, sort_order: str, uniques: [Cell], room: u64) -> Option<Keys> {
+    let .Ok(list) = try std.json.Value.parse(sort_by) else { return .None }
+    let .List { items } = list else { return .None }
+    let present = keys_new()
+    for value in uniques { let _ = keys_add(mut present, cell_key(value)) }
+    let kept = keys_new()
+    let taken: u64 = 0
+    for i in 0..items.len() {
+        let at = if sort_order == "descending" { items.len() - 1 - i } else { i }
+        let .Some(cell) = cell_of(items[at]) else { continue }
+        let key = cell_key(cell)
+        if taken < room && keys_find(present, key).is_some() {
+            let _ = keys_add(mut kept, key)
+            taken += 1
+        }
+    }
+    .Some(kept)
+}
+
+/// Drop the categories that do not fit on `x`, `y` and `color`, in that
+/// order. A colour's rows stay; only the note records it.
+priv fn overflow(chart: Chart, table: Table) -> Overflow fails { Error } {
+    let out = Overflow { rows: row_numbers(table.rows) }
+    let groups: u64 = 0
+    let group_axis = ""
+    if sem_of(chart.semantics, "group") is .Some(group) {
+        groups = distinct_count(all_cells(table, group.field))
+        if drawn_discrete(chart, "x") { group_axis = "x" } else if drawn_discrete(chart, "y") { group_axis = "y" }
+    }
+    for channel in ["x", "y", "color"] {
+        let .Some(column) = sem_of(chart.semantics, channel) else { continue }
+        if !drawn_discrete(chart, channel) { continue }
+        let room = if channel == "color" {
+            MAX_COLORS
+        } else {
+            let across = if group_axis == channel { groups } else { 0 }
+            if channel == "x" {
+                axis_room(chart.width, chart.stretch_x, across)
+            } else {
+                axis_room(chart.height, chart.stretch_y, across)
+            }
+        }
+        let values = cells_at(table, column.field, out.rows)
+        let seen = keys_new()
+        let uniques: Vec<Cell> = []
+        for value in values {
+            if keys_add(mut seen, cell_key(value)) == uniques.len() { uniques.push(value.clone()) }
+        }
+        if uniques.len() <= room { continue }
+        let kept = kept_categories(chart, table, channel, column, uniques, room)?
+        out.notes.push("...${uniques.len() - kept.list.len()} items omitted")
+        if channel == "color" { continue }
+        let rows: Vec<u64> = []
+        for i in 0..values.len() {
+            if keys_find(kept, cell_key(values[i])).is_some() { rows.push(out.rows[i]) }
+        }
+        out.rows = rows
+    }
+    out
+}
