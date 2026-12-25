@@ -71,7 +71,7 @@ test "historical deployments still hydrate every record" {
     }
 }
 
-priv fn is_readable(login: str, repo: str, sha: str, path: str) -> bool needs { Actions } fails { client_github.Error } {
+priv fn is_readable(login: str, repo: str, sha: str, path: str) -> bool needs { Actions } fails { core.http.Error } {
     Actions.workflow_definition(login, repo, sha, path)? is .Readable(_)
 }
 

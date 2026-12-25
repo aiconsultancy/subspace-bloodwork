@@ -34,7 +34,7 @@ priv struct PageRequest {
 
 /// The address of `endpoint` below the repository. Empty, `.` and `..` segments are left out, as
 /// Rust's `url` leaves them out, so no input leads out of the repository.
-priv fn action_url(api: str, repo: str, endpoint: str, query: [(str, str)]) -> str fails { client_github.Error } {
+priv fn action_url(api: str, repo: str, endpoint: str, query: [(str, str)]) -> str fails { core.http.Error } {
     let parsed = client_github.Repo.parse(repo)?
     let segments: Vec<str> = ["repos", parsed.owner.clone(), parsed.name.clone()]
     for segment in endpoint.split("/") {
@@ -43,10 +43,10 @@ priv fn action_url(api: str, repo: str, endpoint: str, query: [(str, str)]) -> s
     client_github.internal.rest_url(api, segments, query)?
 }
 
-priv fn scope_error(error: client_github.Error, scope: str) -> client_github.Error {
+priv fn scope_error(error: core.http.Error, scope: str) -> core.http.Error {
     match error {
-        .Status { status, message } if status == 403 && message.contains("HTTP 403") =>
-            client_github.internal.failed(403, "GitHub denied this operation. Required permission: $scope."),
+        .Status { status, message } if status == core.http.status.FORBIDDEN && message.contains("HTTP 403") =>
+            client_github.internal.failed(core.http.status.FORBIDDEN, "GitHub denied this operation. Required permission: $scope."),
         _ => error.clone(),
     }
 }
@@ -64,7 +64,7 @@ priv fn jobs_request(repo: str, run_id: u64, attempt: u64) -> PageRequest {
     request
 }
 
-priv fn first_url(api: str, request: PageRequest) -> str fails { client_github.Error } {
+priv fn first_url(api: str, request: PageRequest) -> str fails { core.http.Error } {
     let query = request.query.clone()
     if !query.any({ pair => pair.0 == "per_page" }) { query.push(("per_page", "100")) }
     action_url(api, request.repo, request.endpoint, query)?
@@ -72,7 +72,7 @@ priv fn first_url(api: str, request: PageRequest) -> str fails { client_github.E
 
 /// The items of one page, and the link to the next.
 priv fn page_items<T: std.Json>(answer: client_github.internal.Answer, key: str) -> (Vec<T>, Option<str>)
-    fails { client_github.Error } {
+    fails { core.http.Error } {
     let next = client_github.internal.next_link(answer.headers)
     if key.is_empty() {
         let items = std.json.decode_bytes<Vec<T>>(answer.body.view_of()) ?? fail client_github.internal.unexpected("Actions response")
@@ -85,13 +85,13 @@ priv fn page_items<T: std.Json>(answer: client_github.internal.Answer, key: str)
 }
 
 /// One GET as `login`.
-priv fn read(login: str, url: str) -> client_github.internal.Answer needs { client_github.Online } fails { client_github.Error } {
+priv fn read(login: str, url: str) -> client_github.internal.Answer needs { client_github.Online } fails { core.http.Error } {
     client_github.internal.send_one_as(.Some(login.clone()), client_github.internal.Call.get(url))?
 }
 
 priv fn pages<T: std.Json>(by: Acting, request: PageRequest) -> Page<T>
     needs { client_github.Online }
-    fails { client_github.Error } {
+    fails { core.http.Error } {
     client_github.check_login(by.login)?
     let next: Option<str> = .Some(first_url(by.api, request)?)
     let items: Vec<T> = []
@@ -110,7 +110,7 @@ priv fn pages<T: std.Json>(by: Acting, request: PageRequest) -> Page<T>
 /// One JSON answer below the repository.
 priv fn one<T: std.Json>(by: Acting, repo: str, endpoint: str) -> T
     needs { client_github.Online }
-    fails { client_github.Error } {
+    fails { core.http.Error } {
     client_github.check_login(by.login)?
     let url = action_url(by.api, repo, endpoint, [])?
     let answer = read(by.login, url) catch { error => fail scope_error(error, READ_SCOPE) }
@@ -119,7 +119,7 @@ priv fn one<T: std.Json>(by: Acting, repo: str, endpoint: str) -> T
 
 priv fn post(by: Acting, request: PostRequest)
     needs { client_github.Online }
-    fails { client_github.Error } {
+    fails { core.http.Error } {
     client_github.check_login(by.login)?
     let url = action_url(by.api, request.repo, request.endpoint, [])?
     let call = client_github.internal.Call.write(.Post, url, request.body)
@@ -129,7 +129,7 @@ priv fn post(by: Acting, request: PostRequest)
 /// The newest status of one deployment.
 priv fn deployment_status(by: Acting, repo: str, id: u64) -> Option<DeploymentStatus>
     needs { client_github.Online }
-    fails { client_github.Error } {
+    fails { core.http.Error } {
     let request = PageRequest { repo: repo.clone(), endpoint: "deployments/$id/statuses", query: [("per_page", "1")] }
     let page = pages<DeploymentStatus>(by, request)?
     page.items.get_cloned(0)
@@ -138,7 +138,7 @@ priv fn deployment_status(by: Acting, repo: str, id: u64) -> Option<DeploymentSt
 /// The first MB of a job log. GitHub redirects to the text, and the redirect carries no credential.
 priv fn job_log(by: Acting, repo: str, job_id: u64) -> JobLog
     needs { client_github.Online }
-    fails { client_github.Error } {
+    fails { core.http.Error } {
     client_github.check_login(by.login)?
     let call = client_github.internal.Call {
         max_bytes: JOB_LOG_BYTES

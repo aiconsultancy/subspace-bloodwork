@@ -4,7 +4,7 @@ namespace client_github.actions
 
 priv fn workflow_definition(by: Acting, repo: str, sha: str, path: str) -> Definition<WorkflowDefinition>
     needs { client_github.Online, client_github.Cache }
-    fails { client_github.Error } {
+    fails { core.http.Error } {
     client_github.check_login(by.login)?
     let parsed = client_github.Repo.parse(repo)?
     let segments: Vec<str> = ["repos", parsed.owner.clone(), parsed.name.clone(), "contents"]
@@ -20,24 +20,16 @@ priv fn workflow_definition(by: Acting, repo: str, sha: str, path: str) -> Defin
     }
 }
 
-/// Sends once, and once more with a new credential after a 401. The cache key names the token of
-/// each attempt, so no token reads what another token downloaded.
+/// The cache key names the token of each attempt, so no token reads what another token downloaded.
 priv fn workflow_text(login: str, url: str, immutable: bool) -> str
     needs { client_github.Online, client_github.Cache }
-    fails { client_github.Error } {
-    let credential = client_github.internal.credential(.Some(login.clone()))?
-    let first = try workflow_attempt(credential, login, url, immutable)
-    if !client_github.internal.is_rejected(first) { return (move first)? }
-    client_github.Credentials.invalidate(credential)
-    let fresh = client_github.internal.credential(.Some(login.clone()))?
-    let second = try workflow_attempt(fresh, login, url, immutable)
-    if client_github.internal.is_rejected(second) { client_github.Credentials.invalidate(fresh) }
-    (move second)?
+    fails { core.http.Error } {
+    client_github.internal.retrying(login, { credential => try workflow_attempt(credential, login, url, immutable) })?
 }
 
-priv fn workflow_attempt(credential: client_github.Credential, login: str, url: str, immutable: bool) -> str
+priv fn workflow_attempt(credential: core.credentials.Credential, login: str, url: str, immutable: bool) -> str
     needs { client_github.Online, client_github.Cache }
-    fails { client_github.Error } {
+    fails { core.http.Error } {
     let key: Option<str> = .None
     if immutable {
         let token: str = credential.value.expose().to_owned()

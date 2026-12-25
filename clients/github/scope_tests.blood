@@ -43,7 +43,7 @@ test "a name that cannot fit in a query is refused" {
     assert (try searches("is:pr", .Some([long]))) is .Err(_)
 }
 
-priv fn item(key: str, updated: str) -> client_github.Item fails { client_github.Error } {
+priv fn item(key: str, updated: str) -> client_github.Item fails { core.http.Error } {
     let at = client_github.ItemRef.parse(key)?
     client_github.Item {
         id: key.clone(), key: key.clone(), kind: .Pr, repo: "${at.repo}", number: at.number, title: key.clone(), url: "",

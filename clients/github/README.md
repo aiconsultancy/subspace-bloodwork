@@ -41,11 +41,23 @@ itself holds no credential and no answer.
 ## Credentials
 
 `Credentials` is a service with the three calls that the client needs: the credential of an account,
-the list of accounts, and dropping a token that GitHub rejected. `services/core` does not have
-credentials yet. When it does, an app provides a layer over them.
+the list of accounts, and dropping a token that GitHub rejected. `Credentials.Live` answers them from
+`core.credentials`:
 
-A `Credential` has no `Show` and no `Json`. Its value is a `core.Secret`, which prints `***`. No
-`Error` holds a credential or an address.
+```blood
+let held = Shared.new_mutex(core.credentials.Credentials.system(config, false))
+provide { client_github.Credentials.Live(held) } { .. }
+```
+
+The service is not shareable, because the stores below it are not. Tasks share `held`, and each
+provides its own layer over it. `Credentials.Live` needs `core.credentials.Store` and `Runner`,
+`product.Naming` and `std.sys.Env`.
+
+A release build cannot keep a sign-in through the app: Blood has no binding for a system keychain, and
+nothing weaker takes its place. The environment, the config file and gh still work there.
+
+The value of a credential is a `core.Secret`, which prints `***`. No error holds a credential or an
+address.
 
 There are three ways to send a request:
 
@@ -57,6 +69,23 @@ There are three ways to send a request:
 
 A write to REST is sent once. A GraphQL write that goes through `Client`, and the writes of
 `actions`, are sent once more only after a 401.
+
+## The request log
+
+`RequestLog` is a layer over `http.Client`. It writes one record for each request to `std.Log`: the
+method, the host, the path, the status and the time. It writes no header, query, body or error text. A
+request without a credential is often the target of a redirect, whose address can be signed, so its
+record leaves the path out.
+
+```blood
+provide { http.Client.Host, client_github.RequestLog } { .. }
+```
+
+## Proxies
+
+> **Gap.** Blood 0.0.23 has no proxy support in `http.Client`. `HTTPS_PROXY` and `NO_PROXY` have no
+> effect, and on a network that needs a proxy the client cannot reach GitHub. Rust reads both. Some
+> messages still say "Check your proxy settings", because they are the texts of Rust.
 
 ## Redirects and links
 
@@ -79,7 +108,9 @@ are expanded.
 - Types lose the prefix `Gh`: `GhItem` is `Item`. `check_repo` is `Repo.parse`, `check_key` is
   `ItemRef.parse` and `check_section` is `SectionDef.find`. The JSON names and the error texts are the
   same.
-- `Error` belongs to this package. In Rust it is `subspace_core::http::Error`.
+- `Credentials` is a service. In Rust the client holds an `Arc<Credentials>`.
+- In Rust the shared agent logs each request, but not the redirects that it follows. Here they have a
+  record of their own, without a path.
 - `IssueState` is not ported. Nothing in the Rust workspace uses it.
 - `SUBSPACE_GITHUB_API_URL` is not read. Rust reads it in debug builds only, and Blood has no
   equivalent. An app that needs it calls `with_api_url`.
@@ -88,8 +119,7 @@ are expanded.
 - Parallel requests are a batch of `http.Client.execute_all`, not threads. `sections` sends the rows
   of all sections in one batch, and what they still need in a second one.
 - A GraphQL call and a REST write never follow a redirect. In Rust, only a bound read refuses it.
-- Rust takes a proxy from the environment and the certificates from the platform verifier. Here the
-  layer of `http.Client` decides. Blood 0.0.23 has no proxy support in its client.
+- Rust checks certificates with the platform verifier. Here the layer of `http.Client` decides.
 - Caches are in the service `Cache`, not in the client.
 - `Client.file` and `Client.image` take the repository, commit and path as one `FileAt`.
 - A check without a name or a status, and a requested reviewer without a login, is read as an empty

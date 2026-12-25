@@ -33,7 +33,7 @@ priv struct CommentBody {
 }
 
 /// Comments on an issue or pull request, without a read of it.
-pub fn Client.issue_comment(client: Client, login: str, key: str, body: str) needs { Online } fails { Error } {
+pub fn Client.issue_comment(client: Client, login: str, key: str, body: str) needs { Online } fails { core.http.Error } {
     check_login(login)?
     let item = ItemRef.parse(key)?
     let text = core.text.trim(body)
@@ -43,14 +43,14 @@ pub fn Client.issue_comment(client: Client, login: str, key: str, body: str) nee
     let _ = client_github.internal.send(client_github.internal.credential(.Some(login.clone()))?, .Some(login.clone()), call)?
 }
 
-priv fn pull_url(client: Client, item: ItemRef, more: [str]) -> str fails { Error } {
+priv fn pull_url(client: Client, item: ItemRef, more: [str]) -> str fails { core.http.Error } {
     let segments: Vec<str> = ["repos", item.repo.owner.clone(), item.repo.name.clone(), "pulls", "${item.number}"]
     for segment in more { segments.push(segment.clone()) }
     client_github.internal.rest_url(client.api_url, segments, [])?
 }
 
 /// Closes a pull request, without a read of it.
-pub fn Client.close_pull_request(client: Client, login: str, key: str) needs { Online } fails { Error } {
+pub fn Client.close_pull_request(client: Client, login: str, key: str) needs { Online } fails { core.http.Error } {
     check_login(login)?
     let item = ItemRef.parse(key)?
     let call = client_github.internal.Call.write(.Patch, pull_url(client, item, [])?, r#"{"state":"closed"}"#)
@@ -70,12 +70,12 @@ priv struct MergeResult {
 
 /// Merges exactly the head that the viewer confirmed. It reads the pull request again with the same
 /// credential, and refuses when the head, the base branch or the method is no longer `target`.
-pub fn Client.merge_pull_request(client: Client, login: str, key: str, target: MergeTarget) needs { Online } fails { Error } {
+pub fn Client.merge_pull_request(client: Client, login: str, key: str, target: MergeTarget) needs { Online } fails { core.http.Error } {
     let item = ItemRef.parse(key)?
     let bound = client.bind_read(login)?
     let fresh = bound.item(key)?
     if !std.text.eq_ignore_ascii_case(fresh.item.key, key) || fresh.merge_target != .Some(target.clone()) {
-        fail client_github.internal.failed(409, "The confirmed merge target changed.")
+        fail client_github.internal.failed(core.http.status.CONFLICT, "The confirmed merge target changed.")
     }
     let merge_method = match target.method {
         .Merge => "merge",
@@ -86,5 +86,5 @@ pub fn Client.merge_pull_request(client: Client, login: str, key: str, target: M
     let call = client_github.internal.Call.write(.Put, pull_url(client, item, ["merge"])?, body)
     let answer = client_github.internal.send(bound.credential, .Some(bound.account.clone()), call)?
     let result = std.json.decode_bytes<MergeResult>(answer.body.view_of()) ?? MergeResult {}
-    if !result.merged { fail client_github.internal.failed(502, "GitHub did not confirm the merge.") }
+    if !result.merged { fail client_github.internal.failed(core.http.status.BAD_GATEWAY, "GitHub did not confirm the merge.") }
 }
