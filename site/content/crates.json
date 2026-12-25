@@ -1,0 +1,364 @@
+[
+ {
+  "name": "subspace-account",
+  "layer": "services",
+  "path": "services/account",
+  "lines": 736,
+  "tests": 7,
+  "deps": [
+   "subspace-auth-return",
+   "subspace-core"
+  ],
+  "about": "Provider-neutral native account sessions, credential storage and the loopback sign-in callback."
+ },
+ {
+  "name": "subspace-agent-model",
+  "layer": "services",
+  "path": "services/agent-model",
+  "lines": 51,
+  "tests": 0,
+  "deps": [],
+  "about": "Neutral chat context, session summaries and image drafts."
+ },
+ {
+  "name": "subspace-agent-tools",
+  "layer": "services",
+  "path": "services/agent-tools",
+  "lines": 3411,
+  "tests": 46,
+  "deps": [
+   "subspace-core",
+   "subspace-search",
+   "subspace-web"
+  ],
+  "about": "The agent tool interface boards advertise, with batched writes."
+ },
+ {
+  "name": "subspace-auth-return",
+  "layer": "services",
+  "path": "services/auth-return",
+  "lines": 90,
+  "tests": 1,
+  "deps": [],
+  "about": "The browser page a loopback sign-in returns to."
+ },
+ {
+  "name": "subspace-charts",
+  "layer": "services",
+  "path": "services/charts",
+  "lines": 1247,
+  "tests": 20,
+  "deps": [],
+  "about": "The chart model, Chart.js conversion and Flint compiler."
+ },
+ {
+  "name": "subspace-contracts",
+  "layer": "services",
+  "path": "services/contracts",
+  "lines": 2030,
+  "tests": 36,
+  "deps": [],
+  "about": "Typed, versioned board-to-board contracts."
+ },
+ {
+  "name": "subspace-core",
+  "layer": "services",
+  "path": "services/core",
+  "lines": 21779,
+  "tests": 392,
+  "deps": [
+   "subspace-product"
+  ],
+  "about": "Config file, credentials, HTTP agent, state and PATH lookup."
+ },
+ {
+  "name": "subspace-entra-auth",
+  "layer": "services",
+  "path": "services/entra-auth",
+  "lines": 1557,
+  "tests": 20,
+  "deps": [
+   "subspace-account",
+   "subspace-core"
+  ],
+  "about": "Native public-client Microsoft Entra sign-in and its protected session lifecycle."
+ },
+ {
+  "name": "subspace-github-auth",
+  "layer": "services",
+  "path": "services/github-auth",
+  "lines": 1571,
+  "tests": 19,
+  "deps": [
+   "subspace-auth-return",
+   "subspace-core"
+  ],
+  "about": "Sign in with GitHub, the OAuth browser and device flows."
+ },
+ {
+  "name": "subspace-product",
+  "layer": "services",
+  "path": "services/product",
+  "lines": 2678,
+  "tests": 63,
+  "deps": [],
+  "about": "Product descriptors, build info, aliases and paths."
+ },
+ {
+  "name": "subspace-search-onnx",
+  "layer": "services",
+  "path": "services/search-onnx",
+  "lines": 780,
+  "tests": 14,
+  "deps": [],
+  "about": "Local ONNX reranking for full-text search."
+ },
+ {
+  "name": "subspace-search",
+  "layer": "services",
+  "path": "services/search",
+  "lines": 5562,
+  "tests": 60,
+  "deps": [],
+  "about": "Scoped persistent SQLite full-text search."
+ },
+ {
+  "name": "subspace-web",
+  "layer": "services",
+  "path": "services/web",
+  "lines": 689,
+  "tests": 7,
+  "deps": [],
+  "about": "Bounded, SSRF-safe web research."
+ },
+ {
+  "name": "subspace-workos-auth",
+  "layer": "services",
+  "path": "services/workos-auth",
+  "lines": 1978,
+  "tests": 25,
+  "deps": [
+   "subspace-account",
+   "subspace-core"
+  ],
+  "about": "Native WorkOS AuthKit sign-in through the system browser, with PKCE and a loopback callback or with device authorisation."
+ },
+ {
+  "name": "subspace-client-github",
+  "layer": "clients",
+  "path": "clients/github",
+  "lines": 17306,
+  "tests": 224,
+  "deps": [
+   "subspace-core"
+  ],
+  "about": "REST and GraphQL types and requests."
+ },
+ {
+  "name": "subspace-client-test-support",
+  "layer": "clients",
+  "path": "clients/test-support",
+  "lines": 159,
+  "tests": 0,
+  "deps": [],
+  "about": "Offline HTTP fixtures for client tests."
+ },
+ {
+  "name": "subspace-dashboard",
+  "layer": "board-kit",
+  "path": "board-kit/dashboard",
+  "lines": 56734,
+  "tests": 622,
+  "deps": [
+   "subspace-agent-model",
+   "subspace-agent-tools",
+   "subspace-charts",
+   "subspace-contracts",
+   "subspace-core",
+   "subspace-github-auth",
+   "subspace-lucide",
+   "subspace-product",
+   "subspace-search"
+  ],
+  "about": "The Dashboard trait, shared widgets and design tokens."
+ },
+ {
+  "name": "subspace-lucide",
+  "layer": "board-kit",
+  "path": "board-kit/lucide",
+  "lines": 142,
+  "tests": 1,
+  "deps": [],
+  "about": "Lucide icons for GPUI Kit controls, selected by the linker."
+ },
+ {
+  "name": "subspace-agent",
+  "layer": "runtimes",
+  "path": "runtimes/agent",
+  "lines": 20399,
+  "tests": 248,
+  "deps": [
+   "subspace-agent-model",
+   "subspace-agent-tools",
+   "subspace-charts",
+   "subspace-client-github",
+   "subspace-core"
+  ],
+  "about": "Copilot, Pi and ACP chat engines."
+ },
+ {
+  "name": "subspace-component-gallery-board",
+  "layer": "spaces",
+  "path": "spaces/component-gallery",
+  "lines": 15017,
+  "tests": 54,
+  "deps": [
+   "subspace-charts",
+   "subspace-core",
+   "subspace-dashboard",
+   "subspace-lucide"
+  ],
+  "about": "Every shared component in its states."
+ },
+ {
+  "name": "subspace-shell",
+  "layer": "host",
+  "path": "host/app",
+  "lines": 57764,
+  "tests": 724,
+  "deps": [
+   "subspace-account",
+   "subspace-agent-tools",
+   "subspace-chat",
+   "subspace-client-github",
+   "subspace-contracts",
+   "subspace-core",
+   "subspace-dashboard",
+   "subspace-github-auth",
+   "subspace-lucide",
+   "subspace-mcp",
+   "subspace-product",
+   "subspace-report-issue",
+   "subspace-search",
+   "subspace-search-ui",
+   "subspace-update"
+  ],
+  "about": "The window, switcher, palette, help, Settings and themes."
+ },
+ {
+  "name": "subspace-board-command",
+  "layer": "host",
+  "path": "host/board-command",
+  "lines": 2829,
+  "tests": 51,
+  "deps": [
+   "subspace-agent-tools",
+   "subspace-mcp",
+   "subspace-product"
+  ],
+  "about": "Headless board commands generated from the capability catalog."
+ },
+ {
+  "name": "subspace-chat",
+  "layer": "host",
+  "path": "host/chat",
+  "lines": 12903,
+  "tests": 187,
+  "deps": [
+   "subspace-agent",
+   "subspace-charts",
+   "subspace-core",
+   "subspace-dashboard",
+   "subspace-lucide"
+  ],
+  "about": "The app-wide chat panel and its runtime lifecycle."
+ },
+ {
+  "name": "subspace-mcp",
+  "layer": "host",
+  "path": "host/mcp",
+  "lines": 3942,
+  "tests": 56,
+  "deps": [
+   "subspace-agent-tools",
+   "subspace-core",
+   "subspace-product",
+   "subspace-search"
+  ],
+  "about": "The MCP server for the agent tools boards advertise."
+ },
+ {
+  "name": "subspace-report-issue",
+  "layer": "host",
+  "path": "host/report-issue",
+  "lines": 4429,
+  "tests": 53,
+  "deps": [
+   "subspace-client-github",
+   "subspace-dashboard",
+   "subspace-lucide"
+  ],
+  "about": "Issue reports with explicit diagnostics and image consent."
+ },
+ {
+  "name": "subspace-search-ui",
+  "layer": "host",
+  "path": "host/search-ui",
+  "lines": 1789,
+  "tests": 15,
+  "deps": [
+   "subspace-dashboard",
+   "subspace-lucide",
+   "subspace-search"
+  ],
+  "about": "The retained full-text search view and source settings."
+ },
+ {
+  "name": "subspace-update",
+  "layer": "host",
+  "path": "host/update",
+  "lines": 3883,
+  "tests": 84,
+  "deps": [
+   "subspace-core",
+   "subspace-product"
+  ],
+  "about": "Checks and installs an app's own GitHub releases."
+ },
+ {
+  "name": "subspace-framework",
+  "layer": "facade",
+  "path": ".",
+  "lines": 82,
+  "tests": 0,
+  "deps": [
+   "subspace-account",
+   "subspace-agent",
+   "subspace-agent-model",
+   "subspace-agent-tools",
+   "subspace-board-command",
+   "subspace-charts",
+   "subspace-chat",
+   "subspace-client-github",
+   "subspace-client-test-support",
+   "subspace-component-gallery-board",
+   "subspace-contracts",
+   "subspace-core",
+   "subspace-dashboard",
+   "subspace-entra-auth",
+   "subspace-github-auth",
+   "subspace-lucide",
+   "subspace-mcp",
+   "subspace-product",
+   "subspace-report-issue",
+   "subspace-search",
+   "subspace-search-onnx",
+   "subspace-search-ui",
+   "subspace-shell",
+   "subspace-update",
+   "subspace-web",
+   "subspace-workos-auth"
+  ],
+  "about": "Build desktop dashboard apps from Spaces with GPUI Kit."
+ }
+]
