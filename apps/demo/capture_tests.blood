@@ -1,0 +1,11 @@
+namespace demo
+
+test "every capture scene has its own name, valid steps and an image" {
+    let names: Vec<str> = []
+    for s in SCENES {
+        assert !names.contains(s.name)
+        names.push(s.name.clone())
+        let steps = shell.parse_steps(s.steps)?
+        assert steps.any({ step => step is .Shot { .. } | .Film { on: true } })
+    }
+}

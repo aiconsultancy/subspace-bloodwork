@@ -68,7 +68,8 @@ pub fn new_app() -> shell.App<Spaces, SpaceMsg> fails { Refused } {
 }
 
 priv const HELP: str = """
-    Usage: demo [--space ID] [--item ID] [--theme serum|plasma] [--open palette|settings]
+    Usage: demo capture [--out DIR] [--scale 1|2] [SCENE...]
+           demo [--space ID] [--item ID] [--theme serum|plasma] [--open palette|settings]
                 [--headless-render FILE --frames N]
 
     Shows the Subspace Bloodwork shell with test data.
@@ -125,6 +126,10 @@ pub fn main() -> u8 {
             return 0
         }
         try {
+            if !args.is_empty() && args[0] == "capture" {
+                capture_command(args[1..].to_vec())?
+                return 0
+            }
             let app = new_app()?
             apply_args(mut app, args)?
             let code = shell.run(move app)

@@ -1,0 +1,242 @@
+/// Draws an app with no window and writes PNG files: single shots, and the frames of an animation.
+///
+/// The steps use the syntax of the capture build in `host/app/src/capture.rs`. The app's clock is
+/// the number of frames drawn, never the time of day, so the same steps give the same frames on the
+/// same machine. See docs/capture.md.
+namespace shell
+
+/// How many frames one second of app time has. Keep the rate in scripts/capture.sh the same.
+pub const FRAMES_PER_SECOND: u64 = 30
+/// Frames after each typed character, so a person can follow the text in an animation.
+priv const TYPING_FRAMES: u64 = 2
+
+pub enum Step {
+    /// Lets this much app time pass.
+    Wait { ms: u64 }
+    /// Presses one key.
+    Key { key: ui.KeyIn, mods: ui.Mods }
+    Type { text: str }
+    Move { x: f32, y: f32 }
+    Click { x: f32, y: f32 }
+    Scroll { x: f32, y: f32, dy: f32 }
+    Resize { width: f32, height: f32 }
+    /// Starts or stops writing every frame.
+    Film { on: bool }
+    /// Writes one image.
+    Shot { name: str }
+}
+
+@derive(Eq, Show)
+pub struct BadStep { pub text: str }
+
+/// Reads steps such as `key:app-k;type:gallery;shot:palette`. The prefix `app-` stands for the
+/// modifiers of the shell's own keys on this platform.
+pub fn parse_steps(text: str) -> Vec<Step> fails { BadStep } {
+    let out: Vec<Step> = []
+    for part in text.split(";") {
+        let step = part.trim()
+        if step == "" { continue }
+        let (name, value) = match try std.text.split_once(step, ":") {
+            .Ok(halves) => (halves.before.clone(), halves.after.clone())
+            .Err(_) => (step.clone(), "")
+        }
+        match name {
+            "wait" => out.push(.Wait { ms: numbers(step, value, 1)?[0].to_u64() })
+            "key" => for stroke in value.split(" ") {
+                if stroke != "" { out.push(keystroke(stroke)?) }
+            }
+            "type" => out.push(.Type { text: move value })
+            "move" => {
+                let at = numbers(step, value, 2)?
+                out.push(.Move { x: at[0], y: at[1] })
+            }
+            "click" => {
+                let at = numbers(step, value, 2)?
+                out.push(.Click { x: at[0], y: at[1] })
+            }
+            "scroll" => {
+                let at = numbers(step, value, 3)?
+                out.push(.Scroll { x: at[0], y: at[1], dy: at[2] })
+            }
+            "resize" => {
+                let size = numbers(step, value, 2)?
+                out.push(.Resize { width: size[0], height: size[1] })
+            }
+            "film" => match value {
+                "on" => out.push(.Film { on: true })
+                "off" => out.push(.Film { on: false })
+                _ => fail BadStep { text: "film takes on or off: $step" }
+            }
+            "shot" => out.push(.Shot { name: move value })
+            _ => fail BadStep { text: "there is no step called $name" }
+        }
+    }
+    out
+}
+
+priv fn numbers(step: str, value: str, count: u64) -> Vec<f32> fails { BadStep } {
+    let out: Vec<f32> = []
+    for part in value.split(",") {
+        match try std.num.parse_f64(part.trim()) {
+            .Ok(n) => out.push(n.to_f32())
+            .Err(_) => fail BadStep { text: "this step needs a number: $step" }
+        }
+    }
+    if out.len() != count { fail BadStep { text: "this step needs $count values: $step" } }
+    out
+}
+
+/// A key such as `down`, `shift-tab` or `app-k`.
+priv fn keystroke(text: str) -> Step fails { BadStep } {
+    let mods = ui.Mods {}
+    let parts: Vec<str> = text.split("-")
+    for i in 0..parts.len() - 1 {
+        match parts[i] {
+            "app" => mods = chord_mods()
+            "ctrl" | "cmd" => mods.cmd = true
+            "shift" => mods.shift = true
+            "alt" => mods.opt = true
+            _ => fail BadStep { text: "there is no modifier called ${parts[i]}: $text" }
+        }
+    }
+    let name = parts[parts.len() - 1]
+    let key: ui.KeyIn = match name {
+        "tab" => .Tab
+        "enter" => .Enter
+        "escape" => .Escape
+        "backspace" => .Backspace
+        "space" => .Space
+        "delete" => .Delete
+        "home" => .Home
+        "end" => .End
+        "pageup" => .PageUp
+        "pagedown" => .PageDown
+        "left" => .Left
+        "right" => .Right
+        "up" => .Up
+        "down" => .Down
+        _ => {
+            if name.len > 1 && name.starts_with("f") {
+                let number: Option<u8> = try std.num.parse_u8(name[1..])
+                if number is .Some(n) && n >= 1 && n <= 12 { return .Key { key: .F { n }, mods } }
+            }
+            if std.text.char_count(name) != 1 { fail BadStep { text: "there is no key called $name" } }
+            .Char { ch: std.text.decode_char(name, 0).c }
+        }
+    }
+    .Key { key, mods }
+}
+
+/// Where a capture goes and how large it is.
+pub struct Film {
+    /// The folder for the images. A shot is `<scene>.png` or `<scene>-<shot>.png`, and the frames of
+    /// an animation are `<scene>/0001.png` and so on.
+    pub dir: str
+    pub scene: str
+    pub width: f32 = 1080.0
+    pub height: f32 = 700.0
+    pub scale: ui.BackingScale = .Retina2x
+}
+
+@derive(Eq, Show)
+pub enum CaptureError {
+    /// No GPU, not even a software one.
+    NoSurface
+    CannotWrite { path: str }
+}
+
+priv struct Camera<S, M> {
+    app: App<S, M>
+    scene: ui.Scene<Msg<M>>
+    window: ui.Window
+    film: Film
+    now_ns: u64 = 0
+    filming: bool = false
+    /// Frames written in the animation.
+    written: u64 = 0
+}
+
+/// Runs `app` through `steps` and gives the number of images written.
+pub fn capture<S: dashboard.SpaceSet<M>, M: std.Clone + std.Storable>(move app: App<S, M>, steps: Vec<Step>, film: Film) -> u64
+    needs { ui.WindowHost, std.sys.Fs } fails { CaptureError } {
+    let window = ui.Window.open(film.width, film.height, app.product, app.theme.kit(), .Headless { scale: film.scale })
+    if !window.is_open() { fail .NoSurface }
+    let c = Camera { app: move app, scene: ui.Scene.new<Msg<M>>(film.width, film.height), window: move window, film: film.clone() }
+    defer c.window.close()
+    c.frame()?
+    c.send(.Start)
+    c.frame()?
+    let shots: u64 = 0
+    for step in steps {
+        match step {
+            .Wait { ms } => c.frames((ms * FRAMES_PER_SECOND + 999) / 1000)?
+            .Key { key, mods } => c.input(.Key { key, mods })?
+            .Type { text } => for ch in text.chars() {
+                c.input(.Commit { text: std.text.from_scalar(ch) })?
+                c.frames(TYPING_FRAMES - 1)?
+            }
+            .Move { x, y } => c.input(.Move { x, y })?
+            .Click { x, y } => {
+                c.input(.Move { x, y })?
+                c.input(.Down { x, y })?
+                c.input(.Up { x, y })?
+            }
+            .Scroll { x, y, dy } => {
+                c.input(.Move { x, y })?
+                c.input(.Wheel { x, y, dy })?
+            }
+            .Resize { width, height } => {
+                c.window.set_logical_size(width.to_u32(), height.to_u32())
+                c.input(.Resize { width, height })?
+            }
+            .Film { on } => c.filming = on
+            .Shot { name } => {
+                let file = if name == "" { "${film.scene}.png" } else { "${film.scene}-$name.png" }
+                c.write(std.path.join(film.dir, file))?
+                shots += 1
+            }
+        }
+    }
+    shots + c.written
+}
+
+priv fn Camera.input<S: dashboard.SpaceSet<M>, M: std.Clone + std.Storable>(mut c: Camera<S, M>, ev: ui.Input) needs { ui.WindowHost, std.sys.Fs } fails { CaptureError } {
+    c.scene.input_with(mut c.app, ev, draw, on_message)
+    c.frame()?
+}
+
+priv fn Camera.send<S: dashboard.SpaceSet<M>, M: std.Clone + std.Storable>(mut c: Camera<S, M>, move msg: Msg<M>) {
+    ui.dispatch_with(mut c.scene, mut c.app, move msg, draw, on_message)
+}
+
+priv fn Camera.frames<S: dashboard.SpaceSet<M>, M: std.Clone + std.Storable>(mut c: Camera<S, M>, count: u64) needs { ui.WindowHost, std.sys.Fs } fails { CaptureError } {
+    for _ in 0..count { c.frame()? }
+}
+
+/// Moves the clock by one frame and draws.
+priv fn Camera.frame<S: dashboard.SpaceSet<M>, M: std.Clone + std.Storable>(mut c: Camera<S, M>) needs { ui.WindowHost, std.sys.Fs } fails { CaptureError } {
+    c.now_ns += 1_000_000_000 / FRAMES_PER_SECOND
+    c.scene.input_with(mut c.app, .Tick { now_ns: c.now_ns }, draw, on_message)
+    let kind = c.scene.step_host_with(c.app, mut c.window, draw)
+    let active = c.scene.wants_frame()
+    let _ = c.window.present_offscreen(mut c.scene, kind, active)
+    if scroll_and_reveal(mut c.app, mut c.scene) is .Some(id) { c.send(.FocusSoon { id }) }
+    // Nothing leaves the capture: it has no clipboard.
+    c.app.to_copy = .None
+    if c.filming {
+        c.written += 1
+        let name = ""
+        std.text.push_u64_pad_start(mut name, c.written, 4, std.text.Char('0'))
+        c.write(std.path.join(std.path.join(c.film.dir, c.film.scene), "$name.png"))?
+    }
+}
+
+priv fn Camera.write<S, M>(c: Camera<S, M>, path: str) needs { ui.WindowHost, std.sys.Fs } fails { CaptureError } {
+    let made = try std.sys.Fs.make_dir_all((try std.path.parent(path)).ok() ?? ".")
+    if made is .Err(_) || !c.window.screenshot(path) { fail .CannotWrite { path: path.clone() } }
+}
+
+priv fn on_message<S: dashboard.SpaceSet<M>, M: std.Clone + std.Storable>(mut a: App<S, M>, move msg: Msg<M>, move cmds: ui.Cmds<Msg<M>>) -> ui.Cmds<Msg<M>> {
+    update(mut a, move msg, mut cmds)
+    move cmds
+}
