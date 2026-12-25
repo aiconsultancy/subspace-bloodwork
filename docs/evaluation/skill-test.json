@@ -1,0 +1,314 @@
+[
+ {
+  "task": "missing tests",
+  "help": "prose",
+  "run": 1,
+  "correct": true,
+  "tool_calls": 12,
+  "tokens": {
+   "new_input": 48239,
+   "cached_input": 347822,
+   "output": 11543
+  },
+  "seconds": 57.8
+ },
+ {
+  "task": "missing tests",
+  "help": "prose",
+  "run": 2,
+  "correct": true,
+  "tool_calls": 10,
+  "tokens": {
+   "new_input": 42904,
+   "cached_input": 242111,
+   "output": 8720
+  },
+  "seconds": 49.7
+ },
+ {
+  "task": "missing tests",
+  "help": "prose",
+  "run": 3,
+  "correct": true,
+  "tool_calls": 9,
+  "tokens": {
+   "new_input": 36905,
+   "cached_input": 194889,
+   "output": 8501
+  },
+  "seconds": 43.3
+ },
+ {
+  "task": "missing tests",
+  "help": "prose",
+  "run": 4,
+  "correct": true,
+  "tool_calls": 13,
+  "tokens": {
+   "new_input": 38919,
+   "cached_input": 308806,
+   "output": 10605
+  },
+  "seconds": 55.7
+ },
+ {
+  "task": "missing tests",
+  "help": "prose",
+  "run": 5,
+  "correct": true,
+  "tool_calls": 7,
+  "tokens": {
+   "new_input": 24542,
+   "cached_input": 136151,
+   "output": 6986
+  },
+  "seconds": 33.9
+ },
+ {
+  "task": "missing tests",
+  "help": "script",
+  "run": 1,
+  "correct": true,
+  "tool_calls": 2,
+  "tokens": {
+   "new_input": 7258,
+   "cached_input": 25104,
+   "output": 2478
+  },
+  "seconds": 14.5
+ },
+ {
+  "task": "missing tests",
+  "help": "script",
+  "run": 2,
+  "correct": true,
+  "tool_calls": 2,
+  "tokens": {
+   "new_input": 7258,
+   "cached_input": 25104,
+   "output": 3170
+  },
+  "seconds": 14.2
+ },
+ {
+  "task": "missing tests",
+  "help": "script",
+  "run": 3,
+  "correct": true,
+  "tool_calls": 3,
+  "tokens": {
+   "new_input": 9220,
+   "cached_input": 37634,
+   "output": 2918
+  },
+  "seconds": 15.5
+ },
+ {
+  "task": "missing tests",
+  "help": "script",
+  "run": 4,
+  "correct": true,
+  "tool_calls": 2,
+  "tokens": {
+   "new_input": 7281,
+   "cached_input": 25127,
+   "output": 2119
+  },
+  "seconds": 19.1
+ },
+ {
+  "task": "missing tests",
+  "help": "script",
+  "run": 5,
+  "correct": true,
+  "tool_calls": 2,
+  "tokens": {
+   "new_input": 7213,
+   "cached_input": 25106,
+   "output": 1708
+  },
+  "seconds": 9.4
+ },
+ {
+  "task": "missing tests",
+  "help": "suco",
+  "run": 1,
+  "correct": true,
+  "tool_calls": 8,
+  "tokens": {
+   "new_input": 26234,
+   "cached_input": 146796,
+   "output": 4711
+  },
+  "seconds": 27.6
+ },
+ {
+  "task": "missing tests",
+  "help": "suco",
+  "run": 2,
+  "correct": true,
+  "tool_calls": 7,
+  "tokens": {
+   "new_input": 26312,
+   "cached_input": 117958,
+   "output": 4721
+  },
+  "seconds": 25.8
+ },
+ {
+  "task": "missing tests",
+  "help": "suco",
+  "run": 3,
+  "correct": true,
+  "tool_calls": 6,
+  "tokens": {
+   "new_input": 23161,
+   "cached_input": 93987,
+   "output": 5063
+  },
+  "seconds": 25.4
+ },
+ {
+  "task": "missing tests",
+  "help": "suco",
+  "run": 4,
+  "correct": true,
+  "tool_calls": 5,
+  "tokens": {
+   "new_input": 36584,
+   "cached_input": 141402,
+   "output": 5478
+  },
+  "seconds": 27.1
+ },
+ {
+  "task": "missing tests",
+  "help": "suco",
+  "run": 5,
+  "correct": true,
+  "tool_calls": 6,
+  "tokens": {
+   "new_input": 29141,
+   "cached_input": 116196,
+   "output": 4246
+  },
+  "seconds": 22.6
+ },
+ {
+  "task": "checks",
+  "help": "prose",
+  "run": 1,
+  "correct": true,
+  "tool_calls": 10,
+  "tokens": {
+   "new_input": 11078,
+   "cached_input": 133865,
+   "output": 2770
+  },
+  "seconds": 271.1
+ },
+ {
+  "task": "checks",
+  "help": "prose",
+  "run": 2,
+  "correct": true,
+  "tool_calls": 4,
+  "tokens": {
+   "new_input": 5791,
+   "cached_input": 46371,
+   "output": 1117
+  },
+  "seconds": 79.5
+ },
+ {
+  "task": "checks",
+  "help": "prose",
+  "run": 3,
+  "correct": true,
+  "tool_calls": 4,
+  "tokens": {
+   "new_input": 990,
+   "cached_input": 51550,
+   "output": 1319
+  },
+  "seconds": 161.2
+ },
+ {
+  "task": "checks",
+  "help": "script",
+  "run": 1,
+  "correct": true,
+  "tool_calls": 3,
+  "tokens": {
+   "new_input": 1601,
+   "cached_input": 39838,
+   "output": 1049
+  },
+  "seconds": 130.8
+ },
+ {
+  "task": "checks",
+  "help": "script",
+  "run": 2,
+  "correct": true,
+  "tool_calls": 2,
+  "tokens": {
+   "new_input": 5353,
+   "cached_input": 24996,
+   "output": 785
+  },
+  "seconds": 41.6
+ },
+ {
+  "task": "checks",
+  "help": "script",
+  "run": 3,
+  "correct": true,
+  "tool_calls": 2,
+  "tokens": {
+   "new_input": 5331,
+   "cached_input": 24995,
+   "output": 790
+  },
+  "seconds": 38.4
+ },
+ {
+  "task": "checks",
+  "help": "suco",
+  "run": 1,
+  "correct": true,
+  "tool_calls": 5,
+  "tokens": {
+   "new_input": 14877,
+   "cached_input": 53514,
+   "output": 1939
+  },
+  "seconds": 128
+ },
+ {
+  "task": "checks",
+  "help": "suco",
+  "run": 2,
+  "correct": true,
+  "tool_calls": 4,
+  "tokens": {
+   "new_input": 21218,
+   "cached_input": 65777,
+   "output": 1901
+  },
+  "seconds": 108.9
+ },
+ {
+  "task": "checks",
+  "help": "suco",
+  "run": 3,
+  "correct": true,
+  "tool_calls": 6,
+  "tokens": {
+   "new_input": 16394,
+   "cached_input": 114626,
+   "output": 2590
+  },
+  "seconds": 390.8
+ }
+]
