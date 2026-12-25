@@ -101,7 +101,12 @@ ${others.map(
 
   const blood = evaluation?.tools.blood;
   const suco = evaluation?.tools.suco;
+  const conclusion = evaluation?.conclusion ?? [];
   return {
+    conclusion: () =>
+      conclusion.length
+        ? html`${conclusion.map((f) => html`<h3 id="${f.key}">${inline(f.title)}</h3><p>${inline(f.text)}</p>`)}${changed(conclusion.map((f) => f.key))}`
+        : html`<p>${untested}</p>`,
     verdicts: () =>
       html`<ul class="key">${["held", "partly", "failed", "not-tested"].map((v) => html`<li>${verdictMark(v, verdicts)}</li>`)}</ul>${
         evaluation?.commit && html`<p>The findings describe the port at commit <a href="${repositoryUrl}/commit/${evaluation.commit}"><code>${evaluation.commit.slice(0, 7)}</code></a>.</p>`

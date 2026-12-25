@@ -19,6 +19,7 @@ priv fn evaluation(move claims: Vec<Claim>) -> Evaluation {
     Evaluation {
         updated: "2026-01-02",
         commit: "abc",
+        conclusion: [Conclusion { id: "end", title: "Ready", text: "Not yet." }],
         tools: [Tool {
             id: "tool",
             name: "Tool",
@@ -55,6 +56,16 @@ test "a verdict, an advantage and a column from documents need evidence" {
 test "an id is used once" {
     let bad = evaluation([claim(), claim(), Claim { id: "open", ..claim() }])
     assert bad.problems() == ["fast: listed twice", "open: listed twice"]
+}
+
+test "the conclusion is there, and each part has a title and a text" {
+    let bad = evaluation([])
+    bad.conclusion[0].text = " "
+    bad.conclusion.push(Conclusion { id: "open", title: "Again", text: "Later." })
+    assert bad.problems() == ["end: needs a title and a text", "open: listed twice"]
+    let none = evaluation([])
+    none.conclusion = []
+    assert none.problems() == ["conclusion: is missing"]
 }
 
 test "each row of the comparison has a text for each column" {

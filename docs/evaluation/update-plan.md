@@ -1,7 +1,7 @@
 # Plan: update the port to the next release of Blood
 
-**State on 25 December 2026, 16:42: ready, not started.** No release after 0.0.23 exists. Blood's
-`dev` branch had 309 commits after it. The work starts when a new release exists and the owner says
+**State on 25 December 2026, 19:20: ready, not started.** No release after 0.0.23 exists. Blood's
+`dev` branch had 407 commits after it. The work starts when a new release exists and the owner says
 so, because other work is still merging.
 
 **The question**: what does one update cost, and does it bring something back? This is the largest
@@ -21,12 +21,14 @@ unknown for a small internal tool, and part of the answer for each other use.
 
 ## The update, in one worktree and one pull request
 
-5. Change only the version: `workspace.blood`, `package.lock`, `check.yml` and `capture.yml`. Then run
+5. Change only the version: `workspace.blood`, `package.lock`, and the workflows `check.yml`, `capture.yml` and
+   `macos.yml`. Then run
    `blood check --all-errors` before any other edit. **Count the refused definitions by code and by
    package.** This is the main number.
 6. Correct what the release forces, and nothing else. Keep new features and clean-ups for later.
 7. Run every gate, the keyring tests, the scenes of the demo without a window, and the `ui` set-up with
-   and without its Clang wrapper.
+   and without its Clang wrapper. Then start `macos.yml` by hand for macOS 15 and 26, and run
+   `scripts/live-github.py`. Compare the numbers of passed and skipped tests with those of the base.
 
 ## What to record
 

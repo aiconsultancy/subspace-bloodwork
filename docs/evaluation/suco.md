@@ -9,7 +9,10 @@ of this port, their measured use, and the full list of defects. This page does n
 
 **Versions.** The port used suco 1de2fb1 of 23 December 2026, and from
 [#51](https://github.com/aiconsultancy/subspace-bloodwork/pull/51) on 6ba1b8b, which is after
-0.3.0. The test against skills and each "now" on this page use 0.3.0.
+0.3.0. The first test against skills and each "now" on this page use 0.3.0. The plugin, the
+repeated test and the test with two repositories use 8b258cc of 25 December, 12:06.
+**Suco changes fast**: five more changes came until 18:48 that day, and two of them change how
+abilities are trusted. Nothing here was tested with them.
 
 ## Short answer
 
@@ -19,11 +22,13 @@ of this port, their measured use, and the full list of defects. This page does n
 - **Prose alone is expensive when the work needs logic.** In the first task each agent wrote
   its own scripts first. The answers were right, at eight times the tokens of the ready
   script. When the work is three commands, prose costs less than suco.
-- **There is a small niche for suco**: checked functions that several agents, tools and
-  repositories share, with a history of runs, on your own computer, with no account. This
-  port did not need that. One repository used the abilities.
-- **The best case so far is `land-pr`**, which merges a pull request only if all checks pass. Four
-  leads landed ten pull requests with it, and none of the runs failed. Nobody compared it with a
+- **For several repositories of one person, a skill in the home folder is enough too.** It did
+  the same as suco with less set-up.
+- **What is left for suco is narrow**: functions with a checked result and a history of runs,
+  where a wrong step is costly, or where several people need the same function. Nobody tested the
+  second case.
+- **The best case so far is `land-pr`**, which merges a pull request only if all checks pass. Six
+  leads landed 18 pull requests with it, and none of the runs failed. Nobody compared it with a
   script.
 - Suco does not make an answer more true. The abilities said that `charts` was complete
   while eleven chart types were missing, because they compare names of tests only.
@@ -35,7 +40,7 @@ of this port, their measured use, and the full list of defects. This page does n
 | Input, output and errors have a Schema | Partly | A path such as `../x` is refused before code runs, and an unexpected form of Blood's output gave an error and not a wrong count. A misspelt field name is accepted without a message, also in 0.3.0 and 6ba1b8b |
 | An ability can use other abilities | Held | `port-status` calls three others and has no code for processes |
 | Suco keeps the name, start and result of each run | Held | `inspect-runs` showed the last five runs with each step. It keeps no input or output unless the ability asks for it, now with `keepResults` |
-| Suco is a plugin for Claude Code, Codex and OpenCode | Partly | The plugin worked in OpenCode 2.6.7 in the test below. Claude Code and Codex are not tested |
+| Suco is a plugin for Claude Code, Codex and OpenCode | Partly | The plugin works in OpenCode 2.3.0 and 2.6.7. Claude Code and Codex are not tested |
 | An ability is better than a skill | Failed, in one small test | Suco does not claim this. The owner asked. See below |
 
 ## Suco in this port
@@ -85,16 +90,18 @@ numbers are those of [docs/suco.md](../suco.md#measured-use), which says who mad
 So agents used two abilities by choice, for the list of missing tests and for the gate.
 
 **`land-pr` in real use.** It merges `main` into the branch, runs the gate, pushes, waits for CI on
-that commit, and merges. The run history shows 20 runs from 13:04 to 16:31, all successful: a dry run
+that commit, and merges. The run history shows 36 runs from 13:04 to 19:07, all successful: a dry run
 and a landing for each of [#51](https://github.com/aiconsultancy/subspace-bloodwork/pull/51) and
 [#53](https://github.com/aiconsultancy/subspace-bloodwork/pull/53) to
-[#61](https://github.com/aiconsultancy/subspace-bloodwork/pull/61). Before, one lead had a script of 60
+[#69](https://github.com/aiconsultancy/subspace-bloodwork/pull/69). Before, one lead had a script of 60
 lines for this, and the others typed the steps. Two limits:
 
 - No landing met a conflict or a failed check, so these paths ran only in its tests.
 - It trusts a green check. [#59](https://github.com/aiconsultancy/subspace-bloodwork/pull/59) landed with
   17 tests that passed in CI without checking anything, and
   [#60](https://github.com/aiconsultancy/subspace-bloodwork/pull/60) corrected that.
+  Then a test of #60 hung on `main` by chance, and `main` was red until
+  [#63](https://github.com/aiconsultancy/subspace-bloodwork/pull/63).
 
 ## Is it better than a skill?
 
@@ -149,6 +156,20 @@ What explains the difference:
   31 KB of contracts would be in each session. Nobody measured that.
 - All three respected the build lock. The prose skill got this right in each run too.
 
+**The test was repeated** by the suco lead with suco 8b258cc, the same prompts and the same model. The
+prose skill was not repeated. Each run was correct.
+
+| Medians | Runs | Tool calls | Tokens | Seconds |
+| --- | --- | --- | --- | --- |
+| Missing tests: skill with a script | 2 | 2.5 | 42,178 | 11.7 |
+| Missing tests: suco | 5 | 6 | 142,021 | 22.6 |
+| The checks: skill with a script | 3 | 3 | 42,914 | 21.5 |
+| The checks: suco | 3 | 5 | 78,340 | 26.0 |
+
+So the finding stays: suco used 3.4 and 1.8 times the tokens of the script. In the first test it was
+4.3 and 2.9 times. The runs vary: the cheapest run of suco for the first task had 65,161 tokens, and
+the most expensive one 174,552. [skill-test-2.json](skill-test-2.json) has each run.
+
 What the test does not show:
 
 - The scripts are not free of errors. My first script missed 10 of the 724 Rust tests of
@@ -158,8 +179,38 @@ What the test does not show:
   scripts had none.
 - The four abilities and their shared code have 1,717 lines. `map-rust-crate` and
   `port-status` do more than the two scripts.
-- It has no task that crosses repositories, runs often, or keeps state. Suco should do
-  better there.
+- It has no task that runs often or keeps state. The next section has one that crosses
+  repositories.
+
+## One function in two repositories
+
+The case that suco should be made for. One small function was used from two repositories, and then its
+rule changed. There were two valid runs for each set-up, one in each repository, all correct.
+[docs/suco.md](../suco.md#the-plugin-in-opencode) has the details.
+
+| Set-up | To install | Tokens, mean | After the rule changed |
+| --- | --- | --- | --- |
+| A script copied into both | 2 files in each repository | 40,923 | Right where somebody edited it, **wrong in the other without a message** |
+| A skill with the script in the home folder | 2 files, one time | 41,065 | Right in both at once |
+| suco | The plugin, 2 files, `suco add` | 38,543 | Right in both, after a commit, `suco add` and a reload |
+
+- Suco is clearly better than copies, and it used 6% fewer tokens here, because this function has a short
+  contract.
+- **The skill in the home folder did as well with less work.** It has one copy too, and a change works
+  at once.
+- **Not tested**: several people, or several computers. A home folder does not solve that, and `suco add`
+  from a Git repository could. So can a Git repository with skills.
+
+## The plugin and its cost
+
+Tested in a sandbox with OpenCode 2.3.0 and 2.6.7.
+
+- **It works on both versions**, and adding or removing it did not stop running work.
+- **Cost of each session**: 1,938 tokens with OpenCode 2.3.0 and 364 with 2.6.7, before an agent uses
+  it. The skill adds 1,226 when an agent loads it. One search for a tool added 8,352 in one run.
+- **A project that is open keeps the old version** after a change of suco or an ability, until
+  `opencode reload`. Nothing says so, and a reload drops an open question.
+- Each open project runs one process with 29 to 52 MB of its own memory. The compiled copy has 171 MB.
 
 ## Do agents find an ability by themselves?
 
@@ -208,9 +259,9 @@ Nobody installed either for this page. Those columns come from public documents,
 | **State** | None | Your own files | Your own files | A state store | A data store with versions and lifetimes | For each ability and project, in SQLite |
 | **Safety and trust** | The rules of the agent. It can ignore a prose rule | The rules of the agent | The rules of the agent | A plan to approve before a change | A list of trusted publishers, vaults and approval steps. Extensions run with your rights | Abilities run with your rights. An ability can be marked as one that destroys, so that the agent asks first. Project abilities need trust, now in 0.3.0 |
 | **Set-up** | One file | One folder | None | A package and a cloud account | An installer and an account | Bun, the program and a plugin |
-| **Context cost** | About 9,611 tokens at the first step of the test. 293,735 for the parity task | About 9,609 at the first step. 34,840 for the task | The line that names it | Not measured | Not measured | About 9,885 at the first step. 149,583 for the task. All contracts have 31 KB |
-| **Works across agents** | Each agent that reads skills | Each agent that reads skills and has a shell | Each agent with a shell | Each agent that writes TypeScript | Claude Code, Codex, Cursor, OpenCode, Kiro and more | Claude Code, Codex, OpenCode, and others over MCP. Only OpenCode tested |
-| **Sharing** | Copy the folder, or a plugin | Copy the folder, or a plugin | The repository | Packages on npm | A public registry. Private extensions need a paid plan | `suco add` from a Git repository |
+| **Context cost** | About 9,611 tokens at the first step of the test. 293,735 for the parity task | About 9,609 at the first step. 34,840 for the task | The line that names it | Not measured | Not measured | About 9,885 at the first step. 149,583 for the task. All contracts have 31 KB. As a plugin, 364 to 1,938 for each session |
+| **Works across agents** | Each agent that reads skills | Each agent that reads skills and has a shell | Each agent with a shell | Each agent that writes TypeScript | Claude Code, Codex, Cursor, OpenCode, Kiro and more | Claude Code, Codex, OpenCode, and others over MCP. Only OpenCode tested, 2.3.0 and 2.6.7 |
+| **Sharing** | Copy the folder, or a plugin | Copy the folder, or a plugin. In the home folder, one copy serves all repositories of a person | The repository | Packages on npm | A public registry. Private extensions need a paid plan | `suco add` from a Git repository |
 | **Tests** | None | As for any script. Ours had none, and one had a mistake | As for any script | A test harness that deploys to a real cloud by default | Smoke tests and a quality score for extensions | Tests run through suco. Ours need a checkout of suco |
 | **Cost and licence** | Free. Your own text | Free. Your own code | Free. Your own code | Free, under Apache-2.0. You pay the cloud | The source is AGPL-3.0. The official program needs an account. Its licence is free for personal projects and paid for teams: 9 USD for each user and month on a yearly plan, or 15 USD for 11 to 30 users | Free, under Apache-2.0 since 0.1.0. The version of the port, 1de2fb1, says MIT and has no licence file |
 | **Lock-in** | None | None | None | The program is TypeScript with Effect. The resources stay in your cloud | Definitions are files in your repository. The official program stops without a valid account | Abilities are TypeScript for suco and Effect. The logic can move to a script |
@@ -246,18 +297,20 @@ Yes, but a narrow one, and this port does not prove it.
   Swamp is the stronger product today.
 - **What is left for suco** is the small case: typed functions, on your computer, free for
   company work, with no account and a permissive licence. A skill with a script covers most
-  of that case.
+  of that case, also for several repositories if it is in the home folder.
 
 | Use | When |
 | --- | --- |
 | Prose skill | Judgement, style or rules, or a task that you do once |
 | Skill with a script | A repeated task in one repository. **Start here** |
+| The same skill in the home folder | The task comes up in several of your repositories |
 | Task runner | The task is one command, and people run it too |
-| suco | The same function is used in several repositories or agents, a wrong input is costly, or you need the history of runs |
+| suco | A wrong step is costly, you need the history of runs, or several people need the same function (not tested) |
 | Swamp | Operations that need approval, schedules, shared state or an audit trail, and a paid account is fine |
 | Alchemy | Cloud resources and the code on them |
 
-Move a script to suco when a second repository needs it, not before.
+Do not move a script to suco only because a second repository needs it. First put the skill into the
+home folder.
 
 ## What would change this
 
@@ -279,4 +332,5 @@ without a change. I did not test the other parts.
 - How often agents choose suco in real sessions with the plugin installed. The test above has one
   answer for each request, and the port ran without the plugin.
 - Whether `land-pr` is better than a script or a merge queue. Nobody compared them.
-- Whether an ability pays off in a second repository. This is the case that suco is made for.
+- Whether suco pays off between several people or computers.
+- What the changes after 8b258cc do.

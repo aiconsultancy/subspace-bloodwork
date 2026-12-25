@@ -41,6 +41,7 @@ export interface Row { criterion: string; cells: Record<string, Finding | undefi
 
 export interface Evaluation {
   commit?: string;
+  conclusion: Finding[];
   tools: Record<string, Tool | undefined>;
   comparison: { summary: string; columns: Column[]; rows: Row[] };
   questions: Finding[];
@@ -135,6 +136,11 @@ export function parseEvaluation(data: unknown): Evaluation {
     };
   }
 
+  const conclusion = list(file.conclusion, "conclusion").map((item): Finding => {
+    const key = id(item.id, "conclusion");
+    return { key, title: need(item.title, `${key}: title`), text: need(item.text, `${key}: text`), evidence: [] };
+  });
+
   const comparison = object(file.comparison, "comparison");
   const columns = list(comparison.columns, "columns").map((item): Column => {
     const name = need(item.id, "columns: id");
@@ -160,6 +166,7 @@ export function parseEvaluation(data: unknown): Evaluation {
   if (commit && !/^[0-9a-f]{7,40}$/.test(commit)) fail("commit", "is not a commit");
   return {
     commit: commit || undefined,
+    conclusion,
     tools,
     comparison: { summary: text(comparison.summary, "comparison"), columns, rows },
     questions: list(file.questions, "questions").map((item) => ({
@@ -171,7 +178,8 @@ export function parseEvaluation(data: unknown): Evaluation {
   };
 }
 
-const findings = ({ tools, comparison, questions }: Evaluation): Finding[] => [
+const findings = ({ conclusion, tools, comparison, questions }: Evaluation): Finding[] => [
+  ...conclusion,
   ...Object.values(tools).flatMap((tool) => (tool ? [tool.claims, tool.pros, tool.cons, tool.adoption, tool.usage].flat() : [])),
   ...comparison.rows.flatMap((row) => Object.values(row.cells).filter((cell) => cell !== undefined)),
   ...questions,

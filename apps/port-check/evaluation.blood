@@ -127,6 +127,15 @@ pub struct Question {
     pub settled_by: str
 }
 
+/// A part of the conclusion. It has no evidence of its own, because the findings below it have that.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Conclusion {
+    pub id: str
+    pub title: str
+    pub text: str
+}
+
 @derive(Eq, Show, std.Json)
 @std.Json(deny_unknown_fields)
 pub struct Evaluation {
@@ -134,6 +143,8 @@ pub struct Evaluation {
     pub updated: str
     /// The commit of this repository that the facts describe.
     pub commit: str
+    /// The site shows it first.
+    pub conclusion: Vec<Conclusion>
     pub tools: Vec<Tool>
     pub comparison: Comparison
     pub questions: Vec<Question>
@@ -143,6 +154,11 @@ pub struct Evaluation {
 pub fn Evaluation.problems(evaluation: Evaluation) -> Vec<str> {
     let problems: Vec<str> = []
     let ids = Set.new<str>()
+    if evaluation.conclusion.is_empty() { problems.push("conclusion: is missing") }
+    for part in evaluation.conclusion {
+        check_id(mut ids, part.id, mut problems)
+        if part.title.trim().is_empty() || part.text.trim().is_empty() { problems.push("${part.id}: needs a title and a text") }
+    }
     for tool in evaluation.tools {
         check_id(mut ids, tool.id, mut problems)
         for claim in tool.claims {
