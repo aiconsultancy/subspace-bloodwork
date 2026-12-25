@@ -14,7 +14,7 @@ test "a turn streams text and asks before the agent writes" {
         assert seen.any { event => event is .Models { models } && models.len() == 2 }
         assert seen.any { event => event is .Commands { commands } && commands[0].name == "review" }
 
-        assert approved_turn(mut engine, true, mut seen, events) == "Fake agent asks to Write notes.txt (path=notes.txt)"
+        assert approved_turn(mut engine, true, mut seen, events) == "Fake agent asks to Write notes.txt\n{\"path\":\"notes.txt\"}"
         assert turns_done(seen.view_of()) == 1
         let rows = shown_rows(seen.view_of())
         assert rows[0] == Entry.User { text: "Write my notes" }
