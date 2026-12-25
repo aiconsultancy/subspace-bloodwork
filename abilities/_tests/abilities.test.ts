@@ -1,0 +1,529 @@
+/**
+ * Runs the abilities through Suco, as an agent does.
+ *
+ *   SUCO=/path/to/suco/src/main.ts bun test abilities/_tests
+ *
+ * `blood` and `flock` must be on the PATH. With SUBSPACE_FRAMEWORK, the folder
+ * of the Rust workspace, it also reads all the real crates.
+ */
+import { afterAll, beforeAll, expect, setDefaultTimeout, test } from "bun:test";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+// Blood waits for the build lock, which other work on this machine can hold.
+setDefaultTimeout(900_000);
+
+const SUCO = process.env["SUCO"] ?? "";
+const FRAMEWORK = process.env["SUBSPACE_FRAMEWORK"] ?? "";
+const NAMES = [
+  "blood-gate",
+  "check-port-parity",
+  "map-rust-crate",
+  "port-status",
+];
+
+const root = mkdtempSync(join(tmpdir(), "port-abilities-"));
+const source = join(root, "rust");
+const port = join(root, "blood");
+
+const execute = (
+  command: ReadonlyArray<string>,
+  env: Readonly<Record<string, string>> = {},
+) => {
+  const { stdout, stderr, exitCode } = Bun.spawnSync([...command], {
+    cwd: root,
+    env: {
+      ...process.env,
+      HOME: join(root, "home"),
+      SUCO_DATA: join(root, "data"),
+      ...env,
+    },
+  });
+  return { stdout: String(stdout), stderr: String(stderr), exitCode };
+};
+
+/** Run an ability, and get its output. It must not fail. */
+const run = (ability: string, input: object) => {
+  const { stdout, stderr, exitCode } = execute([
+    SUCO,
+    "run",
+    ability,
+    "--input",
+    JSON.stringify(input),
+  ]);
+  expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
+  return JSON.parse(stdout);
+};
+
+/** Run an ability that must fail, and get its error. */
+const fail = (
+  ability: string,
+  input: object,
+  env: Readonly<Record<string, string>> = {},
+) => {
+  const { stdout, stderr, exitCode } = execute(
+    [SUCO, "run", ability, "--input", JSON.stringify(input)],
+    env,
+  );
+  expect({ stdout, exitCode }).toEqual({ stdout: "", exitCode: 1 });
+  return JSON.parse(stderr);
+};
+
+const write = async (
+  folder: string,
+  files: Readonly<Record<string, string>>,
+) => {
+  for (const [path, text] of Object.entries(files)) {
+    await Bun.write(join(folder, path), text);
+  }
+};
+
+const RUST = {
+  "Cargo.toml": `
+[workspace]
+members = ["crates/*"]
+[workspace.dependencies]
+near = { path = "crates/near" }
+serde = "1"
+`,
+  "crates/broken/Cargo.toml": "[package\n",
+  "crates/near/Cargo.toml": '[package]\nname = "near"\n',
+  "crates/near/src/lib.rs": "pub fn near() {}\n",
+  "crates/thing/Cargo.toml": `
+[package]
+name = "thing"
+[dependencies]
+near = { workspace = true, optional = true }
+serde.workspace = true
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+[dev-dependencies]
+near.workspace = true
+`,
+  "crates/thing/src/lib.rs": `//! A crate. #[test] fn in_a_comment() {}
+/* outer /* inner */ #[test] fn in_a_nested_comment() {} */
+pub mod store;
+mod private;
+#[path = "elsewhere/odd.rs"]
+mod renamed;
+#[cfg(windows)]
+mod missing_file;
+pub use private::Hidden;
+
+pub const TEXT: &str = r#"
+#[test]
+fn in_a_raw_string() {}
+"#;
+const QUOTE: char = '"';
+pub(crate) fn not_public() {}
+pub async fn wait<'a>(text: &'a str) -> &'a str { text }
+pub unsafe extern "C" fn raw() {}
+#[macro_export]
+macro_rules! shout { ($x:expr) => { $x }; }
+
+pub struct Thing<T>(pub T);
+impl<T> Thing<T> where T: Clone {
+    pub const LIMIT: usize = { 3 };
+    pub fn get(&self) -> T { self.0.clone() }
+    fn inner(&self) {}
+}
+impl<F: for<'a> Fn(&'a str) -> u8> From<F> for Thing<u8> {
+    fn from(_: F) -> Self { Thing(1) }
+}
+
+#[cfg(test)]
+mod tests {
+    pub fn helper() {}
+    #[test]
+    fn keeps_order() { assert_eq!(super::QUOTE, '"'); }
+    #[tokio::test(flavor = "current_thread")]
+    async fn waits_for_all() {}
+    #[test]
+    #[ignore = "slow"]
+    fn is_slow() {}
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn only_on_a_mac() {}
+}
+`,
+  "crates/thing/src/private.rs": "pub struct Hidden;\n",
+  "crates/thing/src/elsewhere/odd.rs": "mod deeper;\n",
+  "crates/thing/src/elsewhere/deeper.rs": "#[test]\nfn odd() {}\n",
+  "crates/thing/src/store.rs": "mod disk;\npub enum Kind { A }\n",
+  "crates/thing/src/store/disk.rs":
+    "#[cfg(test)]\nmod tests {\n    #[test]\n    fn keeps_order() {}\n}\n",
+  "crates/thing/src/orphan.rs": "#[test]\nfn never_built() {}\n",
+  "crates/thing/tests/whole.rs": "mod common;\n#[test]\nfn works() {}\n",
+  "crates/thing/tests/common/mod.rs": "pub fn setup() {}\n",
+};
+
+const BLOOD = {
+  "workspace.blood": 'Workspace {\n    members: ["crates/*", "other/*"]\n}\n',
+  "crates/thing/README.md":
+    "Dropped: `tests::only_on_a_mac`. Not an odd thing: is_slow works.\n",
+  "crates/thing/package.blood":
+    'Package {\n    name: "thing"\n    src: "."\n}\n',
+  "crates/thing/thing.blood":
+    "namespace thing\n\npub fn one() -> i32 {\n    1\n}\n",
+  "crates/thing/thing_tests.blood": `namespace thing
+
+test "Keeps order" {
+    assert one() == 1
+}
+
+test "keeps order (store disk)" {
+    assert one() == 1
+}
+
+@skip("no tasks yet")
+test "waits for all" {
+    assert one() == 1
+}
+
+test "only in the port" {
+    let text = r#"
+test "is slow" {
+"#
+    assert text.len() > 0
+}
+`,
+  "other/fails/package.blood":
+    'Package {\n    name: "fails"\n    src: "."\n}\n',
+  "other/fails/fails.blood": `namespace fails
+
+pub fn twice(n: i32) -> i32 {
+    let unused: i32 = 3
+    n * 2
+}
+
+test "is wrong" {
+    assert twice(2) == 5
+}
+
+test "is right" {
+    assert twice(2) == 4
+}
+`,
+};
+
+beforeAll(async () => {
+  expect(SUCO, "Set SUCO to the src/main.ts of a checkout of suco").not.toBe(
+    "",
+  );
+  await write(source, RUST);
+  await write(port, BLOOD);
+
+  // Suco adds only what is in a commit.
+  const repository = join(root, "repository");
+  const identity = ["-c", "user.name=t", "-c", "user.email=t@localhost"];
+  for (const command of [
+    ["mkdir", "-p", repository, join(root, "home")],
+    ["cp", "-r", join(import.meta.dir, ".."), join(repository, "abilities")],
+    ["git", "-C", repository, "init", "--quiet"],
+    ["git", "-C", repository, "add", "."],
+    ["git", "-C", repository, ...identity, "commit", "--quiet", "-m", "test"],
+  ]) {
+    expect(execute(command)).toMatchObject({ stderr: "", exitCode: 0 });
+  }
+  const added = execute([SUCO, "add", repository]);
+  expect(added).toMatchObject({ stderr: "", exitCode: 0 });
+  expect(JSON.parse(added.stdout)).toMatchObject({ abilities: NAMES });
+});
+
+afterAll(() => {
+  rmSync(root, { recursive: true, force: true });
+});
+
+test("each ability has the label of what it does", () => {
+  const listed = JSON.parse(execute([SUCO, "list"]).stdout);
+  const effects = Object.fromEntries(
+    listed.map((one: { name: string; effect: string }) => [
+      one.name,
+      one.effect,
+    ]),
+  );
+  expect(effects).toMatchObject({
+    "blood-gate": "writes",
+    "check-port-parity": "reads",
+    "map-rust-crate": "reads",
+    "port-status": "writes",
+  });
+});
+
+test("map-rust-crate finds what Cargo builds, and nothing in text", () => {
+  const map = run("map-rust-crate", { source, crate: "crates/thing" });
+  const namesOf = (list: ReadonlyArray<{ module: string; name: string }>) =>
+    list.map(({ module, name }) => `${module} ${name}`).toSorted();
+
+  expect(map.name).toBe("thing");
+  expect(namesOf(map.tests)).toEqual([
+    "crate::renamed::deeper odd",
+    "crate::store::disk::tests keeps_order",
+    "crate::tests is_slow",
+    "crate::tests keeps_order",
+    "crate::tests only_on_a_mac",
+    "crate::tests waits_for_all",
+    "tests/whole works",
+  ]);
+  expect(map.tests).toContainEqual({
+    module: "crate::tests",
+    name: "only_on_a_mac",
+    file: "src/lib.rs",
+    line: 44,
+    ignored: false,
+    cfg: ['target_os = "macos"'],
+  });
+  expect(
+    map.tests.find((one: { name: string }) => one.name === "is_slow").ignored,
+  ).toBe(true);
+  expect(
+    map.items.map(
+      (one: { kind: string; name: string }) => `${one.kind} ${one.name}`,
+    ),
+  ).toEqual([
+    "use private::Hidden",
+    "const TEXT",
+    "fn wait",
+    "fn raw",
+    "macro shout",
+    "struct Thing",
+    "const Thing::LIMIT",
+    "method Thing::get",
+    "enum Kind",
+    "struct Hidden",
+  ]);
+  expect(map.internal).toEqual([
+    { name: "near", kind: "normal", optional: true, path: "crates/near" },
+    { name: "near", kind: "dev", optional: false, path: "crates/near" },
+  ]);
+  expect(map.external).toEqual([
+    { name: "serde", kind: "normal", optional: false },
+    { name: "libc", kind: "normal", optional: false, target: "cfg(unix)" },
+  ]);
+  expect(map.unresolved).toEqual(["crate::missing_file"]);
+  expect(map.unmapped).toEqual(["src/orphan.rs"]);
+});
+
+test("map-rust-crate says what is wrong with its input", () => {
+  expect(
+    fail("map-rust-crate", { source, crate: "crates/none" }),
+  ).toMatchObject({
+    error: { _tag: "CrateNotFound", reason: "NotFound" },
+  });
+  expect(
+    fail("map-rust-crate", { source, crate: "crates/broken" }),
+  ).toMatchObject({ error: { _tag: "ManifestInvalid" } });
+  for (const crate of ["../rust", "/etc", "-x", "crates/../../x", "a b", ""]) {
+    expect(fail("map-rust-crate", { source, crate })).toMatchObject({
+      _tag: "InvalidAbilityInput",
+    });
+  }
+});
+
+test("check-port-parity pairs tests by name and module", () => {
+  const parity = run("check-port-parity", {
+    source,
+    crate: "crates/thing",
+    port,
+  });
+  expect(parity).toMatchObject({ rust: 7, blood: 4, matched: 3 });
+  expect(parity.missing.map((one: { title: string }) => one.title)).toEqual([
+    "is slow",
+    "works",
+    "odd",
+  ]);
+  expect(parity.dropped).toMatchObject([{ name: "only_on_a_mac" }]);
+  expect(parity.skipped).toMatchObject([{ title: "waits for all" }]);
+  expect(parity.extra).toEqual([
+    {
+      title: "only in the port",
+      file: "thing_tests.blood",
+      line: 16,
+      skipped: false,
+    },
+  ]);
+
+  const input = { source, crate: "crates/thing", port };
+  const part = run("check-port-parity", {
+    ...input,
+    modules: ["crate::store"],
+  });
+  expect(part).toMatchObject({ rust: 1, matched: 1, missing: [], dropped: [] });
+  expect(part.extra).toEqual(parity.extra);
+  expect(
+    fail("check-port-parity", { ...input, modules: ["crate::stor"] }),
+  ).toMatchObject({ error: { _tag: "ModuleNotFound", module: "crate::stor" } });
+  expect(
+    fail("check-port-parity", { source, crate: "crates/near", port }),
+  ).toMatchObject({ error: { _tag: "PackageNotFound" } });
+});
+
+test("blood-gate counts results and shows the first diagnostics", async () => {
+  const paths = ["other/fails"] as const;
+  const failed = run("blood-gate", { workspace: port, paths });
+  expect(failed).toMatchObject({
+    ok: false,
+    check: { ok: true, errors: 0 },
+    lint: {
+      ok: false,
+      warnings: 1,
+      diagnostics: [{ file: "other/fails/fails.blood", line: 4 }],
+    },
+    test: { ok: false, passed: 1, failed: 1, skipped: 0, refused: 0 },
+  });
+  expect(failed.test.diagnostics[0].message).toContain("fails.is wrong");
+
+  expect(
+    run("blood-gate", {
+      workspace: port,
+      paths: ["crates/thing"],
+      steps: ["test"],
+    }),
+  ).toMatchObject({ ok: true, test: { passed: 3, skipped: 1 } });
+
+  const bad = join(port, "other/fails/bad.blood");
+  await Bun.write(
+    bad,
+    "namespace fails\n\npub fn a() -> i32 { nope() }\n\npub fn b() -> i32 { gone() }\n",
+  );
+  const stopped = run("blood-gate", { workspace: port, paths });
+  rmSync(bad);
+  expect(stopped).toMatchObject({ ok: false, check: { ok: false, errors: 2 } });
+  expect(Object.keys(stopped)).toEqual(["ok", "check"]);
+});
+
+test("blood-gate refuses paths that are not in the workspace", () => {
+  expect(
+    fail("blood-gate", { workspace: port, paths: ["crates/none"] }),
+  ).toMatchObject({ error: { _tag: "PathNotFound" } });
+  for (const paths of [[], ["--fix"], ["../rust"], ["a;b"]]) {
+    expect(fail("blood-gate", { workspace: port, paths })).toMatchObject({
+      _tag: "InvalidAbilityInput",
+    });
+  }
+});
+
+test("blood-gate says when Blood is not there", () => {
+  const PATH = `${join(process.execPath, "..")}:/usr/bin:/bin`;
+  expect(
+    fail("blood-gate", { workspace: port, paths: ["crates/thing"] }, { PATH }),
+  ).toMatchObject({ error: { _tag: "BloodUnavailable" } });
+});
+
+test("blood-gate stops at its time limit, and leaves nothing that waits", async () => {
+  const lock = join(root, "test.lock");
+  const holder = Bun.spawn(["flock", "--no-fork", lock, "sleep", "60"]);
+  await Bun.sleep(300);
+  expect(
+    fail("blood-gate", {
+      workspace: port,
+      paths: ["crates/thing"],
+      timeoutSeconds: 1,
+      lock,
+    }),
+  ).toMatchObject({
+    error: { _tag: "GateTimedOut", step: "check", seconds: 1 },
+  });
+  expect(execute(["pgrep", "-f", `flock --no-fork ${lock} blood`]).stdout).toBe(
+    "",
+  );
+  holder.kill();
+  await holder.exited;
+});
+
+test("port-status gives the state of a crate", async () => {
+  const status = (input: object) =>
+    run("port-status", { source, port, ...input });
+
+  expect(status({ crate: "crates/near" })).toMatchObject({
+    state: "not-started",
+    rust: { lines: 1, modules: 1, items: 1, tests: 0 },
+  });
+  const partial = status({ crate: "crates/thing" });
+  expect(partial).toMatchObject({
+    state: "partial",
+    needs: [
+      { path: "crates/near", kind: "normal", ported: false },
+      { path: "crates/near", kind: "dev", ported: false },
+    ],
+    parity: { matched: 3, missing: 3, dropped: 1, skipped: 1, extra: 1 },
+    gate: { ok: true },
+  });
+  expect(
+    status({ crate: "crates/thing", modules: ["crate::store"], gate: false }),
+  ).toMatchObject({
+    state: "not-verified",
+    parity: { matched: 1, missing: 0 },
+  });
+  expect(status({ crate: "crates/thing", package: "other/fails" }).state).toBe(
+    "failing",
+  );
+
+  await write(port, {
+    "crates/near/package.blood":
+      'Package {\n    name: "near"\n    src: "."\n}\n',
+    "crates/near/near.blood": "namespace near\n\npub fn near() {}\n",
+  });
+  expect(status({ crate: "crates/near", gate: false }).state).toBe(
+    "no-rust-tests",
+  );
+  await write(source, {
+    "crates/near/src/lib.rs": "pub fn near() {}\n#[test]\nfn is_near() {}\n",
+  });
+  await write(port, {
+    "crates/near/near_tests.blood":
+      'namespace near\n\ntest "is near" {\n    near()\n}\n',
+  });
+  expect(status({ crate: "crates/near", gate: false }).state).toBe(
+    "not-verified",
+  );
+  // Lint does not accept a test without an assert, and gives no place for it.
+  const failing = status({ crate: "crates/near" });
+  expect(failing.state).toBe("failing");
+  expect(failing.gate.lint).toMatchObject({ ok: false, warnings: 1 });
+  expect(failing.gate.lint.diagnostics[0].message).toContain("near.is near");
+
+  await write(port, {
+    "crates/near/near.blood":
+      "namespace near\n\npub fn near() -> bool {\n    true\n}\n",
+    "crates/near/near_tests.blood":
+      'namespace near\n\ntest "is near" {\n    assert near()\n}\n',
+  });
+  expect(status({ crate: "crates/near" }).state).toBe("complete");
+
+  const { runs } = run("inspect-runs", { ability: "port-status" });
+  expect(JSON.stringify(runs[0])).toContain("blood-gate");
+});
+
+test.skipIf(FRAMEWORK === "")(
+  "map-rust-crate finds each test attribute of the real crates",
+  () => {
+    const crates = [...new Bun.Glob("*/*/Cargo.toml").scanSync(FRAMEWORK)]
+      .filter((path) => !path.startsWith("vendor/"))
+      .map((path) => path.replace("/Cargo.toml", ""))
+      .toSorted();
+    expect(crates.length).toBeGreaterThan(20);
+    for (const crate of crates) {
+      const map = run("map-rust-crate", { source: FRAMEWORK, crate });
+      const files = new Set<string>(
+        map.modules.map((one: { file: string }) => one.file),
+      );
+      const attributes = [...files].flatMap(
+        (file) =>
+          readFileSync(join(FRAMEWORK, crate, file), "utf8").match(
+            /^\s*#\[(?:\w+::)?test[\](]/gmu,
+          ) ?? [],
+      );
+      expect({
+        crate,
+        tests: map.tests.length,
+        unmapped: map.unmapped,
+      }).toEqual({
+        crate,
+        tests: attributes.length,
+        unmapped: [],
+      });
+    }
+  },
+);
