@@ -84,7 +84,8 @@ class Fake:
     locked=1      the items are locked. Unlock gives no prompt, or one that ends with
                   prompt=dismiss or prompt=unlock
     session=plain the service knows no encryption
-    exit=METHOD   the service ends in the middle of this method
+    exit=METHOD   the service ends in the middle of this method, and the bus stays
+    end=METHOD    the service and the bus end in the middle of this method
     hang=METHOD   the service never answers this method
     bad=1         GetSecret answers bytes that are not a secret of this session
     """
@@ -108,6 +109,9 @@ class Fake:
     def call(self, _bus, _sender, path, _interface, method, arguments, invocation):
         self.calls.append(method)
         if self.options.get("exit") == method:
+            self.bus.close_sync(None)
+            return
+        if self.options.get("end") == method:
             os._exit(0)
         if self.options.get("hang") == method:
             self.held.append(invocation)
