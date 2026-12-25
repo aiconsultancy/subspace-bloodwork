@@ -1,0 +1,246 @@
+/// The one lookup of external programs.
+namespace core.path
+
+/// Unix execute bits (owner/group/other).
+priv const UNIX_EXECUTE_BITS: u16 = 0o111
+
+/// Windows extensions that start a program.
+priv const WINDOWS_EXECUTABLE_EXTENSIONS: [str; 4] = ["exe", "cmd", "bat", "com"]
+
+/// Why [[core.path.Finder.find_tool]] found nothing. The texts match Go
+/// `exec.LookPath`.
+@derive(Eq)
+pub enum ToolError {
+    /// A name with a path separator that is not an executable file.
+    NotExecutable { name: str }
+    /// No executable on `PATH` and no usable saved path.
+    NotFound { name: str }
+}
+
+impl std.Show for ToolError {
+    fn show(e: Self, mut out: str) {
+        match e {
+            .NotExecutable { name } => out.push("exec: ${std.text.fmt_quoted(name)}: not an executable file"),
+            .NotFound { name } =>
+                out.push("exec: ${std.text.fmt_quoted(name)}: executable file not found in $$PATH"),
+        }
+    }
+}
+
+/// What tool lookups know after startup. `Finder.new()` is a process that never
+/// applied the startup `PATH`: it searches only `PATH`, so a test never finds a
+/// tool in this computer's install folders.
+pub struct Finder {
+    /// The platform whose lookup rules apply.
+    pub os: std.os.Os
+    /// The `PATH` to search instead of the inherited one.
+    priv path: Option<str> = .None
+    priv folders: Option<Vec<str>> = .None
+    priv cache_file: Option<str> = .None
+    priv tools: std.BTreeMap<str, str> = std.BTreeMap.new()
+    priv logged: std.BTreeMap<str, bool> = std.BTreeMap.new()
+}
+
+pub fn Finder.new() -> Finder {
+    Finder { os: std.os.target() }
+}
+
+/// The fallback folders `find_tool` searches, or `None` before startup applied
+/// them.
+pub fn Finder.search_folders(finder: Finder) -> Option<Vec<str>> {
+    finder.folders.clone()
+}
+
+/// Find an external program. A name with a path separator is used as given.
+/// Otherwise the first executable match wins, in this order: each `PATH` folder;
+/// the path where the tool was found last time, if it still exists and is
+/// executable; the platform's usual install folders that exist. The last two
+/// steps run only on a `Finder` that [[core.path.apply]] returned. A `PATH` or
+/// install-folder result is saved, as an absolute path, when it differs from the
+/// saved path; an install-folder result is logged once per tool.
+pub fn Finder.find_tool(mut finder: Finder, name: str) -> str
+    needs { std.sys.Env, std.sys.Fs, std.Log } fails { ToolError }
+{
+    if is_separated(name, finder.os) { return given(name, finder.os)? }
+    let file = finder.cache_file.clone()
+    let located = locate(name, finder.search_path(), finder.folders.clone() ?? [], finder.os) { n =>
+        match file {
+            .Some(f) => cached_tool(f, n),
+            .None => .None,
+        }
+    }
+    match located {
+        .Some(found) => finder.record(name, found),
+        .None => fail .NotFound { name: name.clone() },
+    }
+}
+
+/// Resolve a tool using the same search order as `find_tool` without saving
+/// paths or recording and logging cache or fallback use. No process is started.
+pub fn Finder.find_tool_readonly(finder: Finder, name: str) -> str
+    needs { std.sys.Env, std.sys.Fs } fails { ToolError }
+{
+    if is_separated(name, finder.os) { return given(name, finder.os)? }
+    let file = finder.cache_file.clone()
+    let located = locate(name, finder.search_path(), finder.folders.clone() ?? [], finder.os) { n =>
+        match file {
+            .Some(f) => cached_tool_readonly_in(f, n),
+            .None => .None,
+        }
+    }
+    match located {
+        .Some(found) => found.into_path(),
+        .None => fail .NotFound { name: name.clone() },
+    }
+}
+
+priv fn Finder.search_path(finder: Finder) -> str needs { std.sys.Env } {
+    finder.path.clone() ?? std.sys.Env.var("PATH") ?? ""
+}
+
+/// The saved path of `name` when it is still usable; a use is logged.
+priv fn cached_tool(file: str, name: str) -> Option<str> needs { std.sys.Fs, std.Log } {
+    let tool = read_cached_tool(file, name)?
+    record_tool_use(name, tool)
+}
+
+priv fn is_separated(name: str, os: std.os.Os) -> bool {
+    name.contains("/") || (os is .Windows && name.contains("\\"))
+}
+
+/// Where [[core.path.locate]] found a tool.
+@derive(Eq, Show)
+pub enum Located {
+    Path { path: str }
+    Cached { path: str }
+    Fallback { path: str }
+}
+
+pub fn Located.into_path(move found: Located) -> str {
+    match found {
+        .Path(path) => path,
+        .Cached(path) => path,
+        .Fallback(path) => path,
+    }
+}
+
+/// `name` on `path`, then at its saved path, then in the `fallback` folders.
+pub fn locate(name: str, path: str, fallback: [str], os: std.os.Os, cached: str -> Option<str>) -> Option<Located>
+    needs { std.sys.Fs }
+{
+    if search(name, path, os) is .Some(found) { return .Some(.Path(found)) }
+    if cached(name) is .Some(found) { return .Some(.Cached(found)) }
+    let found = in_fallback(name, fallback, os)?
+    .Some(.Fallback(found))
+}
+
+/// The first executable `name` in the existing `fallback` folders.
+pub fn in_fallback(name: str, fallback: [str], os: std.os.Os) -> Option<str> needs { std.sys.Fs } {
+    for directory in fallback {
+        if !is_directory(directory) { continue }
+        for candidate in candidates(directory, name, os) {
+            if is_executable(candidate, os) { return .Some(candidate.clone()) }
+        }
+    }
+    .None
+}
+
+/// The first executable `name` in the folders of `path`.
+pub fn search(name: str, path: str, os: std.os.Os) -> Option<str> needs { std.sys.Fs } {
+    for directory in split_paths(path, os) {
+        for candidate in candidates(directory, name, os) {
+            if is_executable(candidate, os) { return .Some(candidate.clone()) }
+        }
+    }
+    .None
+}
+
+/// `path` as an absolute path from `directory`, the working directory of the
+/// lookup. Symbolic links and `..` stay as they are.
+pub fn absolute_from(path: str, directory: str, os: std.os.Os) -> str {
+    if is_absolute(path, os) { path.clone() } else { join_in(directory, path, os) }
+}
+
+/// The files `name` can be in `directory`. On Windows, as Go `exec.LookPath`
+/// does, a name without an executable extension is tried only with one, so the
+/// extensionless `az` shell script beside `az.cmd` is never chosen.
+pub fn candidates(directory: str, name: str, os: std.os.Os) -> Vec<str> {
+    let base = join_in(directory, name, os)
+    if !(os is .Windows) || has_executable_extension(base) { return [base] }
+    let found: Vec<str> = []
+    for extension in WINDOWS_EXECUTABLE_EXTENSIONS {
+        found.push(join_in(directory, "$name.$extension", os))
+    }
+    found
+}
+
+/// An existing file with an execute bit (Unix), or any existing file (Windows,
+/// where the extension decides).
+pub fn is_executable(path: str, os: std.os.Os) -> bool needs { std.sys.Fs } {
+    let stat = try {
+        std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    stat.kind is .File && (os is .Windows || (stat.mode & UNIX_EXECUTE_BITS) != 0)
+}
+
+/// Whether `path` has an extension that starts a Windows program.
+pub fn has_executable_extension(path: str) -> bool {
+    WINDOWS_EXECUTABLE_EXTENSIONS.any { known =>
+        let suffix = ".$known"
+        let cut = path.len() - std.num.min(path.len(), suffix.len())
+        // A name that is only the extension (`.exe`) has none.
+        path.is_char_boundary(cut)
+            && std.text.eq_ignore_ascii_case(path[cut..].clone(), suffix)
+            && cut > 0
+            && !path[..cut].ends_with("/")
+            && !path[..cut].ends_with("\\")
+    }
+}
+
+/// Whether a saved tool path can still run: executable, and on Windows with an
+/// executable extension.
+pub fn usable_cached(path: str, os: std.os.Os) -> bool needs { std.sys.Fs } {
+    is_executable(path, os) && (!(os is .Windows) || has_executable_extension(path))
+}
+
+/// Save `found` for `name` as an absolute path when it differs from the saved
+/// one. Only a file that startup saved gets tool paths; errors are ignored.
+priv fn Finder.remember(mut finder: Finder, name: str, found: str) needs { std.sys.Fs } {
+    let file = finder.cache_file.clone() ?? return
+    let directory = std.sys.Fs.resolve(".") ?? ""
+    let path = absolute_from(found, directory, finder.os)
+    if finder.tools.get_cloned(name) == .Some(path.clone()) { return }
+    try {
+        remember_in(file, name, path)?
+    } catch {
+        std.sys.IoError { .. } => return,
+    }
+    finder.tools.insert(name.clone(), path)
+}
+
+/// Save a `PATH` or install-folder result, log an install-folder result once,
+/// and return the path.
+priv fn Finder.record(mut finder: Finder, name: str, move found: Located) -> str needs { std.sys.Fs, std.Log } {
+    match found {
+        .Path(path) => {
+            finder.remember(name, path)
+            path
+        },
+        .Cached(path) => path,
+        .Fallback(path) => {
+            finder.remember(name, path)
+            if !finder.logged.contains(name) {
+                finder.logged.insert(name.clone(), true)
+                std.Log.log(.Info, "path", "install folder tool path used", [.Str("tool", name), .Str("path", path)])
+            }
+            path
+        },
+    }
+}
+
+priv fn given(name: str, os: std.os.Os) -> str needs { std.sys.Fs } fails { ToolError } {
+    if !is_executable(name, os) { fail .NotExecutable { name: name.clone() } }
+    name.clone()
+}

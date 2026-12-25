@@ -1,0 +1,68 @@
+namespace core.private_file
+
+// Permission bits exist only on a real file system, so these tests use one.
+
+test "a created file is owner only before it has content" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("token")?
+        std.sys.Fs.close(move create(path)?)?
+        assert std.sys.Fs.lstat(path)?.len == 0
+        assert (std.sys.Fs.lstat(path)?.mode & 0o777) == 0o600
+        assert is_owner_only(path)?
+    }
+}
+
+test "a readable file is not owner only until it is restricted" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("token")?
+        std.sys.write_text(path, "value")?
+        change_mode(path, 0o644)?
+        assert !is_owner_only(path)?
+        set_owner_only(path)?
+        assert is_owner_only(path)?
+        assert std.sys.Fs.read_text(path)? == "value"
+    }
+}
+
+priv fn change_mode(path: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, mode)?
+}
+
+/// Whether `create` accepts `path`.
+priv fn creates(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.close(move create(path)?)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+test "links and folders are never private files" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let target = dir.join("target")?
+        std.sys.Fs.close(move create(target)?)?
+        let link = dir.join("link")?
+        std.sys.Fs.symlink(target, link)?
+        assert !is_owner_only(link)?
+        assert !creates(link)
+        assert (try set_owner_only(link)) is .Err
+        assert !is_owner_only(dir.path())?
+        assert (try is_owner_only(dir.join("missing")?)) is .Err
+    }
+}
+
+test "a file in memory belongs to its process" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.close(move create("/token")?)?
+        assert is_owner_only("/token")?
+    }
+}

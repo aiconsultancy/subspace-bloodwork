@@ -1,0 +1,391 @@
+/// Flint's semantic types, and how it decides what a column is: which
+/// decides the chart's orientation, label text, order and palette.
+namespace charts.flint
+
+/// How a column is encoded on a channel.
+@derive(Copy, Eq)
+priv enum VisType {
+    Quantitative
+    Nominal
+    Ordinal
+    Temporal
+    /// A `type` the encoding states that Flint does not know.
+    Other
+}
+
+priv fn is_discrete(t: VisType) -> bool { t == .Nominal || t == .Ordinal }
+
+priv fn vis_type_of(name: str) -> VisType {
+    match name {
+        "quantitative" => .Quantitative,
+        "nominal" => .Nominal,
+        "ordinal" => .Ordinal,
+        "temporal" => .Temporal,
+        _ => .Other,
+    }
+}
+
+/// The encodings a registered semantic type allows.
+@derive(Copy, Eq)
+priv enum Family {
+    Temporal
+    TemporalOrdinal
+    Ordinal
+    Quantitative
+    Score
+    Geographic
+    Direction
+    Nominal
+}
+
+priv fn family_of(semantic: str) -> Option<Family> {
+    match semantic {
+        "DateTime" | "Date" | "Time" | "Timestamp" => .Some(.Temporal),
+        "Year" | "YearMonth" | "YearQuarter" | "YearWeek" | "Decade" => .Some(.TemporalOrdinal),
+        "Quarter" | "Month" | "Week" | "Day" | "Hour" | "Rank" | "Range" => .Some(.Ordinal),
+        "Duration" | "Amount" | "Price" | "Quantity" | "Temperature" | "Percentage" | "Profit"
+            | "PercentageChange" | "Sentiment" | "Correlation" | "Count" | "Number" => .Some(.Quantitative),
+        "Score" => .Some(.Score),
+        "Latitude" | "Longitude" => .Some(.Geographic),
+        "Direction" => .Some(.Direction),
+        "ID" | "Country" | "State" | "City" | "Region" | "Address" | "ZipCode" | "Category" | "Name" | "Status"
+            | "Boolean" | "Unknown" => .Some(.Nominal),
+        _ => .None,
+    }
+}
+
+/// What `semantic_types` says about one column.
+priv struct Annotation {
+    semantic: str = ""
+    unit: str = ""
+    midpoint: Option<f64> = .None
+    /// The middle of `intrinsicDomain`.
+    domain_middle: Option<f64> = .None
+}
+
+/// Each entry of `semantic_types` must name a type, as text or as an object.
+priv fn check_semantic_types(semantic_types: std.json.Value) fails { Error } {
+    match semantic_types {
+        .Null => {},
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let at = "semantic_types.${keys[i]}"
+                match values[i] {
+                    .Str { .. } => {},
+                    .Null => {},
+                    .Object { .. } => {
+                        check_text(values[i], "semanticType", at)?
+                        check_text(values[i], "unit", at)?
+                    },
+                    .Bool { .. } => fail .InvalidInput { why: "$at must be the name of a type" },
+                    .Number { .. } => fail .InvalidInput { why: "$at must be the name of a type" },
+                    .List { .. } => fail .InvalidInput { why: "$at must be the name of a type" },
+                }
+            }
+        },
+        .Bool { .. } => fail .InvalidInput { why: "semantic_types must be an object" },
+        .Number { .. } => fail .InvalidInput { why: "semantic_types must be an object" },
+        .Str { .. } => fail .InvalidInput { why: "semantic_types must be an object" },
+        .List { .. } => fail .InvalidInput { why: "semantic_types must be an object" },
+    }
+}
+
+priv fn annotation_of(semantic_types: std.json.Value, field: str) -> Annotation {
+    let .Some(entry) = semantic_types.get_view(field) else { return Annotation {} }
+    if entry.as_str() is .Some(name) { return Annotation { semantic: name } }
+    let domain_middle: Option<f64> = .None
+    if entry.get_view("intrinsicDomain") is .Some(domain) {
+        let lo = match domain.at_view(0) { .Some(v) => v.as_f64(), .None => Option<f64>.None }
+        let hi = match domain.at_view(1) { .Some(v) => v.as_f64(), .None => Option<f64>.None }
+        if lo is .Some(a) && hi is .Some(b) { domain_middle = .Some((a + b) / 2.0) }
+    }
+    let midpoint = match entry.get_view("divergingMidpoint") {
+        .Some(v) => v.as_f64(),
+        .None => Option<f64>.None,
+    }
+    Annotation {
+        semantic: text_member(entry, "semanticType"),
+        unit: text_member(entry, "unit"),
+        midpoint,
+        domain_middle,
+    }
+}
+
+/// A column named `..year..` whose values are all years is a `Year` without
+/// being told.
+priv fn implicit_type(field: str, values: [Cell]) -> str {
+    if !names_a_year(field) { return "" }
+    let distinct = keys_new()
+    let all_years = true
+    for value in values {
+        if cell_nullish(value) || value == .Str("") { continue }
+        let _ = keys_add(mut distinct, cell_text(value))
+        let n = cell_number(value)
+        if !(n >= 1500.0 && n <= 2200.0 && n.fract() == 0.0) { all_years = false }
+    }
+    if distinct.list.len() > 1 && all_years { "Year" } else { "" }
+}
+
+/// Whether one of the name's words, split at case changes and punctuation, is
+/// `year`.
+priv fn names_a_year(field: str) -> bool {
+    let bytes: [u8] = field
+    let word = ""
+    let previous_small = false
+    for b in bytes {
+        let upper = b >= 'A' && b <= 'Z'
+        let small = (b >= 'a' && b <= 'z') || is_digit(b)
+        if !(upper || small) || (upper && previous_small) {
+            if word == "year" { return true }
+            word.clear()
+        }
+        if upper || small { word.push(letter_or_digit(b)) }
+        previous_small = small
+    }
+    word == "year"
+}
+
+priv fn letter_or_digit(b: u8) -> str {
+    if is_digit(b) { "0" } else { letter(b) }
+}
+
+priv fn looks_like_date(text: str) -> bool {
+    let t = text.trim()
+    let bytes: [u8] = t
+    if bytes.is_empty() { return false }
+    if is_digit(bytes[0]) { return true }
+    if bytes.len() < 3 { return false }
+    let start = ""
+    for i in 0..3 { start.push(letter(bytes[i])) }
+    match start {
+        "jan" | "feb" | "mar" | "apr" | "may" | "jun" | "jul" | "aug" | "sep" | "oct" | "nov" | "dec" => true,
+        _ => false,
+    }
+}
+
+/// What the values alone say a column is.
+priv fn infer_category(values: [Cell]) -> VisType {
+    let present = false
+    let booleans = true
+    let numbers = true
+    let dates = true
+    for value in values {
+        if cell_nullish(value) { continue }
+        present = true
+        if !(value is .Bool { .. }) { booleans = false }
+        if numbers && cell_number(value).is_nan() { numbers = false }
+        if dates && !is_date(value) { dates = false }
+    }
+    if !present || booleans { return .Nominal }
+    if numbers { .Quantitative } else if dates { .Temporal } else { .Nominal }
+}
+
+priv fn is_date(value: Cell) -> bool {
+    match value {
+        .Str { value: text } => looks_like_date(text) && date_parse(text).is_some(),
+        .Num { .. } => date_parse(cell_text(value)).is_some(),
+        .Bool { .. } => false,
+        .Undefined => false,
+        .Null => false,
+    }
+}
+
+/// Whether enough of the first fifteen distinct values read as dates. A column
+/// with a semantic type needs fewer of them.
+priv fn parses_as_time(values: [Cell], enough: f64) -> bool {
+    let seen = keys_new()
+    let sampled: u64 = 0
+    let passing: u64 = 0
+    for value in values {
+        if cell_nullish(value) { continue }
+        if keys_add(mut seen, cell_key(value)) < sampled { continue }
+        sampled += 1
+        let temporal = match value {
+            .Num { value: n } => (n >= 1500.0 && n <= 2200.0 && n.fract() == 0.0)
+                || (n > 86_400_000.0 && n < 4_200_000_000_000.0),
+            .Str { value: text } => {
+                let t = text.trim()
+                let bytes: [u8] = t
+                !bytes.is_empty() && ((bytes.len() == 4 && bytes.all { b => is_digit(b) }) || date_parse(t).is_some())
+            },
+            .Bool { .. } => false,
+            .Undefined => false,
+            .Null => false,
+        }
+        if temporal { passing += 1 }
+        if sampled >= 15 { break }
+    }
+    sampled > 1 && passing.to_f64() / sampled.to_f64() >= enough
+}
+
+priv fn distinct_count(values: [Cell]) -> u64 {
+    let seen = keys_new()
+    for value in values { let _ = keys_add(mut seen, cell_key(value)) }
+    seen.list.len()
+}
+
+priv fn temporal_on(channel: str, values: [Cell], enough: f64) -> VisType {
+    if channel == "size" || channel == "column" || channel == "row" { return .Ordinal }
+    if channel == "color" && distinct_count(values) <= 12 { return .Ordinal }
+    if parses_as_time(values, enough) { .Temporal } else { .Ordinal }
+}
+
+/// Whether the values are many whole numbers, which an ordinal type counts as
+/// a measure.
+priv fn many_integers(values: [Cell]) -> bool {
+    let seen = keys_new()
+    for value in values {
+        if cell_nullish(value) { continue }
+        let n = cell_number(value)
+        if n.is_nan() { continue }
+        if !n.is_finite() || n.fract() != 0.0 { return false }
+        let _ = keys_add(mut seen, js_number(n))
+    }
+    seen.list.len() > 12
+}
+
+/// The encoding type of a column of `semantic` type on `channel`.
+priv fn encoding_type(semantic: str, values: [Cell], channel: str) -> VisType {
+    let grouping = channel == "color" || channel == "group"
+    let .Some(family) = family_of(semantic) else {
+        let inferred = infer_category(values)
+        return if inferred == .Temporal { temporal_on(channel, values, 0.5) } else { inferred }
+    }
+    match family {
+        .Temporal => temporal_on(channel, values, 0.3),
+        .TemporalOrdinal => temporal_on(channel, values, 0.3),
+        .Ordinal => {
+            let positional = grouping || channel == "x" || channel == "y"
+            if positional && many_integers(values) { .Quantitative } else { .Ordinal }
+        },
+        .Quantitative => {
+            let present = false
+            let numeric = true
+            for value in values {
+                if cell_nullish(value) { continue }
+                present = true
+                let is_number = match value {
+                    .Num { .. } => true,
+                    .Str { value: text } => !text.trim().is_empty() && !text_number(text).is_nan(),
+                    .Bool { .. } => false,
+                    .Undefined => false,
+                    .Null => false,
+                }
+                if !is_number { numeric = false }
+            }
+            if present && numeric { .Quantitative } else { infer_category(values) }
+        },
+        .Score => {
+            if grouping {
+                if distinct_count(values) <= 12 { .Ordinal } else { .Quantitative }
+            } else if channel == "column" || channel == "row" {
+                .Ordinal
+            } else {
+                .Quantitative
+            }
+        },
+        .Geographic => .Quantitative,
+        .Direction => if grouping { .Nominal } else { .Ordinal },
+        .Nominal => .Nominal,
+    }
+}
+
+/// `2026-09-01T10:00:00`, with or without a fraction and a zone.
+priv fn is_iso_datetime(text: str) -> bool {
+    let b: [u8] = text
+    let n = b.len()
+    if n < 19 { return false }
+    for i in 0..19 {
+        let fits = if i == 4 || i == 7 {
+            b[i] == '-'
+        } else if i == 10 {
+            b[i] == 'T'
+        } else if i == 13 || i == 16 {
+            b[i] == ':'
+        } else {
+            is_digit(b[i])
+        }
+        if !fits { return false }
+    }
+    let at: u64 = 19
+    if at < n && b[at] == '.' {
+        at += 1
+        let from = at
+        while at < n && is_digit(b[at]) { at += 1 }
+        if at == from { return false }
+    }
+    if at == n { return true }
+    if b[at] == 'Z' { return at + 1 == n }
+    (b[at] == '+' || b[at] == '-') && at + 6 == n && is_digit(b[at + 1]) && is_digit(b[at + 2]) && b[at + 3] == ':'
+        && is_digit(b[at + 4]) && is_digit(b[at + 5])
+}
+
+/// The known orders of month, weekday, quarter and compass names.
+priv const MONTHS_LONG: str = "january february march april may june july august september october november december"
+priv const MONTHS_SHORT: str = "jan feb mar apr may jun jul aug sep oct nov dec"
+priv const MONTHS_NUMBER: str = "1 2 3 4 5 6 7 8 9 10 11 12"
+priv const DAYS_LONG: str = "monday tuesday wednesday thursday friday saturday sunday"
+priv const DAYS_SHORT: str = "mon tue wed thu fri sat sun"
+priv const DAYS_TWO: str = "mo tu we th fr sa su"
+priv const DAYS_LONG_SUNDAY: str = "sunday monday tuesday wednesday thursday friday saturday"
+priv const DAYS_SHORT_SUNDAY: str = "sun mon tue wed thu fri sat"
+priv const QUARTERS: str = "q1 q2 q3 q4"
+priv const COMPASS: str = "n ne e se s sw w nw"
+priv const COMPASS_LONG: str = "north northeast east southeast south southwest west northwest"
+priv const COMPASS_FOUR: str = "n e s w"
+priv const COMPASS_FOUR_LONG: str = "north east south west"
+
+priv fn sequences_for(semantic: str) -> Vec<str> {
+    let months: Vec<str> = [MONTHS_LONG, MONTHS_SHORT, MONTHS_NUMBER]
+    let days: Vec<str> = [DAYS_LONG, DAYS_SHORT, DAYS_TWO, DAYS_LONG_SUNDAY, DAYS_SHORT_SUNDAY]
+    let quarters: Vec<str> = [QUARTERS]
+    let compass: Vec<str> = [COMPASS, COMPASS_LONG, COMPASS_FOUR, COMPASS_FOUR_LONG]
+    match semantic {
+        "Month" => months,
+        "Day" => days,
+        "Quarter" => quarters,
+        "Direction" => compass,
+        "" | "Category" | "Unknown" => {
+            let all = months
+            for list in [days, quarters, compass] {
+                for one in list { all.push(one.clone()) }
+            }
+            all
+        },
+        _ => [],
+    }
+}
+
+/// The values in calendar or compass order, when most of them belong to one;
+/// empty otherwise.
+// greybeard: matches ASCII letters without case; the lists are all ASCII.
+priv fn ordinal_order(semantic: str, values: [Cell]) -> Vec<str> {
+    let lists = sequences_for(semantic)
+    if lists.is_empty() { return [] }
+    let unique = keys_new()
+    for value in values {
+        let text = cell_or_empty(value)
+        if !text.is_empty() { let _ = keys_add(mut unique, text) }
+    }
+    if unique.list.is_empty() { return [] }
+    for list in lists {
+        let places = keys_new()
+        for word in list.split(" ") { let _ = keys_add(mut places, word) }
+        let matched: Vec<(u64, str)> = []
+        let unmatched: Vec<str> = []
+        for text in unique.list {
+            match keys_find(places, std.text.ascii_lower_str(text)) {
+                .Some(place) => matched.push((place, text.clone())),
+                .None => unmatched.push(text.clone()),
+            }
+        }
+        if matched.len() >= 2 && matched.len().to_f64() >= unique.list.len().to_f64() * 0.6 {
+            matched.sort_by { a, b => a.0.cmp(b.0) }
+            let out: Vec<str> = []
+            for pair in matched { out.push(pair.1.clone()) }
+            for text in unmatched { out.push(text.clone()) }
+            return out
+        }
+    }
+    []
+}

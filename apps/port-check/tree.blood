@@ -20,7 +20,7 @@ pub struct Crate {
     pub folder: str
     /// Newlines in its `.rs` files, as `wc -l` counts them.
     pub lines: u64
-    /// The names of its test functions.
+    /// The names of the test functions that `cargo test` runs, so none from `examples/`.
     pub tests: Vec<str>
 }
 
@@ -47,14 +47,14 @@ priv fn names_in(folder: str, folders: bool) -> Vec<str> needs { std.sys.Fs } fa
 }
 
 /// Adds each file below `folder` whose name ends in `suffix`. A folder that holds `boundary` is
-/// another package, and `target` is Cargo's output.
+/// another package, `target` is Cargo's output, and `vendor` holds copies of other projects.
 priv fn add_files(folder: str, suffix: str, boundary: str, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
     for name in names_in(folder, false)? {
         if name.ends_with(suffix) { out.push(std.path.join(folder, name)) }
     }
     for name in names_in(folder, true)? {
         let inner = std.path.join(folder, name)
-        if name != "target" && !std.sys.Fs.exists(std.path.join(inner, boundary))? {
+        if name != "target" && name != "vendor" && !std.sys.Fs.exists(std.path.join(inner, boundary))? {
             add_files(inner, suffix, boundary, mut out)?
         }
     }
@@ -84,30 +84,53 @@ pub fn read_packages(root: str) -> Vec<Package> needs { std.sys.Fs } fails { std
     packages
 }
 
-/// The Rust crate in `folder` of the workspace at `root`.
+/// The Rust crate, or the vendored copy, in `folder` of the workspace at `root`. A copy that a crate
+/// holds in a `vendor` folder is not part of that crate: [[source_folders]] lists it on its own.
+///
+/// `cargo test` builds the files in the crate's `examples` folder and does not run their tests. Their
+/// lines count, their tests do not. A manifest can change this with `test = true`; none here does.
 pub fn read_crate(root: str, folder: str) -> Crate needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     let files: Vec<str> = []
+    let examples = std.path.join(std.path.join(root, folder), "examples/")
     add_files(std.path.join(root, folder), ".rs", "Cargo.toml", mut files)?
     let found = Crate { folder: folder.clone(), lines: 0, tests: [] }
     for file in files {
         let text = std.sys.Fs.read_text(file)?
         for b in std.bytes.of_str(text) { if b == '\n' { found.lines += 1 } }
-        add_rust_tests(text, mut found.tests)
+        if !file.starts_with(examples) { add_rust_tests(text, mut found.tests) }
     }
     found
 }
 
-/// The folders of the Rust workspace at `root` that hold a crate, with `src` for the crate at the
-/// root itself.
-pub fn crate_folders(root: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+/// Whether `folder` is inside a `vendor` folder.
+pub fn is_vendored(folder: str) -> bool { folder.split("/").contains("vendor") }
+
+/// The folders of the Rust workspace at `root` that are counted on their own: each crate, with
+/// `src` for the crate at the root itself, and each copy in a crate's `vendor` folder.
+pub fn source_folders(root: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
     let folders: Vec<str> = ["src"]
     for parent in names_in(root, true)? {
         for name in names_in(std.path.join(root, parent), true)? {
             let folder = "$parent/$name"
-            if std.sys.Fs.exists(std.path.join(std.path.join(root, folder), "Cargo.toml"))? { folders.push(folder) }
+            if std.sys.Fs.exists(std.path.join(std.path.join(root, folder), "Cargo.toml"))? {
+                if !is_vendored(folder) { add_vendored_folders(root, folder, mut folders)? }
+                folders.push(folder)
+            }
         }
     }
     folders
+}
+
+/// Adds each folder in a `vendor` folder at any depth below `folder`.
+priv fn add_vendored_folders(root: str, folder: str, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for name in names_in(std.path.join(root, folder), true)? {
+        let inner = "$folder/$name"
+        if name == "vendor" {
+            for copy in names_in(std.path.join(root, inner), true)? { out.push("$inner/$copy") }
+        } else if name != "target" {
+            add_vendored_folders(root, inner, mut out)?
+        }
+    }
 }
 
 /// Adds the title of each test in Blood `source` that runs. A test under `@skip` does not.

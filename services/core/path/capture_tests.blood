@@ -1,0 +1,16 @@
+namespace core.path
+
+test "a failed capture names its reason" {
+    let timeout: Capture = .Timeout { shell: "/bin/zsh", limit_ms: 10_000 }
+    assert timeout.reason() == .Some("could not read your PATH: /bin/zsh did not finish starting within 10 s")
+    assert timeout.seconds() == .Some("10.0")
+    assert limit_seconds(2_500) == "2.5"
+    let start: Capture = .StartFailed { shell: "/bin/zsh", error: "entity not found" }
+    assert start.reason() == .Some("could not read your PATH: /bin/zsh could not start: entity not found")
+    assert (Capture.Terminal).reason() == .None
+}
+
+test "a capture serializes with its snake case kind" {
+    let capture: Capture = .NoPath { shell: "/bin/zsh", elapsed_ms: 5 }
+    assert std.json.encode(capture) == r#"{"kind":"no_path","shell":"/bin/zsh","elapsed_ms":5}"#
+}

@@ -1,0 +1,59 @@
+namespace core.path
+
+test "reg query value and percent expansion" {
+    let output = "\r\nHKEY_CURRENT_USER\\Environment\r\n    Path    REG_EXPAND_SZ    %USERPROFILE%\\bin;C:\\Tools\r\n\r\n"
+    let value = parse_reg_query(output) ?? "missing"
+    assert value == r"%USERPROFILE%\bin;C:\Tools"
+    let expanded = expand_percent(value) { name =>
+        if name == "USERPROFILE" { .Some(r"C:\Users\fixture") } else { .None }
+    }
+    assert expanded == r"C:\Users\fixture\bin;C:\Tools"
+    assert expand_percent("%UNKNOWN%;50%", { _ => .None }) == "%UNKNOWN%;50%"
+}
+
+test "reg query value name is case insensitive" {
+    for name in ["path", "PATH", "PaTh"] {
+        let output = "HKEY_CURRENT_USER\\Environment\r\n    $name    REG_SZ    C:\\Program Files\\Tool\r\n"
+        assert parse_reg_query(output) == .Some(r"C:\Program Files\Tool")
+    }
+    assert parse_reg_query("    Paths    REG_SZ    x\r\n") == .None
+    assert parse_reg_query("    Path    REG_DWORD    0x1\r\n") == .None
+}
+
+/// Answers `reg query` for the machine and user keys.
+priv layer FakeReg(fail_with_timeout: bool): std.sys.Process needs { std.sys.Process } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        if fail_with_timeout { fail std.sys.io(.TimedOut, cmd.program) }
+        let value = if cmd.args[1].starts_with("HKLM") { r"%SystemRoot%\system32" } else { r"C:\Tools" }
+        std.sys.Output {
+            status: std.sys.Exit.Code { code: 0 },
+            stdout: "    Path    REG_EXPAND_SZ    $value\r\n",
+            stderr: "",
+        }
+    }
+    ..
+}
+
+test "the machine path comes before the user path" {
+    provide { std.sys.Env.Test, std.sys.Process.Test, FakeReg(false) } {
+        std.sys.Env.Test.set("SystemRoot", r"D:\Win")
+        let found: Result<Found, CaptureError> = try registry_path(std.time.millis(5_000))
+        let path = match found {
+            .Ok(f) => f.path.clone(),
+            .Err(e) => e.message.clone(),
+        }
+        assert path == r"D:\Win\system32;C:\Tools"
+    }
+}
+
+test "a registry query that does not answer is another failure" {
+    provide { std.sys.Env.Test, std.sys.Process.Test, FakeReg(true) } {
+        let found: Result<Found, CaptureError> = try registry_path(std.time.millis(5_000))
+        let message = match found {
+            .Ok(_) => "",
+            .Err(e) => e.message.clone(),
+        }
+        let key = r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment"
+        assert message == "reg query $key failed: no answer within 5 s"
+    }
+}

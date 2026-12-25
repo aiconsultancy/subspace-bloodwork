@@ -1,0 +1,50 @@
+/// Tool and `PATH` resolution for every Subspace app.
+///
+/// A desktop app started from Finder, the Dock, a desktop entry or the Start
+/// Menu does not inherit the `PATH` a terminal has. On macOS launchd gives it
+/// `/usr/bin:/bin:/usr/sbin:/sbin`, so Azure CLI from Homebrew
+/// (`/opt/homebrew/bin/az`) is not found. The host calls [[core.path.apply]] once at
+/// startup. It asks the user's login shell (on Windows, the registry) for the
+/// `PATH` a terminal has and merges it with the inherited one. When the shell
+/// fails, it adds the `PATH` that worked last time ([[core.path.Cache]]) and
+/// then the usual install folders of the platform.
+///
+/// The same login shell also supplies the proxy and certificate variables that
+/// this process lacks. They are never written to the cache.
+///
+/// The process environment is not changed: pass [[core.path.Resolved.env_patch]]
+/// to child processes. Every lookup of an external program uses
+/// [[core.path.Finder.find_tool]]: `PATH` first, then the path where the tool was
+/// found last time. Do not add other `PATH` lookups.
+namespace core.path
+
+/// Set to `0` to keep the inherited `PATH`.
+pub const DISABLE_ENV: str = "SUBSPACE_GUI_LOGIN_PATH"
+
+/// The short name of `DISABLE_ENV`; either one set to `0` works.
+pub const DISABLE_ENV_ALIAS: str = "SUBSPACE_LOGIN_PATH"
+
+/// How long the login shell may take to start and print its environment when
+/// no saved `PATH` exists. This is the worst-case delay of a start: a fast
+/// shell returns at the end marker. There is one attempt, never a second one.
+pub const SHELL_TIMEOUT: std.time.Duration = std.time.millis(10_000)
+
+/// The shorter limit when a saved `PATH` can stand in for a slow shell.
+pub const CACHED_SHELL_TIMEOUT: std.time.Duration = std.time.millis(5_000)
+
+/// The cache file name, beside the product's `state.json`.
+pub const CACHE_FILE: str = "path-cache.json"
+
+/// The markers around the `env` output of the login shell (Unix only).
+pub const START: str = "__SUBSPACE_PATH_START__"
+pub const END: str = "__SUBSPACE_PATH_END__"
+
+/// The login-shell time limit: shorter when a saved `PATH` exists.
+pub fn shell_timeout(cache_present: bool) -> std.time.Duration {
+    if cache_present { CACHED_SHELL_TIMEOUT } else { SHELL_TIMEOUT }
+}
+
+/// `<state dir>/path-cache.json`.
+pub fn cache_path(state_dir: str) -> str {
+    std.path.join(state_dir, CACHE_FILE)
+}

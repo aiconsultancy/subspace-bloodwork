@@ -1,0 +1,145 @@
+/// The usual install folders appended after the captured or inherited `PATH`, so
+/// tools such as `az` are found when the login shell is slow or prints nothing.
+/// The user's own `PATH` order always comes first. System folders come before
+/// per-user ones. A folder is appended only when it exists and `PATH` does not
+/// already hold it.
+///
+/// Each list is a set of templates: `~/` starts at the home folder and
+/// `%NAME%` reads an environment variable. A template whose home or variable
+/// is not set is skipped, so no drive letter or user name is written here. To
+/// add a folder, add one line with a comment that names what installs there.
+namespace core.path
+
+/// macOS install folders.
+pub const MACOS_DIRECTORIES: [str; 7] = [
+    // Homebrew on Apple silicon: the azure-cli formula and cask.
+    "/opt/homebrew/bin",
+    "/opt/homebrew/sbin",
+    // Homebrew on Intel; Docker Desktop's kubectl.
+    "/usr/local/bin",
+    "/usr/local/sbin",
+    // MacPorts.
+    "/opt/local/bin",
+    // Microsoft's Azure CLI install script (default exec folder).
+    "~/bin",
+    // pipx and pip --user.
+    "~/.local/bin",
+]
+
+/// Linux install folders. The deb and rpm packages put `az` in `/usr/bin`, which
+/// every `PATH` already holds.
+pub const LINUX_DIRECTORIES: [str; 6] = [
+    // Manual installs and many vendor packages.
+    "/usr/local/bin",
+    // Snap packages.
+    "/snap/bin",
+    // Homebrew on Linux, system and per-user prefixes.
+    "/home/linuxbrew/.linuxbrew/bin",
+    "~/.linuxbrew/bin",
+    // Microsoft's Azure CLI install script (default exec folder).
+    "~/bin",
+    // pipx.
+    "~/.local/bin",
+]
+
+/// Windows install folders. There is no `%LOCALAPPDATA%` entry: the Azure CLI
+/// MSI installs per machine only, and the ZIP package goes to a folder the user
+/// chooses, which no list can know.
+pub const WINDOWS_DIRECTORIES: [str; 5] = [
+    // 64-bit Azure CLI MSI; winget and Chocolatey use this MSI.
+    r"%ProgramFiles%\Microsoft SDKs\Azure\CLI2\wbin",
+    // 32-bit Azure CLI MSI.
+    r"%ProgramFiles(x86)%\Microsoft SDKs\Azure\CLI2\wbin",
+    // Chocolatey shims.
+    r"%ProgramData%\chocolatey\bin",
+    // Scoop shims; the Azure data client finds Scoop's Python beside them.
+    r"%USERPROFILE%\scoop\shims",
+    // pipx.
+    r"%USERPROFILE%\.local\bin",
+]
+
+/// A PATH-style list of folders that replaces the platform list, for startup
+/// appending and for `find_tool`, so screenshots and manual tests do not depend
+/// on what this computer has installed. An empty value means no fallback
+/// folders. Only a debug host may read it into [[core.path.Startup]].
+/// Example: `SUBSPACE_PATH_FALLBACK_FIXTURE=/tmp/fixture/bin:/tmp/fixture/sbin`.
+pub const FIXTURE_ENV: str = "SUBSPACE_PATH_FALLBACK_FIXTURE"
+
+/// The list for a platform; empty for others.
+pub fn fallback_templates(os: std.os.Os) -> Vec<str> {
+    match os {
+        .Linux => [t.clone() for t in LINUX_DIRECTORIES],
+        .MacOs => [t.clone() for t in MACOS_DIRECTORIES],
+        .Windows => [t.clone() for t in WINDOWS_DIRECTORIES],
+        .Wasm => [],
+    }
+}
+
+/// The non-empty folders of a `FIXTURE_ENV` value, in order.
+pub fn parse_fixture(value: str, os: std.os.Os) -> Vec<str> {
+    split_paths(value, os).filter { entry => !entry.is_empty() }
+}
+
+/// `template` with its home folder or variables filled in, or `None` when one of
+/// them is not set.
+pub fn expand(template: str, home: Option<str>, lookup: str -> Option<str>) -> Option<str> {
+    if template.starts_with("~/") {
+        let home_dir = home?
+        return .Some(std.path.join(home_dir, template[2..].clone()))
+    }
+    let expanded = expand_percent(template) { name =>
+        match lookup(name) {
+            .Some(value) => if value.is_empty() { .None } else { .Some(value) },
+            .None => .None,
+        }
+    }
+    if expanded.contains("%") { .None } else { .Some(expanded) }
+}
+
+/// The `templates` with their home folder and variables filled in, in list
+/// order; templates with an unset home or variable are left out.
+pub fn expand_all(templates: [str], home: Option<str>, lookup: str -> Option<str>) -> Vec<str> {
+    let folders: Vec<str> = []
+    for template in templates {
+        if expand(template, home, lookup) is .Some(folder) { folders.push(folder) }
+    }
+    folders
+}
+
+/// `directory` as text that compares equal to the same folder written another
+/// way: no trailing separator, and on Windows `\` for `/` and lower case.
+priv fn comparable(directory: str, os: std.os.Os) -> str {
+    let text = if os is .Windows {
+        std.text.lower(directory.replace("/", "\\"))
+    } else {
+        directory.clone()
+    }
+    let end = text.len()
+    while end > 0 && (text[..end].ends_with("/") || text[..end].ends_with("\\")) { end -= 1 }
+    if end == 0 { text } else { text[..end].clone() }
+}
+
+/// The `candidates` that exist as folders and `present` lacks, in order, without
+/// duplicates.
+pub fn missing_directories(present: [str], candidates: [str], os: std.os.Os, is_directory: str -> bool) -> Vec<str> {
+    let known = std.BTreeMap.new<str, bool>()
+    for entry in present { known.insert(comparable(entry, os), true) }
+    let missing: Vec<str> = []
+    for directory in candidates {
+        let key = comparable(directory, os)
+        if !known.contains(key) && is_directory(directory) {
+            known.insert(key, true)
+            missing.push(directory.clone())
+        }
+    }
+    missing
+}
+
+/// Whether `path` is an existing folder, following symbolic links.
+priv fn is_directory(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.kind is .Dir
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}

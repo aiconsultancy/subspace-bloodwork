@@ -1,0 +1,258 @@
+/// The `encodings` of a chart spec and what Flint resolves each one to.
+namespace charts.flint
+
+/// One channel's encoding. Empty text is a property that was not given.
+priv struct Encoding {
+    channel: str
+    field: str = ""
+    typ: str = ""
+    sort_by: str = ""
+    sort_order: str = ""
+    aggregate: str = ""
+    scheme: str = ""
+}
+
+/// What a channel's column resolved to.
+priv struct Sem {
+    channel: str
+    /// The column the chart reads, which an aggregate renames.
+    field: str
+    typ: VisType
+    /// Calendar or compass order, or empty.
+    order: Vec<str> = []
+    scheme: Scheme = .Categorical
+    semantic: str = ""
+}
+
+priv fn encoding_of(encodings: [Encoding], channel: str) -> Option<view Encoding> {
+    for i in 0..encodings.len() {
+        if encodings[i].channel == channel { return .Some(encodings[i]) }
+    }
+    .None
+}
+
+priv fn sem_of(semantics: [Sem], channel: str) -> Option<Sem> {
+    for sem in semantics {
+        if sem.channel == channel { return .Some(sem.clone()) }
+    }
+    .None
+}
+
+/// Refuse a member that is there but is not text: JavaScript would coerce it
+/// into a different chart.
+priv fn check_text(value: std.json.Value, key: str, at: str) fails { Error } {
+    let .Some(member) = value.get_view(key) else { return }
+    if !(member is .Str { .. } | .Null) { fail .InvalidInput { why: "$at.$key must be text" } }
+}
+
+/// A text member, else empty.
+priv fn text_member(value: std.json.Value, key: str) -> str {
+    match value.get_view(key) {
+        .Some(member) => member.as_str() ?? "",
+        .None => "",
+    }
+}
+
+/// One encoding, from a column name or an object naming one.
+priv fn encoding_from(channel: str, value: std.json.Value) -> Encoding fails { Error } {
+    let at = "chart_spec.encodings.$channel"
+    let out = match value {
+        .Str { value: field } => Encoding { channel: channel.clone(), field: field.clone() },
+        .Object { .. } => {
+            for key in ["field", "type", "sortBy", "sortOrder", "aggregate", "scheme"] { check_text(value, key, at)? }
+            Encoding {
+                channel: channel.clone(),
+                field: text_member(value, "field"),
+                typ: text_member(value, "type"),
+                sort_by: text_member(value, "sortBy"),
+                sort_order: text_member(value, "sortOrder"),
+                aggregate: text_member(value, "aggregate"),
+                scheme: text_member(value, "scheme"),
+            }
+        },
+        .Null => fail .InvalidInput { why: "$at is null" },
+        .Bool { .. } => fail .InvalidInput { why: "$at must be a column name or an object with a field" },
+        .Number { .. } => fail .InvalidInput { why: "$at must be a column name or an object with a field" },
+        .List { .. } => fail .InvalidInput { why: "$at may not hold a list here" },
+    }
+    if out.field.is_empty() && out.aggregate != "count" { fail .MissingField { path: "$at.field" } }
+    out
+}
+
+/// The encodings, and the fields of the one channel that lists several.
+priv struct Encodings {
+    list: Vec<Encoding> = []
+    fold_channel: str = ""
+    fold: Vec<Encoding> = []
+}
+
+priv fn read_encodings(value: std.json.Value) -> Encodings fails { Error } {
+    let .Object { keys, values } = value else {
+        fail .InvalidInput { why: "chart_spec.encodings must be an object" }
+    }
+    let out = Encodings {}
+    for i in 0..keys.len() {
+        let channel: str = keys[i].clone()
+        if channel == "column" || channel == "row" {
+            fail .Unsupported { what: "facets (the `$channel` channel)" }
+        }
+        if values[i] is .List { items } {
+            if !out.fold_channel.is_empty() {
+                fail .StaticSeries { why: "only one channel may list several fields, not both `${out.fold_channel}` and `$channel`" }
+            }
+            if channel != "x" && channel != "y" {
+                fail .StaticSeries { why: "only x and y may list several fields, not `$channel`" }
+            }
+            if items.len() < 2 {
+                fail .StaticSeries { why: "at least 2 fields are needed, got ${items.len()} on channel `$channel`" }
+            }
+            out.fold_channel = channel
+            for j in 0..items.len() { out.fold.push(encoding_from(out.fold_channel, items[j])?) }
+        } else {
+            set_encoding(mut out.list, encoding_from(channel, values[i])?)
+        }
+    }
+    out
+}
+
+/// A repeated key replaces the earlier one, as in a JavaScript object.
+priv fn set_encoding(mut list: Vec<Encoding>, move encoding: Encoding) {
+    for i in 0..list.len() {
+        if list[i].channel == encoding.channel {
+            list[i] = encoding
+            return
+        }
+    }
+    list.push(encoding)
+}
+
+/// Check the folded fields, and give the channels that stand for them.
+priv fn fold_encodings(mut encodings: Encodings, table: Table, semantic_types: std.json.Value) fails { Error } {
+    let fields = keys_new()
+    for entry in encodings.fold { let _ = keys_add(mut fields, entry.field) }
+    if fields.list.len() != encodings.fold.len() {
+        fail .StaticSeries { why: "each listed field must be different" }
+    }
+    for entry in encodings.fold {
+        if entry.typ == "nominal" || entry.typ == "ordinal" {
+            fail .StaticSeries { why: "field `${entry.field}` is ${entry.typ}; only quantitative or temporal fields may be listed" }
+        }
+        if entry.typ.is_empty() && table.rows > 0 {
+            let semantic = annotation_of(semantic_types, entry.field).semantic
+            let category = match family_of(semantic) {
+                .Some(family) => match family {
+                    .Ordinal => VisType.Ordinal,
+                    .Direction => VisType.Ordinal,
+                    .Nominal => VisType.Nominal,
+                    .Temporal => VisType.Temporal,
+                    .TemporalOrdinal => VisType.Temporal,
+                    .Quantitative => VisType.Quantitative,
+                    .Score => VisType.Quantitative,
+                    .Geographic => VisType.Quantitative,
+                },
+                .None => infer_category(all_cells(table, entry.field)),
+            }
+            if is_discrete(category) {
+                fail .StaticSeries { why: "field `${entry.field}` is not a measure or a date" }
+            }
+        }
+    }
+    let scheme = ""
+    if encoding_of(encodings.list, "color") is .Some(color) {
+        if !color.field.is_empty() {
+            fail .StaticSeries { why: "a list on `${encodings.fold_channel}` cannot be combined with the color channel (`${color.field}`)" }
+        }
+        scheme = color.scheme.clone()
+    }
+    set_encoding(mut encodings.list, Encoding { channel: encodings.fold_channel.clone(), field: FOLD_VALUE.clone(), typ: "quantitative" })
+    set_encoding(mut encodings.list, Encoding { channel: "color", field: FOLD_KEY.clone(), typ: "nominal", scheme })
+}
+
+/// Resolve every channel against the rows as they are before temporal
+/// conversion.
+priv fn resolve_all(encodings: [Encoding], table: Table, semantic_types: std.json.Value) -> Vec<Sem> {
+    let out: Vec<Sem> = []
+    for encoding in encodings {
+        if encoding.field.is_empty() {
+            out.push(Sem { channel: encoding.channel.clone(), field: "_count", typ: .Quantitative, semantic: "Count" })
+            continue
+        }
+        out.push(resolve(encoding, table, semantic_types))
+    }
+    out
+}
+
+priv fn resolve(encoding: Encoding, table: Table, semantic_types: std.json.Value) -> Sem {
+    let channel = encoding.channel.clone()
+    let values = all_cells(table, encoding.field)
+    let annotation = annotation_of(semantic_types, encoding.field)
+    let semantic = if annotation.semantic.is_empty() {
+        implicit_type(encoding.field, values)
+    } else {
+        annotation.semantic.clone()
+    }
+    let typ = if !encoding.typ.is_empty() {
+        vis_type_of(encoding.typ)
+    } else {
+        encoding_type(semantic, values, channel)
+    }
+    if typ == .Quantitative {
+        let sampled: u64 = 0
+        let dates = true
+        for i in 0..std.num.min(15, values.len()) {
+            if cell_nullish(values[i]) { continue }
+            sampled += 1
+            if !is_iso_datetime(cell_text(values[i]).trim()) { dates = false }
+        }
+        if sampled > 0 && dates { typ = .Temporal }
+    }
+    let grouping = channel == "color" || channel == "group"
+    let scheme: Scheme = .Categorical
+    if grouping && (encoding.scheme.is_empty() || encoding.scheme == "default") {
+        scheme = scheme_of(annotation, semantic, typ, values)
+    }
+    let order: Vec<str> = []
+    if is_discrete(typ) && encoding.sort_by.is_empty() && encoding.sort_order.is_empty() {
+        order = ordinal_order(semantic, values)
+    }
+    let field = encoding.field.clone()
+    if encoding.aggregate == "count" {
+        field = "_count"
+        typ = .Quantitative
+    } else if !encoding.aggregate.is_empty() {
+        field = "${encoding.field}_${encoding.aggregate}"
+        typ = .Quantitative
+    }
+    Sem { channel, field, typ, order, scheme, semantic }
+}
+
+/// `chartProperties.sort` of a bar chart, which rewrites the category's sort.
+priv fn apply_sort(mut encodings: Vec<Encoding>, value: std.json.Value) {
+    let category: Option<u64> = .None
+    let measure: Option<str> = .None
+    let measure_at: Option<u64> = .None
+    for channel in ["x", "y"] {
+        for i in 0..encodings.len() {
+            if encodings[i].channel != channel { continue }
+            let typ = encodings[i].typ.clone()
+            let counted = !encodings[i].aggregate.is_empty()
+            if category.is_none() && !encodings[i].field.is_empty() && !counted && typ != "quantitative" && typ != "temporal" {
+                category = .Some(i)
+            }
+            if measure.is_none() && !encodings[i].field.is_empty() && (counted || typ == "quantitative") {
+                measure = .Some(channel.clone())
+                measure_at = .Some(i)
+            }
+        }
+    }
+    let .Some(at) = category else { return }
+    let .Some(by) = measure else { return }
+    if measure_at == .Some(at) { return }
+    let order = match value.as_str() ?? "" {
+        "value-asc" => "ascending",
+        "value-desc" => "descending",
+        _ => "",
+    }
+    encodings[at].sort_by = if order.is_empty() { "" } else { by }
+    encodings[at].sort_order = order.clone()
+}

@@ -6,7 +6,8 @@ the namespace `core.text` here. The package has no user interface and sends no
 request by itself.
 
 Ported so far: `Secret`, `text`, `features`, `keyed_request`, `task_state`,
-`search`, `palette`.
+`search`, `palette`, `file_id`, `private_file`,
+`path`.
 
 ## Differences from Rust
 
@@ -53,3 +54,50 @@ Ported so far: `Secret`, `text`, `features`, `keyed_request`, `task_state`,
 - `command_score` and `natural_cmp` use the simple lower case of each character.
   The label `İzmir` matches the query `izmir` as a prefix; in Rust it matches as
   a subsequence only.
+
+### file_id and private_file
+
+- `file_id.of` returns `std.sys.FileId`. It fails when the file system reports no
+  identity.
+- `std.sys.Stat` has no owner. `is_owner_only` sets the mode that the file
+  already has, which only the owner may do. Root passes for every file.
+- On Windows the permission functions fail closed: Blood cannot set an access
+  control list.
+- `private_file.create` is an addition. It restricts a new file before the caller
+  writes to it.
+
+### path
+
+The host calls `path.apply(Startup)` one time and keeps the returned `Applied`
+value, which has `resolved` and `finder`.
+
+- The environment of the process does not change. The host gives
+  `resolved.env_patch()` to child processes. Code in this process that reads proxy
+  or certificate variables must use the patch too.
+- `Finder` holds the fallback folders, the cache file and the tools it has
+  logged. In Rust these are process globals.
+- Paths are `str`. An inherited `PATH` that is not UTF-8 is not replaced, and
+  lookups do not search it.
+- The output of the login shell is limited to 4 MiB. Rust has no limit. After the
+  limit, the whole process group is stopped.
+- Blood has no `getpwuid_r`. Without an absolute `SHELL`, the shell comes from
+  `/proc/self/status` and `/etc/passwd`. An account that only a directory service
+  knows, and each macOS account, gets the platform default.
+- On Windows the path cache is not written, because Blood cannot limit the file to
+  its owner. `reg.exe` starts without `CREATE_NO_WINDOW`, so a console window can
+  show for a moment. No Windows code of this module was run on Windows.
+- `CachedPath` and `CachedTool` have no JSON form.
+
+These tests are dropped because they test the `getpwuid_r` call:
+`range_errors_grow_the_owned_buffer_and_preserve_the_uid`,
+`repeated_range_errors_stop_at_one_mebibyte_and_use_the_default` and
+`reentrant_native_queries_return_owned_results_across_threads`.
+
+Four ported tests lost the assertions that have no counterpart:
+
+- `silent shell times out and its group is killed`: the state of the reader thread.
+- `absolute environment shell skips account lookup`: a shell path that is not UTF-8.
+- `missing or relative environment shell uses the requested account`: the user ID
+  passed to the query.
+- `missing invalid or failed account queries use the platform default`: `errno`
+  values.

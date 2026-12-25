@@ -1,0 +1,46 @@
+/// Saving a known-good `PATH` at startup.
+namespace core.path
+
+/// Save a known-good `PATH` and use `file` for tool lookups; without a file, do
+/// nothing. A failed save is logged at debug level and changes nothing else.
+priv fn save(mut finder: Finder, file: Option<str>, resolved: Resolved, previous: Option<Cache>, now: std.time.Timestamp)
+    needs { std.sys.Fs, std.Log }
+{
+    let target = file ?? return
+    let saved = cache_to_save(resolved, previous, now)
+    if saved is .Some(cache) {
+        try {
+            write_cache(target, cache)?
+        } catch {
+            std.sys.IoError { kind, .. } => std.Log.log(.Debug, "path", "path cache not saved", [.Str("error", kind_text(kind))]),
+        }
+    }
+    finder.activate(target, match saved {
+        .Some(cache) => .Some(cache.clone()),
+        .None => previous,
+    })
+}
+
+/// The cache to save for `resolved`: after a login-shell capture, a registry
+/// read or a start from a terminal, the `PATH` without the fallback folders,
+/// keeping the tool paths of `previous`. `None` for any other capture.
+pub fn cache_to_save(resolved: Resolved, previous: Option<Cache>, now: std.time.Timestamp) -> Option<Cache> {
+    let source: CacheSource = match resolved.capture {
+        .Captured { shell, .. } => .LoginShell { shell: shell.clone() },
+        .Terminal => .Terminal,
+        .Registry => .Registry,
+        .Timeout { .. } | .NoPath { .. } | .StartFailed { .. } | .Disabled | .Other { .. } => return .None,
+    }
+    let os = std.os.target()
+    let folders = distinct(resolved.path, os).filter { entry => !resolved.fallback.contains(entry) }
+    let cache = Cache { version: CACHE_VERSION.clone(), saved_at: now, source, path: folders }
+    if previous is .Some(before) { cache.tools = before.tools.clone() }
+    .Some(cache)
+}
+
+/// Use `file` for tool lookups from now on; only the first call counts.
+priv fn Finder.activate(mut finder: Finder, file: str, cache: Option<Cache>) {
+    if finder.cache_file.is_some() { return }
+    finder.cache_file = .Some(file.clone())
+    if cache is .Some(c) { finder.tools = c.tools.clone() }
+}

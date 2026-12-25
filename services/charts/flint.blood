@@ -1,0 +1,314 @@
+/// Flint chart inputs compiled straight to a [[charts.ChartModel]] (REQ-41,
+/// REQ-42).
+///
+/// The rules are those of the Chart.js backend of
+/// [flint-chart](https://github.com/microsoft/flint-chart) 0.5.1 (MIT), cut
+/// to what reaches the model: no script engine runs.
+namespace charts.flint
+
+/// The Flint version whose answers this compiler gives.
+pub const COMPATIBLE_WITH: str = "flint-chart@0.5.1"
+
+priv const CHART_TYPES: str = "Bar Chart, Stacked Bar Chart, Grouped Bar Chart, Line Chart, Area Chart, Pie Chart, Doughnut Chart, Scatter Plot"
+
+/// Why an input has no chart.
+@derive(Eq)
+pub enum Error {
+    UnknownChartType { name: str }
+    /// The JSON is not shaped like a `ChartAssemblyInput`.
+    InvalidInput { why: str }
+    MissingField { path: str }
+    UnknownColumn { field: str, columns: str }
+    /// A list of fields on `x` or `y` that cannot be folded into series.
+    StaticSeries { why: str }
+    TooManySeries { count: u64 }
+    TooManyValues { count: u64 }
+    /// A Flint feature that is not ported, refused rather than drawn wrong.
+    Unsupported { what: str }
+}
+
+impl std.Show for Error {
+    fn show(error: Error, mut out: str) {
+        let text = match error {
+            .UnknownChartType { name } => "Unknown Chart.js chart type: $name. Subspace draws: $CHART_TYPES",
+            .InvalidInput { why } => "the chart input JSON is not a Flint input: $why",
+            .MissingField { path } => "the chart input has no $path",
+            .UnknownColumn { field, columns } => "no row of data.values has a column `$field`. Columns: $columns",
+            .StaticSeries { why } => "static series: $why",
+            .TooManySeries { count } => "the chart has $count series; at most ${charts.chartjs.MAX_SERIES} are supported",
+            .TooManyValues { count } => "the chart has $count values; at most ${charts.chartjs.MAX_VALUES} are supported",
+            .Unsupported { what } => "not supported: $what",
+        }
+        out.push(text)
+    }
+}
+
+@derive(std.Json)
+priv struct Input {
+    data: Data
+    semantic_types: std.json.Value = .Null
+    chart_spec: Spec
+    options: std.json.Value = .Null
+    field_display_names: std.json.Value = .Null
+}
+
+@derive(std.Json)
+priv struct Data {
+    values: Vec<std.json.Value>
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Spec {
+    chart_type: str
+    encodings: std.json.Value
+    chart_properties: std.json.Value = .Null
+    base_size: Option<Size> = .None
+    canvas_size: Option<Size> = .None
+}
+
+@derive(Copy, std.Json)
+priv struct Size {
+    width: f64
+    height: f64
+}
+
+/// Compile a Flint `ChartAssemblyInput`.
+///
+/// As with the Chart.js configuration Flint writes, the model has no title or
+/// subtitle, and its values read as plain numbers.
+pub fn compile(input: std.json.Value) -> charts.ChartModel fails { Error } {
+    let parsed = try { std.json.decode<Input>(input.encode())? } catch {
+        bad => fail .InvalidInput { why: "$bad" },
+    }
+    let .Some(kind) = kind_of(parsed.chart_spec.chart_type) else {
+        fail .UnknownChartType { name: parsed.chart_spec.chart_type.clone() }
+    }
+    if parsed.options is .Object { keys, .. } {
+        if keys.len() > 0 { fail .Unsupported { what: "the `options` of a Flint input" } }
+    }
+    check_semantic_types(parsed.semantic_types)?
+    check_display_names(parsed.field_display_names)?
+    let properties = normalized(kind, parsed.chart_spec.chart_properties)?
+    let encodings = read_encodings(parsed.chart_spec.encodings)?
+    let table = read_table(encodings, parsed.data.values)?
+    if !encodings.fold.is_empty() {
+        check_fold_columns(encodings.fold, parsed.data.values)?
+        fold_encodings(mut encodings, table, parsed.semantic_types)?
+        let fields: Vec<str> = []
+        for entry in encodings.fold { fields.push(entry.field.clone()) }
+        table = fold(table, fields)
+    }
+    let list = encodings.list.clone()
+    let first = resolve_all(list, table, parsed.semantic_types)
+    for i in 0..list.len() {
+        if list[i].typ.is_empty() { list[i].typ = type_name(first[i].typ).clone() }
+    }
+    if is_bar(kind) && properties.get_view("sort") is .Some(sort) { apply_sort(mut list, sort) }
+    table = aggregate(move table, list)
+    let semantics = resolve_all(list, table, parsed.semantic_types)
+    convert_temporal(mut table, parsed.semantic_types)
+
+    let base = parsed.chart_spec.base_size ?? Size { width: 400.0, height: 320.0 }
+    let width = base.width
+    let height = base.height
+    let stretch_x = 1.5
+    let stretch_y = 1.5
+    if parsed.chart_spec.canvas_size is .Some(ceiling) {
+        width = std.num.min(width, ceiling.width)
+        height = std.num.min(height, ceiling.height)
+        stretch_x = std.num.max(1.0, ceiling.width / width)
+        stretch_y = std.num.max(1.0, ceiling.height / height)
+    }
+    let chart = Chart {
+        kind,
+        encodings: list,
+        semantics,
+        properties,
+        display_names: parsed.field_display_names.clone(),
+        width,
+        height,
+        stretch_x,
+        stretch_y,
+    }
+    let fitting = overflow(chart, table)?
+    let drawing = draw(chart, table, fitting.rows)?
+    if drawing.takes_notes {
+        for note in fitting.notes { drawing.labels.push(note.clone()) }
+    }
+    model_of(move drawing)?
+}
+
+priv fn check_display_names(names: std.json.Value) fails { Error } {
+    if names is .Null { return }
+    let .Object { keys, .. } = names else { fail .InvalidInput { why: "field_display_names must be an object" } }
+    for i in 0..keys.len() { check_text(names, keys[i], "field_display_names")? }
+}
+
+/// Read the columns that the encodings name, and check that each is there.
+priv fn read_table(encodings: Encodings, rows: [std.json.Value]) -> Table fails { Error } {
+    for i in 0..rows.len() {
+        if !(rows[i] is .Object { .. }) { fail .InvalidInput { why: "data.values[$i] is not an object" } }
+    }
+    let names = keys_new()
+    let counts = keys_new()
+    for list in [encodings.list.view_of(), encodings.fold.view_of()] {
+        for encoding in list {
+            if encoding.field.is_empty() { continue }
+            let _ = keys_add(mut names, encoding.field)
+            // An aggregate that the rows already hold is read, not computed.
+            if !encoding.aggregate.is_empty() {
+                let _ = keys_add(mut counts, "${encoding.field}_${encoding.aggregate}")
+            }
+            if encoding.aggregate == "count" { let _ = keys_add(mut counts, "_count") }
+        }
+    }
+    let wanted = keys_new()
+    for name in names.list { let _ = keys_add(mut wanted, name) }
+    for name in counts.list { let _ = keys_add(mut wanted, name) }
+    let table = load(rows, wanted)?
+    if !rows.is_empty() {
+        for name in names.list {
+            if column_index(table, name) is .Some(at) && !table.columns[at].seen {
+                fail .UnknownColumn { field: name.clone(), columns: column_names(rows) }
+            }
+        }
+    }
+    table
+}
+
+/// Flint looks for the folded fields in the first row.
+priv fn check_fold_columns(fold: [Encoding], rows: [std.json.Value]) fails { Error } {
+    if rows.is_empty() { return }
+    for entry in fold {
+        if rows[0].get_view(entry.field).is_none() {
+            fail .StaticSeries { why: "field `${entry.field}` not found in the columns of the first row" }
+        }
+    }
+}
+
+priv fn column_names(rows: [std.json.Value]) -> str {
+    let names = keys_new()
+    for row in rows {
+        if row is .Object { keys, .. } {
+            for k in 0..keys.len() { let _ = keys_add(mut names, keys[k]) }
+        }
+    }
+    std.text.join(names.list, ", ")
+}
+
+priv fn type_name(typ: VisType) -> str {
+    match typ {
+        .Quantitative => "quantitative",
+        .Nominal => "nominal",
+        .Ordinal => "ordinal",
+        .Temporal => "temporal",
+        .Other => "other",
+    }
+}
+
+/// The values an option may take, each with its label.
+priv fn options_of(kind: Kind, key: str) -> Vec<(str, str)> {
+    let none: Vec<(str, str)> = []
+    let dodge: Vec<(str, str)> = [("auto", "auto"), ("local", "local (compact)"), ("global", "global (aligned)")]
+    let stack: Vec<(str, str)> = [("", "stacked (default)"), ("layered", "layered (overlap)")]
+    let slices: Vec<(str, str)> = [("none", "data order"), ("descending", "largest first"), ("ascending", "smallest first")]
+    match key {
+        "dodge" => if kind == .GroupedBar { dodge } else { none },
+        "stackMode" => if kind == .Area { stack } else { none },
+        "sortSlices" => if kind == .Pie || kind == .Doughnut { slices } else { none },
+        _ => none,
+    }
+}
+
+/// `chartProperties` with a label turned into its value, and an option the
+/// chart does not have left out, as Flint does.
+priv fn normalized(kind: Kind, properties: std.json.Value) -> std.json.Value fails { Error } {
+    let .Object { keys, values } = properties else {
+        if properties is .Null { return .Null }
+        fail .InvalidInput { why: "chart_spec.chartProperties must be an object" }
+    }
+    let out = std.json.object()
+    for i in 0..keys.len() {
+        let key: str = keys[i].clone()
+        if (key == "chartType" || key == "arrange" || key == "pivot") && values[i] is .Str { value } {
+            if !value.is_empty() && value != "default" {
+                fail .Unsupported { what: "`chartProperties.$key`, a saved view of an interactive chart" }
+            }
+        }
+        let options = options_of(kind, key)
+        if options.is_empty() {
+            out.push(key, values[i].clone())
+            continue
+        }
+        let text = values[i].as_str() ?? ""
+        let label = std.text.lower(text.trim())
+        for option in options {
+            if option.0 == text || option.1 == label {
+                out.push(key, .Str(option.0.clone()))
+                break
+            }
+        }
+    }
+    out.finish()
+}
+
+/// Give the temporal columns the text Flint's templates read: an ISO time for
+/// a timestamp, and words for `null`.
+priv fn convert_temporal(mut table: Table, semantic_types: std.json.Value) {
+    if table.rows == 0 { return }
+    for i in 0..table.columns.len() {
+        if !table.columns[i].in_first { continue }
+        let name: str = table.columns[i].name.clone()
+        let semantic = annotation_of(semantic_types, name).semantic
+        if semantic.is_empty() { semantic = implicit_type(name, table.columns[i].cells) }
+        let family = family_of(semantic)
+        let year = semantic == "Year" || semantic == "Decade"
+        let temporal = family == .Some(.Temporal) || family == .Some(.TemporalOrdinal) && !is_granule(semantic)
+            || semantic == "Decade" || infer_category(table.columns[i].cells) == .Temporal
+        if !temporal { continue }
+        for row in 0..table.columns[i].cells.len() {
+            let cell = table.columns[i].cells[row].clone()
+            table.columns[i].cells[row] = .Str(temporal_text(cell, year))
+        }
+    }
+}
+
+priv fn is_granule(semantic: str) -> bool { semantic == "Decade" }
+
+priv fn temporal_text(cell: Cell, year: bool) -> str {
+    if cell is .Num(n) {
+        if year { return js_number(n.floor()) }
+        if n >= 1_000_000_000.0 && n <= 4_102_444_800.0 { return iso_string(n * 1000.0) }
+        if n > 4_102_444_800.0 && n <= 4_102_444_800_000.0 { return iso_string(n) }
+        return js_number(n)
+    }
+    if year && cell is .Str(text) {
+        let t = text.trim()
+        let bytes: [u8] = t
+        if bytes.len() == 2 && is_digit(bytes[0]) && is_digit(bytes[1]) {
+            let n = (bytes[0] - '0').to_u64() * 10 + (bytes[1] - '0').to_u64()
+            return "${if n <= 49 { 2000 + n } else { 1900 + n }}"
+        }
+    }
+    cell_text(cell)
+}
+
+/// Check the limits and lay the drawing out as a model.
+priv fn model_of(move drawing: Drawing) -> charts.ChartModel fails { Error } {
+    if drawing.series.len() > charts.chartjs.MAX_SERIES { fail .TooManySeries { count: drawing.series.len() } }
+    let count: u64 = 0
+    for series in drawing.series { count += series.values.len() + series.points.len() }
+    if count > charts.chartjs.MAX_VALUES { fail .TooManyValues { count } }
+    charts.ChartModel {
+        kind: drawing.kind,
+        orientation: if drawing.horizontal { .Horizontal } else { .Vertical },
+        stacked: drawing.stacked,
+        labels: drawing.labels.clone(),
+        category_axis_title: drawing.category_title.clone(),
+        value_axis_title: drawing.value_title.clone(),
+        series: drawing.series.clone(),
+        x_scale: charts.internal.x_scale_of(drawing.series),
+        legend: drawing.legend,
+    }
+}

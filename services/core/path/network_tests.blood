@@ -1,0 +1,9 @@
+namespace core.path
+
+test "network variables match exactly as written" {
+    assert is_network_variable("HTTPS_PROXY")
+    assert is_network_variable("no_proxy")
+    assert is_network_variable("SSL_CERT_FILE")
+    assert !is_network_variable("Https_Proxy")
+    assert !is_network_variable("PATH")
+}

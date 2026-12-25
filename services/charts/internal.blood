@@ -1,0 +1,18 @@
+/// Rules that the Chart.js conversion and the Flint compiler share.
+namespace charts.internal
+
+/// The smallest x treated as a millisecond timestamp: 2001-09-09.
+priv const EPOCH_MS_FLOOR: f64 = 1_000_000_000_000.0
+/// The largest x treated as a millisecond timestamp: 2100-01-01.
+priv const EPOCH_MS_CEILING: f64 = 4_102_444_800_000.0
+
+/// What the x positions mean. Flint writes a date field as milliseconds since
+/// the epoch, which this reads back when every position falls in a plausible
+/// window; anything else is a plain number.
+pub fn x_scale_of(series: Vec<charts.Series>) -> charts.AxisScale {
+    let any_points = series.any { one => !one.points.is_empty() }
+    let epoch = series.all { one =>
+        one.points.all { p => p.x >= EPOCH_MS_FLOOR && p.x <= EPOCH_MS_CEILING && std.f64.trunc(p.x) == p.x }
+    }
+    if any_points && epoch { .Timestamp } else { .Number }
+}

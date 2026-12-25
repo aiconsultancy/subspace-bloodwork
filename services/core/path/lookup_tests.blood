@@ -1,0 +1,163 @@
+namespace core.path
+
+// The tests with a TempDir use the real disk: the in-memory file system keeps
+// no execute bits.
+
+test "only an existing executable saved path is usable" {
+    provide { std.sys.Host } {
+        let directory = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let root = directory.path()
+        let runnable = "$root/az"
+        write_executable(runnable, "#!/bin/sh\n")
+        let plain = "$root/plain"
+        std.sys.write_text(plain, "text")?
+        assert usable_cached(runnable, .Linux)
+        assert !usable_cached(plain, .Linux)
+        assert !usable_cached("$root/missing", .Linux)
+        assert !usable_cached(root, .Linux)
+    }
+}
+
+test "search returns the first executable on path" {
+    provide { std.sys.Host } {
+        let first = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move first)
+        let second = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move second)
+        std.sys.write_text("${first.path()}/tool", "not executable")?
+        write_executable("${second.path()}/tool", "#!/bin/sh\n")
+        let path = "${first.path()}:${second.path()}"
+        assert search("tool", path, .Linux) == .Some("${second.path()}/tool")
+        assert search("absent", path, .Linux) == .None
+    }
+}
+
+test "a tool missing from a terminal path is found in an install folder" {
+    provide { std.sys.Host } {
+        let terminal = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move terminal)
+        let install = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move install)
+        let folder = install.path()
+        let path = terminal.path()
+        assert locate("pi", path, [folder.clone()], .Linux, { _ => .None }) == .None
+        let pi = "$folder/pi"
+        std.sys.write_text(pi, "not executable")?
+        assert locate("pi", path, [folder.clone()], .Linux, { _ => .None }) == .None
+        std.sys.Fs.remove(pi)?
+        write_executable(pi, "#!/bin/sh\n")
+        let folders: Vec<str> = ["/fixture/missing/bin", folder.clone()]
+        assert locate("pi", path, folders, .Linux, { _ => .None }) == .Some(.Fallback(pi.clone()))
+        write_executable("$path/pi", "#!/bin/sh\n")
+        assert locate("pi", path, [folder.clone()], .Linux, { _ => .None }) == .Some(.Path("$path/pi"))
+    }
+}
+
+test "without the startup resolution no install folder is searched" {
+    provide { std.sys.Env.Test, std.sys.MemFs, LogProbe } {
+        let finder = Finder.new()
+        assert finder.search_folders() == .None
+        let name = "subspace-fixture-absent-tool"
+        assert locate(name, "", finder.search_folders() ?? [], .Linux, { _ => .None }) == .None
+        let found: Result<str, ToolError> = try finder.find_tool(name)
+        assert found == .Err(.NotFound(name.clone()))
+        let readonly: Result<str, ToolError> = try finder.find_tool_readonly(name)
+        assert readonly == .Err(.NotFound(name))
+    }
+}
+
+test "readonly resolution obeys path cache fallback order" {
+    provide { std.sys.Host } {
+        let path_dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move path_dir)
+        let fallback = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move fallback)
+        let cached = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move cached)
+        let name = "readonly-order-fixture"
+        let cached_path = "${cached.path()}/$name"
+        let fallback_path = "${fallback.path()}/$name"
+        write_executable(cached_path, "#!/bin/sh\n")
+        write_executable(fallback_path, "#!/bin/sh\n")
+        let folders: Vec<str> = [fallback.path()]
+        let path = path_dir.path()
+        assert locate(name, path, folders, .Linux, { _ => .Some(cached_path.clone()) })
+            == .Some(.Cached(cached_path.clone()))
+        let path_tool = "$path/$name"
+        write_executable(path_tool, "#!/bin/sh\n")
+        assert locate(name, path, folders, .Linux, { _ => .Some(cached_path.clone()) })
+            == .Some(.Path(path_tool.clone()))
+        std.sys.Fs.remove(path_tool)?
+        assert locate(name, path, folders, .Linux, { _ => .None }) == .Some(.Fallback(fallback_path.clone()))
+    }
+}
+
+test "tool paths are saved absolute without resolving links" {
+    let directory = "/fixture/work"
+    assert absolute_from("bin/az", directory, .Linux) == "/fixture/work/bin/az"
+    assert absolute_from("../tools/az", directory, .Linux) == "/fixture/work/../tools/az"
+    assert absolute_from("/opt/homebrew/bin/az", directory, .Linux) == "/opt/homebrew/bin/az"
+}
+
+test "windows names get an executable extension unless they have one" {
+    let directory = "/fixture/bin"
+    let all: Vec<str> = [
+        join_in(directory, "az.exe", .Windows),
+        join_in(directory, "az.cmd", .Windows),
+        join_in(directory, "az.bat", .Windows),
+        join_in(directory, "az.com", .Windows),
+    ]
+    assert candidates(directory, "az", .Windows) == all
+    let one: Vec<str> = [join_in(directory, "Headlamp.exe", .Windows)]
+    assert candidates(directory, "Headlamp.exe", .Windows) == one
+    let plain: Vec<str> = [join_in(directory, "az", .Linux)]
+    assert candidates(directory, "az", .Linux) == plain
+}
+
+test "windows extensions are case insensitive" {
+    assert has_executable_extension(r"C:\Tools\az.CMD")
+    assert has_executable_extension("az.exe")
+    assert !has_executable_extension("az")
+    assert !has_executable_extension("az.ps1")
+}
+
+test "errors keep the go texts" {
+    let missing: ToolError = .NotFound { name: "az" }
+    assert "$missing" == "exec: \"az\": executable file not found in $$PATH"
+    let plain: ToolError = .NotExecutable { name: "/x/az" }
+    assert "$plain" == "exec: \"/x/az\": not an executable file"
+}
+
+// The real disk: execute bits.
+test "a startup finder saves found tools and logs an install folder once" {
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Test, LogProbe } {
+            let directory = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move directory)
+            let root = directory.path()
+            let file = "$root/path-cache.json"
+            write_executable("$root/pi", "#!/bin/sh\n")
+            write_cache(file, Cache {
+                version: "1",
+                saved_at: std.time.Timestamp { ns: 0 },
+                source: .Terminal,
+                path: [],
+            })?
+            let finder = Finder.new()
+            finder.folders = .Some([root.clone()])
+            let inherited = Resolved { path: "", source: .Inherited("fixture"), capture: .Disabled }
+            save(mut finder, .Some(file.clone()), inherited, .None, std.time.Timestamp { ns: 0 })
+            let first: Result<str, ToolError> = try finder.find_tool("pi")
+            assert first == .Ok("$root/pi")
+            let second: Result<str, ToolError> = try finder.find_tool("pi")
+            assert second == .Ok("$root/pi")
+            let saved = read_cache(file)
+            assert saved is .Some(cache) && cache.tools.get_cloned("pi") == .Some("$root/pi")
+            let installs = LogRecords.lines().filter { line => line.contains("install folder tool path used") }
+            assert installs.len() == 1
+            let given: Result<str, ToolError> = try finder.find_tool("$root/missing")
+            assert given == .Err(.NotExecutable("$root/missing"))
+        }
+    }
+}

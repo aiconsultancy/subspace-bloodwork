@@ -1,0 +1,128 @@
+/// `PATH` values as lists of folders, and the few path operations that depend on
+/// the platform.
+namespace core.path
+
+priv fn list_separator(os: std.os.Os) -> u8 {
+    if os is .Windows { ';' } else { ':' }
+}
+
+priv fn is_separator(b: u8, os: std.os.Os) -> bool {
+    b == '/' || (os is .Windows && b == '\\')
+}
+
+/// The entries of a `PATH` value, empty ones included. On Windows a quoted part
+/// can hold `;` and the quotes are removed.
+pub fn split_paths(value: str, os: std.os.Os) -> Vec<str> {
+    let entries: Vec<str> = []
+    let start: u64 = 0
+    let quoted = false
+    let entry = std.bytes.Bytes.new()
+    let bytes: [u8] = value
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if os is .Windows && b == '"' {
+            entry.push_bytes(bytes[start..i])
+            start = i + 1
+            quoted = !quoted
+        } else if b == list_separator(os) && !quoted {
+            entry.push_bytes(bytes[start..i])
+            start = i + 1
+            entries.push(std.text.from_utf8_lossy(entry.view_of()))
+            entry.clear()
+        }
+    }
+    entry.push_bytes(bytes[start..])
+    entries.push(std.text.from_utf8_lossy(entry.view_of()))
+    entries
+}
+
+/// The `PATH` value of `entries`, or `None` when an entry cannot be written in
+/// one: it holds `:` (Unix) or `"` (Windows).
+pub fn join_paths(entries: [str], os: std.os.Os) -> Option<str> {
+    let parts: Vec<str> = []
+    for entry in entries {
+        if os is .Windows {
+            if entry.contains("\"") { return .None }
+            parts.push(if entry.contains(";") { "\"$entry\"" } else { entry.clone() })
+        } else {
+            if entry.contains(":") { return .None }
+            parts.push(entry.clone())
+        }
+    }
+    .Some(std.text.join(parts, if os is .Windows { ";" } else { ":" }))
+}
+
+/// Equal for two spellings of one folder that differ only in repeated or
+/// trailing separators and inner `.` parts. `..` is kept.
+priv fn entry_key(entry: str, os: std.os.Os) -> str {
+    let bytes: [u8] = entry
+    let key = std.bytes.Bytes.new()
+    let start: u64 = 0
+    if !bytes.is_empty() && is_separator(bytes[0], os) {
+        key.push_byte('/')
+        if os is .Windows && bytes.len() > 1 && is_separator(bytes[1], os) { key.push_byte('/') }
+    }
+    let first = true
+    for i in 0..=bytes.len() {
+        if i < bytes.len() && !is_separator(bytes[i], os) { continue }
+        let part = bytes[start..i]
+        let leading = first && start == 0
+        if !part.is_empty() && (leading || !(part.len() == 1 && part[0] == '.')) {
+            if !first { key.push_byte('/') }
+            key.push_bytes(part)
+            first = false
+        }
+        start = i + 1
+    }
+    std.text.from_utf8_lossy(key.view_of())
+}
+
+/// Whether `entries` holds the folder `entry`.
+priv fn holds(entries: [str], entry: str, os: std.os.Os) -> bool {
+    let key = entry_key(entry, os)
+    entries.any { e => entry_key(e, os) == key }
+}
+
+/// The non-empty entries of a `PATH` value, without duplicates, in order.
+pub fn distinct(value: str, os: std.os.Os) -> Vec<str> {
+    let entries: Vec<str> = []
+    let seen = std.BTreeMap.new<str, bool>()
+    for entry in split_paths(value, os) {
+        let key = entry_key(entry, os)
+        if !entry.is_empty() && !seen.contains(key) {
+            seen.insert(key, true)
+            entries.push(entry.clone())
+        }
+    }
+    entries
+}
+
+/// `first` entries in order, then `second` entries that `first` lacks. Empty
+/// entries and duplicates are dropped.
+pub fn merge(first: str, second: str, os: std.os.Os) -> str {
+    let entries = distinct(first, os)
+    for entry in distinct(second, os) {
+        if !holds(entries, entry, os) { entries.push(entry.clone()) }
+    }
+    join_paths(entries, os) ?? second.clone()
+}
+
+/// The `variables` whose names `present` does not report as already set.
+pub fn missing_variables(variables: Vec<(str, str)>, present: str -> bool) -> Vec<(str, str)> {
+    variables.filter { variable => !present(variable.0) }
+}
+
+/// Whether `path` does not depend on a working directory.
+pub fn is_absolute(path: str, os: std.os.Os) -> bool {
+    let flavor: std.path.PathFlavor = if os is .Windows { .Windows } else { .Posix }
+    std.path.OsPath.from_str(path).is_absolute_in(flavor)
+}
+
+/// `name` inside `directory`; an empty directory gives `name`.
+pub fn join_in(directory: str, name: str, os: std.os.Os) -> str {
+    if directory.is_empty() || is_absolute(name, os) { return name.clone() }
+    let bytes: [u8] = directory
+    if is_separator(bytes[bytes.len() - 1], os) { return "$directory$name" }
+    let separator = if os is .Windows { "\\" } else { "/" }
+    "$directory$separator$name"
+}

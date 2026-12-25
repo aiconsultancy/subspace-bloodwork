@@ -1,0 +1,183 @@
+namespace charts.flint
+
+/// One column of the rows, as far as the chart reads it.
+priv struct Column {
+    name: str
+    cells: Vec<Cell>
+    /// Whether the first row has the key: only those columns take temporal text.
+    in_first: bool
+    /// Whether any row has the key.
+    seen: bool
+}
+
+priv struct Table {
+    rows: u64 = 0
+    columns: Vec<Column> = []
+}
+
+priv fn column_index(table: Table, name: str) -> Option<u64> {
+    for i in 0..table.columns.len() {
+        if table.columns[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+/// The cells of a column at the given rows; a column that is not there reads
+/// as `undefined`.
+priv fn cells_at(table: Table, name: str, rows: [u64]) -> Vec<Cell> {
+    let at = column_index(table, name)
+    let out: Vec<Cell> = Vec.with_capacity(rows.len())
+    for row in rows {
+        match at {
+            .Some(i) => out.push(table.columns[i].cells[row].clone()),
+            .None => out.push(.Undefined),
+        }
+    }
+    out
+}
+
+priv fn all_cells(table: Table, name: str) -> Vec<Cell> {
+    cells_at(table, name, row_numbers(table.rows))
+}
+
+priv fn row_numbers(count: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(count)
+    for i in 0..count { out.push(i) }
+    out
+}
+
+/// Read the named columns out of the input rows.
+priv fn load(rows: [std.json.Value], names: Keys) -> Table fails { Error } {
+    let table = Table { rows: rows.len() }
+    for name in names.list {
+        let column = Column { name: name.clone(), cells: Vec.with_capacity(rows.len()), in_first: false, seen: false }
+        for i in 0..rows.len() {
+            match rows[i].get_view(name) {
+                .Some(value) => {
+                    column.seen = true
+                    if i == 0 { column.in_first = true }
+                    let .Some(cell) = cell_of(value) else {
+                        fail .InvalidInput { why: "data.values[$i].$name is not a scalar" }
+                    }
+                    column.cells.push(cell)
+                },
+                .None => column.cells.push(.Undefined),
+            }
+        }
+        table.columns.push(column)
+    }
+    table
+}
+
+priv const FOLD_KEY: str = "__flint_series_key"
+priv const FOLD_VALUE: str = "__flint_series_value"
+
+/// Flint's "static series": several measure columns folded into one value
+/// column and one key column, one row per value that is there.
+priv fn fold(table: Table, fields: [str]) -> Table {
+    let kept: Vec<u64> = []
+    let keys: Vec<Cell> = []
+    let values: Vec<Cell> = []
+    for row in 0..table.rows {
+        for field in fields {
+            let .Some(at) = column_index(table, field) else { continue }
+            let value = table.columns[at].cells[row].clone()
+            if cell_nullish(value) { continue }
+            kept.push(row)
+            keys.push(.Str(field.clone()))
+            values.push(value)
+        }
+    }
+    let out = Table { rows: kept.len() }
+    for column in table.columns {
+        if fields.any({ f => f == column.name }) { continue }
+        let cells = cells_at(table, column.name, kept)
+        let in_first = !kept.is_empty() && !(column.cells[kept[0]] is .Undefined)
+        out.columns.push(Column { name: column.name.clone(), cells, in_first, seen: column.seen })
+    }
+    out.columns.push(Column { name: FOLD_KEY.clone(), cells: keys, in_first: true, seen: true })
+    out.columns.push(Column { name: FOLD_VALUE.clone(), cells: values, in_first: true, seen: true })
+    out
+}
+
+/// One `aggregate` of an encoding: `count`, `sum` or an average.
+priv struct Measure {
+    field: str
+    op: str
+}
+
+priv fn Measure.target(m: Measure) -> str {
+    if m.op == "count" { "_count" } else { "${m.field}_${m.op}" }
+}
+
+/// Group the rows by every encoded column that is not aggregated, and reduce
+/// the others.
+priv fn aggregate(move table: Table, encodings: [Encoding]) -> Table {
+    if table.rows == 0 { return table }
+    let measures: Vec<Measure> = []
+    let groups = keys_new()
+    for enc in encodings {
+        if enc.aggregate.is_empty() {
+            if !enc.field.is_empty() { let _ = keys_add(mut groups, enc.field) }
+        } else if enc.aggregate == "count" || !enc.field.is_empty() {
+            measures.push(Measure { field: enc.field.clone(), op: enc.aggregate.clone() })
+        }
+    }
+    if measures.is_empty() { return table }
+    let present = measures.all({ m =>
+        match column_index(table, m.target()) {
+            .Some(i) => !(table.columns[i].cells[0] is .Undefined),
+            .None => false,
+        }
+    })
+    if present { return table }
+    let buckets: Vec<Vec<u64>> = []
+    let seen = keys_new()
+    let grouped: Vec<Vec<Cell>> = []
+    for name in groups.list { grouped.push(all_cells(table, name)) }
+    for row in 0..table.rows {
+        let key = ""
+        for cells in grouped {
+            let part = match cells[row] { .Undefined => "z", _ => cell_key(cells[row]) }
+            key.push("${part.len()}:$part")
+        }
+        let at = keys_add(mut seen, key)
+        if at == buckets.len() { buckets.push([]) }
+        buckets[at].push(row)
+    }
+    let out = Table { rows: buckets.len() }
+    for name in groups.list {
+        let heads: Vec<u64> = []
+        for bucket in buckets { heads.push(bucket[0]) }
+        out.columns.push(Column { name: name.clone(), cells: cells_at(table, name, heads), in_first: true, seen: true })
+    }
+    for measure in measures {
+        let source = all_cells(table, measure.field)
+        let reduced: Vec<Cell> = []
+        for bucket in buckets { reduced.push(.Num(reduce(measure.op, source, bucket))) }
+        set_column(mut out, measure.target(), reduced.clone())
+        if measure.op != "count" && !measure.field.is_empty() { set_column(mut out, measure.field, reduced) }
+    }
+    out
+}
+
+priv fn reduce(op: str, source: [Cell], rows: [u64]) -> f64 {
+    if op == "count" { return rows.len().to_f64() }
+    let sum: f64 = 0.0
+    let count: u64 = 0
+    for row in rows {
+        let n = cell_number(source[row])
+        if n.is_finite() {
+            sum += n
+            count += 1
+        }
+    }
+    if count == 0 { 0.0 } else if op == "sum" { sum } else { sum / count.to_f64() }
+}
+
+priv fn set_column(mut table: Table, name: str, move cells: Vec<Cell>) {
+    match column_index(table, name) {
+        .Some(i) => table.columns[i].cells = cells,
+        .None => table.columns.push(Column { name: name.clone(), cells, in_first: true, seen: true }),
+    }
+}

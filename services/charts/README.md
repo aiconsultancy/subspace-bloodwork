@@ -6,9 +6,10 @@ What a chart shows, and where a chart comes from. Port of the Rust crate
 - `charts.ChartModel` is the chart that a board or an agent asks for. The
   gallery file stores it as JSON.
 - `charts.chartjs.to_model` turns a Chart.js configuration into a `ChartModel`.
+- `charts.flint.compile` turns a Flint chart input into a `ChartModel`.
 - `charts.GUIDE` is the Flint authoring guidance that an agent tool returns.
 
-## Differences from Rust
+## Model and Chart.js: differences from Rust
 
 - `Series.min` and `max` are one function, `extent`. It returns `.None` for a
   series with no values, where Rust returns infinities.
@@ -26,8 +27,41 @@ QuickJS to compile a Flint chart input to a Chart.js configuration, and then
 reduces that configuration to a `ChartModel`. Blood has no JavaScript engine, and
 a C engine needs an FFI boundary that this package must not have.
 
-This port compiles the Flint input natively, straight to a `ChartModel`, for the
-eight chart types that the guide lists. Most of the bundle (themes, tooltips,
-tick formats, recommendations) never reaches a `ChartModel`. The input is
-bounded data and no script runs, so the memory limit and the deadline of the
-Rust version have no counterpart.
+`charts.flint.compile` compiles the Flint input natively, straight to a
+`ChartModel`, for the eight chart types that the guide lists. Most of the bundle
+(themes, tooltips, tick formats, recommendations) never reaches a `ChartModel`.
+
+The compiler was compared with the bundle. An oracle ran the bundle under Node 26
+and reduced its answer as `to_model` does. The 31 cases in
+`flint_parity_tests.blood` come from that oracle.
+
+## Flint: differences from Rust
+
+- These inputs fail as `Unsupported`: `column` and `row` facets, a non-empty
+  `options`, the saved views `chartType`, `arrange` and `pivot` in
+  `chartProperties`, and sorting of categories with non-ASCII names when there are
+  too many to draw.
+- Any chart type outside the eight fails, and the error lists the eight. In Rust
+  some of the others compile and fail later in `to_model`.
+- The compiler is stricter than Flint. An unknown column, a missing field, a cell
+  that is not a scalar, a row that is not an object and a member of the wrong type
+  are errors. Flint draws an empty chart for an unknown column.
+- A date and time without a zone is read as UTC. QuickJS used the zone of the
+  machine.
+- As in Rust, `title` and `subtitle` are empty, because Flint keeps them outside
+  the Chart.js configuration. The caller sets them.
+- Two names from Flint reach the reader, as in Rust: a sparse grouped bar chart
+  names its series `__lane0`, `__lane1` and so on, and a chart with a list of fields
+  on `x` or `y` has the value axis title `__flint_series_value`.
+
+Two Rust tests are dropped:
+
+- `flints_private_keys_go_before_the_conversion`: no Chart.js configuration exists
+  from which to remove keys.
+- `a_chart_that_never_finishes_is_stopped_at_the_deadline`: no script runs. The work
+  is bounded by the input.
+
+The ported test `flint compiles a stacked bar chart into a chart model` lost the
+checks of the bundle text, the five second limit and the removed `_transform` key.
+`a chart flint rejects reports what it said` lost the check of a module without an
+exported assembler.
