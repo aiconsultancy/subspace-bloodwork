@@ -1,0 +1,256 @@
+namespace search
+
+priv fn board_snapshot(service: Engine, name: str, refreshed_at: i64) -> BoardSnapshot needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let store = service.stores[service.position(name)?].clone()
+    let db = open_reader(store)?
+    defer bsqlite.Database.close(move db)
+    BoardSnapshot {
+        generation: selected(mut db)?.generation,
+        observed: observed(store.path)?,
+        earliest_expiry: refreshed_at + 86_400,
+        latest_refreshed: refreshed_at,
+    }
+}
+
+priv fn one_snapshot(name: str, snapshot: BoardSnapshot) -> std.BTreeMap<str, BoardSnapshot> {
+    let out: std.BTreeMap<str, BoardSnapshot> = std.BTreeMap.new()
+    out.insert(name.clone(), snapshot)
+    out
+}
+
+priv fn make_hit(scope: Scope, document: Document) -> Hit {
+    Hit { target: Target { scope: scope.clone(), id: document.id.clone() }, document: document.clone(), excerpt: "", score: 1.0 }
+}
+
+priv fn ids_of(hits: [Hit]) -> Vec<str> {
+    let ids: Vec<str> = []
+    for hit in hits {
+        ids.push(hit.target.id.clone())
+    }
+    ids
+}
+
+/// Nothing signals that a forked task waits on a lock, so give it time to get there, as the Rust
+/// tests do. A task that is late makes the assertion weaker, never a false failure.
+priv fn give_time_to_block(ms: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(ms)) }
+
+priv fn wait_locked(service: Engine, name: str) needs { std.sys.Clock } fails { Error } {
+    for _ in 0..400 {
+        if service.is_locked(name)? { return }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    fail .Deadline
+}
+
+test "revalidate without revisions returns sql validated hits and drops stale ones" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, Visibility.None, Reranker.None } {
+        let service = Engine.open("/store/search", "app", ["alpha", "beta"])?
+        defer Engine.close(move service)
+        let alpha = board("alpha")
+        let beta = board("beta")
+        for scope in [alpha.clone(), beta.clone()] {
+            enable_engine(service, scope)?
+        }
+        let kept_doc = item("a-1", "kept")
+        let stale_doc = item("a-2", "before update")
+        service.upsert(alpha, [kept_doc.clone(), stale_doc.clone()])?
+        let snapshots = one_snapshot("alpha", board_snapshot(service, "alpha", kept_doc.refreshed_at)?)
+        let updated = item("a-2", "after update")
+        updated.refreshed_at = stale_doc.refreshed_at
+        service.upsert(alpha, [updated])?
+        let hits: Vec<Hit> = [make_hit(alpha, kept_doc), make_hit(alpha, stale_doc)]
+
+        let validated = service.revalidate(hits.view_of(), snapshots, false)?
+        let only: Vec<str> = ["a-1"]
+        assert ids_of(validated.view_of()) == only
+
+        service.remove(alpha, ["a-2"])?
+        assert service.revalidate(hits.view_of(), snapshots, false)?.is_empty()
+    }
+}
+
+test "revalidate keeps sql validated hits when writer flag stays set" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, Visibility.None, Reranker.None } {
+        let service = Engine.open("/store/search", "app", ["alpha", "beta"])?
+        defer Engine.close(move service)
+        let alpha = board("alpha")
+        let beta = board("beta")
+        for scope in [alpha.clone(), beta.clone()] {
+            enable_engine(service, scope)?
+        }
+        let kept_doc = item("a-1", "survives active writer")
+        service.upsert(alpha, [kept_doc.clone()])?
+        let snapshots = one_snapshot("alpha", board_snapshot(service, "alpha", kept_doc.refreshed_at)?)
+        let _ = begin_write(service.stores[0].path)?
+
+        let validated = service.revalidate([make_hit(alpha, kept_doc)], snapshots, true)?
+        assert validated.len() == 1
+        assert validated[0].target.id == "a-1"
+    }
+}
+
+test "multi board revalidation drops board cleared while another board rechecks" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, Visibility.None, Reranker.None, std.tasks.PoolTasks } {
+        let service = Engine.open("/store/search", "app", ["alpha", "beta"])?
+        defer Engine.close(move service)
+        let alpha = board("alpha")
+        let beta = board("beta")
+        for scope in [alpha.clone(), beta.clone()] {
+            enable_engine(service, scope)?
+        }
+        let a_doc = item("a-1", "alpha item")
+        let b_doc = item("b-1", "beta item")
+        service.upsert(alpha, [a_doc.clone()])?
+        service.upsert(beta, [b_doc.clone()])?
+        let b_snap = board_snapshot(service, "beta", b_doc.refreshed_at)?
+        b_snap.observed = b_snap.observed.wrapping_sub(1)
+        let snapshots = one_snapshot("alpha", board_snapshot(service, "alpha", a_doc.refreshed_at)?)
+        snapshots.insert("beta", b_snap)
+        let hits: Vec<Hit> = [make_hit(alpha, a_doc), make_hit(beta, b_doc)]
+
+        service.locks[1].acquire(1)
+        let validated = scope {
+            let worker = fork { (try service.revalidate(hits.view_of(), snapshots, true)).ok() }
+            give_time_to_block(25)
+            let cleared = try service.clear("alpha")
+            service.locks[1].release(1)
+            assert cleared is .Ok
+            std.tasks.Task.join_ok(move worker)
+        }
+        let kept = validated ?? fail Error.Storage
+        let only: Vec<str> = ["b-1"]
+        assert ids_of(kept.view_of()) == only
+    }
+}
+
+test "sources and read recheck board visibility after store lock" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, Visibility.None, Reranker.None, std.tasks.PoolTasks } {
+        let service = Engine.open("/store/search", "app", ["alpha", "beta"])?
+        defer Engine.close(move service)
+        let alpha = board("alpha")
+        let beta = board("beta")
+        for scope in [alpha.clone(), beta.clone()] {
+            enable_engine(service, scope)?
+        }
+        service.upsert(alpha, [item("a-1", "hidden while blocked")])?
+        let target = Target { scope: alpha.clone(), id: "a-1" }
+
+        service.locks[0].acquire(1)
+        scope {
+            let sources = fork { (try service.sources()).ok() }
+            let read = fork { (try service.read(target)).ok() }
+            give_time_to_block(25)
+            let changed = try service.set_active_boards(["beta"])
+            service.locks[0].release(1)
+            assert changed is .Ok
+            let listed = std.tasks.Task.join_ok(move sources)
+            let found = std.tasks.Task.join_ok(move read)
+            let statuses = listed ?? fail Error.Storage
+            assert statuses.view_of().all { source => source.board != "alpha" }
+            let document = found ?? fail Error.Storage
+            assert document is .None
+        }
+    }
+}
+
+test "metadata write advances revision and related locks boards atomically" {
+    let done = std.sync.Atomic.new(false)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, Visibility.None, Reranker.None, std.tasks.PoolTasks, ReferenceKinds.Live } {
+        let service = Engine.open("/store/search", "app", ["alpha", "beta"])?
+        defer Engine.close(move service)
+        let alpha = board("alpha")
+        let beta = board("beta")
+        for scope in [alpha.clone(), beta.clone()] {
+            enable_engine(service, scope)?
+        }
+        service.upsert(alpha, [item("a-1", "alpha item")])?
+        let reference = ReferenceIdentity.repository("acme/app")?
+        let before = observed(service.stores[0].path)?
+        let meta = IndexMetadata { references: [Reference { identity: reference.clone(), relation_type: "touches" }] }
+        service.index_metadata(alpha, [("a-1", meta)])?
+        assert before != observed(service.stores[0].path)?
+
+        let query = RelatedQuery { limit: 10 }
+        service.locks[1].acquire(1)
+        scope {
+            let related = fork { (try service.related(reference, query)).ok() }
+            let waited = try wait_locked(service, "alpha")
+            let write = fork {
+                let written = try service.index_metadata(alpha, [("a-1", IndexMetadata {})])
+                done.store(true, .SeqCst)
+                written.is_ok()
+            }
+            give_time_to_block(40)
+            let blocked = !done.load(.SeqCst)
+            service.locks[1].release(1)
+            assert waited is .Ok
+            assert blocked
+            let found = std.tasks.Task.join_ok(move related)
+            assert std.tasks.Task.join_ok(move write)
+            let items = found ?? fail Error.Storage
+            assert items.len() == 1
+        }
+        assert service.related(reference, query)?.is_empty()
+    }
+}
+
+/// Whether another connection's exclusive transaction is refused, which shows that a reader
+/// holds alpha.
+priv fn alpha_is_read(store: Store) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let db = open_writer(store)?
+    defer bsqlite.Database.close(move db)
+    db.set_busy_timeout(std.time.millis(0))
+    (try script(mut db, "BEGIN EXCLUSIVE; UPDATE authority SET epoch=epoch; COMMIT")) is .Err
+}
+
+priv fn wait_alpha_read(store: Store) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    for _ in 0..900 {
+        if alpha_is_read(store)? { return }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    fail .Deadline
+}
+
+test "independent service cannot clear alpha while revalidation waits on beta" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, Visibility.None, Reranker.None, std.tasks.PoolTasks } {
+        let service = Engine.open("/store/search", "app", ["alpha", "beta"])?
+        defer Engine.close(move service)
+        let alpha = board("alpha")
+        let beta = board("beta")
+        for scope in [alpha.clone(), beta.clone()] {
+            enable_engine(service, scope)?
+        }
+        let other = Engine.open("/store/search", "app", ["alpha", "beta"])?
+        defer Engine.close(move other)
+        let a_doc = item("a-1", "shared term")
+        let b_doc = item("b-1", "shared term")
+        service.upsert(alpha, [a_doc.clone()])?
+        service.upsert(beta, [b_doc.clone()])?
+        let snapshots = one_snapshot("alpha", board_snapshot(service, "alpha", a_doc.refreshed_at)?)
+        snapshots.insert("beta", board_snapshot(service, "beta", b_doc.refreshed_at)?)
+        let hits: Vec<Hit> = [make_hit(alpha, a_doc), make_hit(beta, b_doc)]
+        let done = std.sync.Atomic.new(false)
+
+        scope {
+            let beta_writer = open_writer(other.stores[1])?
+            let held = try script(mut beta_writer, "BEGIN EXCLUSIVE")
+            let revalidation = fork { (try service.revalidate(hits.view_of(), snapshots, false)).ok() }
+            let waited = try wait_alpha_read(other.stores[0])
+            let clearing = fork {
+                let cleared = try other.clear("alpha")
+                done.store(true, .SeqCst)
+                cleared.is_ok()
+            }
+            let locked = try wait_locked(other, "alpha")
+            give_time_to_block(60)
+            let blocked = !done.load(.SeqCst)
+            bsqlite.Database.close(move beta_writer)
+            assert held is .Ok && waited is .Ok && locked is .Ok
+            assert blocked
+            let found = std.tasks.Task.join_ok(move revalidation)
+            assert std.tasks.Task.join_ok(move clearing)
+            let kept = found ?? fail Error.Storage
+            assert kept.len() == 2
+        }
+    }
+}

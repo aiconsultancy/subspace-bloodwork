@@ -1,0 +1,52 @@
+/// The database format and its creation.
+namespace search
+
+/// `PRAGMA user_version` of the current format. The format is new: it shares no file with the
+/// Rust store.
+priv const SCHEMA_VERSION: i64 = 1
+
+priv const SCHEMA: str = r#"
+CREATE TABLE settings(id INTEGER PRIMARY KEY CHECK(id=1), policy TEXT NOT NULL, active TEXT, generation INTEGER NOT NULL, chosen INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE authority(id INTEGER PRIMARY KEY CHECK(id=1), epoch INTEGER NOT NULL, sequence INTEGER NOT NULL);
+INSERT INTO authority VALUES(1,0,0);
+CREATE TABLE document_versions(scope TEXT NOT NULL,id TEXT NOT NULL,revision INTEGER NOT NULL,PRIMARY KEY(scope,id));
+CREATE TABLE documents(rowid INTEGER PRIMARY KEY, scope TEXT NOT NULL, id TEXT NOT NULL, refreshed INTEGER NOT NULL, json TEXT NOT NULL, kind TEXT NOT NULL, account TEXT NOT NULL, project TEXT, parent_id TEXT, refreshed_at INTEGER NOT NULL, tokens INTEGER NOT NULL, UNIQUE(scope,id));
+CREATE INDEX documents_expiry ON documents(refreshed);
+CREATE INDEX documents_scope_expiry ON documents(scope,refreshed);
+CREATE INDEX documents_kind ON documents(kind);
+CREATE INDEX documents_account ON documents(account);
+CREATE INDEX documents_project ON documents(project);
+CREATE INDEX documents_parent ON documents(parent_id);
+CREATE INDEX documents_refreshed_at ON documents(refreshed_at);
+CREATE TABLE terms(term TEXT NOT NULL, document INTEGER NOT NULL, title INTEGER NOT NULL, body INTEGER NOT NULL, metadata INTEGER NOT NULL, PRIMARY KEY(term,document)) WITHOUT ROWID;
+CREATE INDEX terms_document ON terms(document);
+CREATE TABLE totals(id INTEGER PRIMARY KEY CHECK(id=1), documents INTEGER NOT NULL, tokens INTEGER NOT NULL);
+INSERT INTO totals VALUES(1,0,0);
+CREATE TABLE "references"(scope TEXT NOT NULL,document_id TEXT NOT NULL,identity TEXT NOT NULL,relation_type TEXT NOT NULL,exact INTEGER NOT NULL,evidence TEXT,confidence REAL,PRIMARY KEY(scope,document_id,identity,relation_type));
+CREATE INDEX references_identity ON "references"(identity);
+CREATE INDEX references_scope_identity ON "references"(scope,identity);
+CREATE TRIGGER delete_document AFTER DELETE ON documents BEGIN
+    DELETE FROM terms WHERE document=old.rowid;
+    UPDATE totals SET documents=documents-1, tokens=tokens-old.tokens;
+    DELETE FROM document_versions WHERE scope=old.scope AND id=old.id;
+    DELETE FROM "references" WHERE scope=old.scope AND document_id=old.id;
+END;
+"#
+
+/// Creates the schema of a new file, and refuses a file of a newer format without changing it.
+priv fn initialize(store: Store) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let db = open_writer(store)?
+    defer bsqlite.Database.close(move db)
+    if scalar(mut db, "PRAGMA user_version")? > SCHEMA_VERSION { fail .NewerSchema }
+    script(mut db, "BEGIN IMMEDIATE")?
+    // Read again under the write lock: another process may have created the schema first.
+    let version = scalar(mut db, "PRAGMA user_version")?
+    if version > SCHEMA_VERSION { fail .NewerSchema }
+    if version < SCHEMA_VERSION {
+        script(mut db, SCHEMA)?
+        script(mut db, "PRAGMA user_version=1")?
+    }
+    let _ = execute(mut db, "INSERT OR IGNORE INTO settings(id,policy,active,generation) VALUES(1,?1,NULL,0)",
+        [text_value(std.json.encode(Policy {}))])?
+    script(mut db, "COMMIT")?
+}

@@ -1,0 +1,83 @@
+/// Policies, clearing, expiry and eviction.
+///
+/// `clear` and disabling a policy rewrite the file with `VACUUM`, so that deleted content does
+/// not stay in free pages.
+namespace search
+
+/// Applies a board's default `policy` until the person chose one. True when it changed the policy.
+priv fn apply_default(store: Store, policy: Policy) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    if unchanged_by_default(store, policy)? { return false }
+    write_policy(store, policy, false)?
+    true
+}
+
+priv fn unchanged_by_default(store: Store, policy: Policy) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let db = open_reader(store)?
+    defer bsqlite.Database.close(move db)
+    scalar(mut db, "SELECT chosen FROM settings WHERE id=1")? != 0 || read_policy(mut db)? == policy
+}
+
+priv fn write_policy(store: Store, policy: Policy, chosen: bool) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let db = open_writer(store)?
+    defer bsqlite.Database.close(move db)
+    script(mut db, "BEGIN IMMEDIATE")?
+    if policy.enabled {
+        let _ = reserve(mut db, store.path, policy)?
+    }
+    let token = begin_write(store.path)?
+    defer finish_write(store.path, token)
+    if !policy.enabled {
+        erase(mut db)?
+    }
+    let _ = execute(mut db, "UPDATE settings SET policy=?1,chosen=MAX(chosen,?2)",
+        [text_value(std.json.encode(policy)), bsqlite.OwnedVal.bool(chosen)])?
+    script(mut db, "COMMIT")?
+    if !policy.enabled {
+        script(mut db, "VACUUM")?
+    }
+}
+
+priv fn erase(mut db: bsqlite.Database) needs { std.sys.Fs } fails { Error } {
+    script(mut db, "DELETE FROM documents")?
+    script(mut db, "UPDATE settings SET active=NULL,generation=generation+1")?
+    script(mut db, "UPDATE authority SET epoch=epoch+1")?
+}
+
+priv fn clear_store(store: Store) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let db = open_writer(store)?
+    defer bsqlite.Database.close(move db)
+    script(mut db, "BEGIN IMMEDIATE")?
+    let token = begin_write(store.path)?
+    defer finish_write(store.path, token)
+    erase(mut db)?
+    script(mut db, "COMMIT")?
+    script(mut db, "VACUUM")?
+}
+
+priv fn sweep_store(store: Store) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let db = open_writer(store)?
+    defer bsqlite.Database.close(move db)
+    script(mut db, "BEGIN IMMEDIATE")?
+    let token = begin_write(store.path)?
+    defer finish_write(store.path, token)
+    let policy = read_policy(mut db)?
+    let _ = execute(mut db,
+        "DELETE FROM documents WHERE rowid IN (SELECT rowid FROM documents WHERE refreshed<?1 LIMIT 1000)",
+        [int_value(cutoff(policy))])?
+    script(mut db, "COMMIT")?
+    if scalar(mut db, "PRAGMA freelist_count")? > 0 {
+        script(mut db, "VACUUM")?
+    }
+}
+
+/// Deletes the `count` oldest documents that the batch does not write.
+priv fn evict_oldest(mut db: bsqlite.Database, count: u64, key: str, documents: [Document]) needs { std.sys.Fs } fails { Error } {
+    if count == 0 { return }
+    let ids: Vec<str> = []
+    for document in documents {
+        ids.push(document.id.clone())
+    }
+    let _ = execute(mut db,
+        "DELETE FROM documents WHERE rowid IN (SELECT rowid FROM documents WHERE NOT (scope=?2 AND id IN (SELECT value FROM json_each(?3))) ORDER BY refreshed,rowid LIMIT ?1)",
+        [count_value(count), text_value(key), text_value(std.json.encode(ids))])?
+}

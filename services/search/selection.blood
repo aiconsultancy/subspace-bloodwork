@@ -1,0 +1,61 @@
+/// Which account a board's store serves: a durable compare-and-set activation.
+namespace search
+
+/// An activation prepared on a background worker.
+pub struct Activation {
+    priv scope: Scope
+    priv path: str
+    priv epoch: i64
+}
+
+/// Captured on a background worker before an asynchronous identity read.
+pub struct ActivationTicket {
+    priv path: str
+    priv epoch: i64
+}
+
+priv fn epoch_of(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs } fails { Error } {
+    scalar(mut db, "SELECT epoch FROM authority")?
+}
+
+/// A new epoch. A transition also detaches the old account.
+priv fn begin_selection(store: Store, transition: bool) -> ActivationTicket needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let db = open_writer(store)?
+    defer bsqlite.Database.close(move db)
+    script(mut db, "BEGIN IMMEDIATE")?
+    let token: Option<u64> = if transition { .Some(begin_write(store.path)?) } else { .None }
+    defer finish_marked(store.path, token)
+    script(mut db, "UPDATE authority SET epoch=epoch+1")?
+    if transition {
+        script(mut db, "UPDATE settings SET active=NULL,generation=generation+1")?
+    }
+    let epoch = epoch_of(mut db)?
+    script(mut db, "COMMIT")?
+    ActivationTicket { path: store.path.clone(), epoch }
+}
+
+priv fn finish_marked(database: str, token: Option<u64>) needs { std.sys.Fs } {
+    if token is .Some(value) { finish_write(database, value) }
+}
+
+priv fn prepare_selection(store: Store, ticket: ActivationTicket, scope: Scope) -> Activation needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let db = open_reader(store)?
+    defer bsqlite.Database.close(move db)
+    if ticket.path != store.path || ticket.epoch != epoch_of(mut db)? { fail .ObservationCancelled }
+    Activation { scope: scope.clone(), path: ticket.path.clone(), epoch: ticket.epoch }
+}
+
+priv fn activate_selection(store: Store, activation: Activation) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    if activation.path != store.path { fail .ForeignActivation }
+    let db = open_writer(store)?
+    defer bsqlite.Database.close(move db)
+    script(mut db, "BEGIN IMMEDIATE")?
+    let key = scope_key(activation.scope)
+    let changed_scope = selected(mut db)?.active != .Some(key.clone())
+    let token: Option<u64> = if changed_scope { .Some(begin_write(store.path)?) } else { .None }
+    defer finish_marked(store.path, token)
+    let changed = execute(mut db, "UPDATE authority SET epoch=epoch+1 WHERE epoch=?1", [int_value(activation.epoch)])?
+    if changed == 0 { fail .ActivationCancelled }
+    let _ = execute(mut db, "UPDATE settings SET active=?1,generation=generation+1 WHERE active IS NOT ?1", [text_value(key)])?
+    script(mut db, "COMMIT")?
+}

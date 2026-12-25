@@ -1,0 +1,99 @@
+/// The closed failures of the local search store. No variant carries a path or content.
+namespace search
+
+/// Why a search call failed. `"$e"` is the message.
+@derive(Copy, Eq)
+pub enum Error {
+    /// A file or database operation failed.
+    Storage
+    /// The database could not grow. It prints as `Storage`.
+    Full
+    /// The time budget of a call ran out. It prints as `Storage`.
+    Deadline
+    InvalidReference
+    IncompleteReference
+    InvalidReferenceKind
+    TooManyBoards
+    InvalidName
+    UnknownBoard
+    InvalidScope
+    TargetTooLarge
+    PolicyOutOfBounds
+    Inactive
+    WriteCancelled
+    EvictionLimit
+    Quota
+    BatchLimit
+    DocumentBounds
+    RemovalLimit
+    RemovalCancelled
+    PrefetchChanged
+    ObservationCancelled
+    ForeignActivation
+    ActivationCancelled
+    NewerSchema
+    SymlinkStorage
+    NotRegularFile
+    InvalidRevision
+    CursorBounds
+    PageBounds
+    FilterlessRemoval
+    QueryBounds
+    TooManyTerms
+    InvalidFilter
+    MetadataBounds
+    NotRetained
+    RulesChanged
+    RelatedBounds
+    ScopeUnavailable
+    RerankerUnavailable
+    RerankerInstall
+}
+
+impl std.Show for Error {
+    fn show(e: Self, mut out: str) { out.push(e.message()) }
+}
+
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .Storage | .Full | .Deadline => "Local search storage operation failed"
+        .InvalidReference => "Invalid reference identity"
+        .IncompleteReference => "Reference identity is incomplete or exceeds its bounds"
+        .InvalidReferenceKind => "Invalid reference kind"
+        .TooManyBoards => "Too many search boards"
+        .InvalidName => "Invalid search application or board identifier"
+        .UnknownBoard => "Board does not participate in search"
+        .InvalidScope => "Invalid search scope"
+        .TargetTooLarge => "Search target exceeds size limit"
+        .PolicyOutOfBounds => "Search policy is outside supported bounds"
+        .Inactive => "Search scope is inactive or caching is disabled"
+        .WriteCancelled => "Search write was cancelled"
+        .EvictionLimit => "Search quota cannot admit this batch within the eviction limit"
+        .Quota => "Search quota cannot admit this write; clear cache or increase quota"
+        .BatchLimit => "Search write exceeds batch limit"
+        .DocumentBounds => "Search document exceeds supported bounds"
+        .RemovalLimit => "Search removal exceeds batch limit"
+        .RemovalCancelled => "Search removal was cancelled"
+        .PrefetchChanged => "Search prefetch generation changed"
+        .ObservationCancelled => "Search identity observation was cancelled"
+        .ForeignActivation => "Search activation belongs to another store"
+        .ActivationCancelled => "Search activation was cancelled"
+        .NewerSchema => "Search database uses a newer schema"
+        .SymlinkStorage => "Search storage cannot be a symbolic link"
+        .NotRegularFile => "Search database must be a regular private file"
+        .InvalidRevision => "Invalid search revision file"
+        .CursorBounds => "Search record cursor exceeds its bounds"
+        .PageBounds => "Search record page exceeds its bounds"
+        .FilterlessRemoval => "Search removal needs a filter"
+        .QueryBounds => "Search query exceeds supported bounds"
+        .TooManyTerms => "Search query contains too many terms"
+        .InvalidFilter => "Search filter is invalid or exceeds its bounds"
+        .MetadataBounds => "Search index metadata exceeds its bounds"
+        .NotRetained => "Search document is not retained in the active scope"
+        .RulesChanged => "Search visibility rules changed during related-items lookup; retry"
+        .RelatedBounds => "Related-items query exceeds its bounds"
+        .ScopeUnavailable => "Search scope is unavailable"
+        .RerankerUnavailable => "Local reranker is unavailable"
+        .RerankerInstall => "Local reranker installation failed"
+    }
+}

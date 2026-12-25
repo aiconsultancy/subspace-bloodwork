@@ -1,0 +1,217 @@
+/// One board's database file and the calls on an open connection.
+namespace search
+
+/// One board's database. A call opens its own connection, so that a deleted or replaced file and
+/// another process are seen at once.
+priv struct Store {
+    board: str
+    path: str
+    key: std.crypto.SipKey
+}
+
+priv const BUSY_MS: u64 = 2000
+
+/// A point on the monotonic clock after which a call gives up.
+@derive(Copy)
+pub struct Deadline {
+    at: u64
+}
+
+priv fn deadline_after(ns: u64) -> Deadline needs { std.sys.Clock } {
+    Deadline { at: std.sys.Clock.now() + ns }
+}
+
+priv fn no_deadline() -> Deadline { Deadline { at: std.u64.MAX } }
+
+pub fn Deadline.check(d: Deadline) needs { std.sys.Clock } fails { Error } {
+    if std.sys.Clock.now() >= d.at { fail .Deadline }
+}
+
+priv fn engine_error(e: bsqlite.Error) -> Error {
+    if e is .Full { .Full } else { .Storage }
+}
+
+/// Whether a failed open is worth another try: another connection holds the file.
+priv fn retry_open(e: bsqlite.Error, since: u64) -> bool needs { std.sys.Clock } {
+    if !(e is .Busy) || std.sys.Clock.now() - since >= BUSY_MS * 1_000_000 {
+        return false
+    }
+    std.sys.Clock.sleep(std.time.millis(2))
+    true
+}
+
+// greybeard: the trusted open skips the full check of B-trees and free pages, which reads the
+// whole file on every call. The file is private and written only by this package.
+priv fn open_writer(store: Store) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let since = std.sys.Clock.now()
+    loop {
+        match try bsqlite.Database.open_rw_trusted_with_key(store.path, store.key) {
+            .Ok(db) => {
+                db.set_busy_timeout(std.time.millis(BUSY_MS.to_i64()))
+                return move db
+            }
+            .Err(e) => {
+                if !retry_open(e, since) { fail engine_error(e) }
+            }
+        }
+    }
+}
+
+priv fn open_reader(store: Store) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let since = std.sys.Clock.now()
+    loop {
+        match try bsqlite.Database.open_with_key(store.path, store.key) {
+            .Ok(db) => {
+                db.set_busy_timeout(std.time.millis(BUSY_MS.to_i64()))
+                return move db
+            }
+            .Err(e) => {
+                if !retry_open(e, since) { fail engine_error(e) }
+            }
+        }
+    }
+}
+
+priv fn script(mut db: bsqlite.Database, sql: str) needs { std.sys.Fs } fails { Error } {
+    match try db.exec(sql) {
+        .Ok(_) => ()
+        .Err(e) => fail engine_error(e)
+    }
+}
+
+/// Runs one statement with bound values and answers the rows it changed.
+priv fn execute(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) -> i64 needs { std.sys.Fs } fails { Error } {
+    match try db.exec_params(sql, params) {
+        .Ok(changed) => changed
+        .Err(e) => fail engine_error(e)
+    }
+}
+
+priv fn select(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) -> bsqlite.RowSet needs { std.sys.Fs } fails { Error } {
+    match try db.query_params(sql, params) {
+        .Ok(rows) => move rows
+        .Err(e) => fail engine_error(e)
+    }
+}
+
+priv fn text_value(s: str) -> bsqlite.OwnedVal { bsqlite.OwnedVal.text(s) }
+
+priv fn int_value(v: i64) -> bsqlite.OwnedVal { bsqlite.OwnedVal.Int(v) }
+
+priv fn optional_text(s: Option<str>) -> bsqlite.OwnedVal {
+    if s is .Some(value) { bsqlite.OwnedVal.text(value) } else { bsqlite.OwnedVal.Null }
+}
+
+priv fn count_value(v: u64) -> bsqlite.OwnedVal { bsqlite.OwnedVal.Int(std.num.min(v, std.i64.MAX.to_u64()).to_i64()) }
+
+priv fn int_at(rows: bsqlite.RowSet, row: u64, column: u64) -> i64 fails { Error } {
+    let cell = rows.cell(row, column) ?? fail .Storage
+    cell.as_i64() ?? fail .Storage
+}
+
+priv fn text_at(rows: bsqlite.RowSet, row: u64, column: u64) -> str fails { Error } {
+    let cell = rows.cell(row, column) ?? fail .Storage
+    cell.as_str() ?? fail .Storage
+}
+
+priv fn optional_text_at(rows: bsqlite.RowSet, row: u64, column: u64) -> Option<str> fails { Error } {
+    let cell = rows.cell(row, column) ?? fail .Storage
+    cell.as_str()
+}
+
+/// The first column of the first row.
+priv fn scalar(mut db: bsqlite.Database, sql: str) -> i64 needs { std.sys.Fs } fails { Error } {
+    let rows = select(mut db, sql, [])?
+    int_at(rows, 0, 0)?
+}
+
+priv fn decode_document(json: str) -> Document fails { Error } {
+    match try std.json.decode<Document>(json) {
+        .Ok(document) => move document
+        .Err(_) => fail .Storage
+    }
+}
+
+priv fn read_policy(mut db: bsqlite.Database) -> Policy needs { std.sys.Fs } fails { Error } {
+    let rows = select(mut db, "SELECT policy FROM settings WHERE id=1", [])?
+    match try std.json.decode<Policy>(text_at(rows, 0, 0)?) {
+        .Ok(policy) => policy
+        .Err(_) => fail .Storage
+    }
+}
+
+/// The active scope key, if any, and the generation that fences writes.
+priv struct Selected {
+    active: Option<str>
+    generation: i64
+}
+
+priv fn selected(mut db: bsqlite.Database) -> Selected needs { std.sys.Fs } fails { Error } {
+    let rows = select(mut db, "SELECT active,generation FROM settings WHERE id=1", [])?
+    Selected { active: optional_text_at(rows, 0, 0)?, generation: int_at(rows, 0, 1)? }
+}
+
+priv fn scope_key(scope: Scope) -> str { std.json.encode(scope.clone()) }
+
+priv fn decode_scope(key: str) -> Scope fails { Error } {
+    match try std.json.decode<Scope>(key) {
+        .Ok(scope) => move scope
+        .Err(_) => fail .Storage
+    }
+}
+
+priv fn eligible(mut db: bsqlite.Database, scope: Scope) -> Option<Policy> needs { std.sys.Fs } fails { Error } {
+    let policy = read_policy(mut db)?
+    let current = selected(mut db)?
+    if policy.enabled && current.active == .Some(scope_key(scope)) { .Some(policy) } else { .None }
+}
+
+priv fn require_eligible(mut db: bsqlite.Database, scope: Scope) -> Policy needs { std.sys.Fs } fails { Error } {
+    eligible(mut db, scope)? ?? fail .Inactive
+}
+
+priv fn now_seconds() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
+
+priv fn retention_seconds(policy: Policy) -> i64 { policy.retention_days.to_i64() * SECONDS_PER_DAY }
+
+priv fn cutoff(policy: Policy) -> i64 needs { std.sys.Clock } { now_seconds() - retention_seconds(policy) }
+
+priv fn read_document(mut db: bsqlite.Database, scope: Scope, id: str) -> Option<Document> needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let .Some(policy) = eligible(mut db, scope)? else { return .None }
+    let rows = select(mut db,
+        "SELECT json FROM documents WHERE scope=?1 AND id=?2 AND refreshed>=?3 AND refreshed<=?4",
+        [text_value(scope_key(scope)), text_value(id), int_value(cutoff(policy)), int_value(now_seconds())])?
+    if rows.is_empty() { return .None }
+    .Some(decode_document(text_at(rows, 0, 0)?)?)
+}
+
+/// The retained documents among `ids`, by id.
+priv fn read_batch(mut db: bsqlite.Database, scope: Scope, ids: Vec<str>) -> std.BTreeMap<str, Document> needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let found: std.BTreeMap<str, Document> = std.BTreeMap.new()
+    if ids.is_empty() { return found }
+    let .Some(policy) = eligible(mut db, scope)? else { return found }
+    let rows = select(mut db,
+        "SELECT id, json FROM documents WHERE scope=?1 AND refreshed>=?2 AND refreshed<=?3 AND id IN (SELECT value FROM json_each(?4))",
+        [text_value(scope_key(scope)), int_value(cutoff(policy)), int_value(now_seconds()), text_value(std.json.encode(ids))])?
+    for row in 0..rows.len() {
+        found.insert(text_at(rows, row, 0)?, decode_document(text_at(rows, row, 1)?)?)
+    }
+    found
+}
+
+/// The pages of the file and the size of one.
+@derive(Copy)
+priv struct Pages {
+    count: u64
+    size: u64
+}
+
+priv fn pages(mut db: bsqlite.Database) -> Pages needs { std.sys.Fs } fails { Error } {
+    Pages { count: scalar(mut db, "PRAGMA page_count")?.to_u64(), size: scalar(mut db, "PRAGMA page_size")?.to_u64() }
+}
+
+/// The larger of the files on disk and the pages of the database.
+priv fn usage(mut db: bsqlite.Database, path: str) -> u64 needs { std.sys.Fs } fails { Error } {
+    let pages = pages(mut db)?
+    std.num.max(file_usage(path)?, pages.count * pages.size)
+}

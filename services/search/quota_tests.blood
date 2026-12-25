@@ -1,0 +1,141 @@
+namespace search
+
+priv const WINDOWS_ALLOCATION_UNIT: u64 = 65_536
+
+priv fn set_quota(max_bytes: u64) needs { Index } fails { Error } {
+    Index.set_policy("irc", Policy { enabled: true, max_bytes })?
+}
+
+test "minimum and default quotas admit a fresh windows store write" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, Visibility.None, Reranker.None } {
+        let scope = test_scope()
+        let service = open_test(["irc"])?
+        defer Engine.close(move service)
+        let fresh = {
+            let db = open_reader(service.stores[0])?
+            defer bsqlite.Database.close(move db)
+            pages(mut db)?
+        }
+        let database_bytes = fresh.count * fresh.size
+        let windows_bytes = (database_bytes + WINDOWS_ALLOCATION_UNIT - 1) / WINDOWS_ALLOCATION_UNIT * WINDOWS_ALLOCATION_UNIT
+        let required_quota = windows_bytes * 3 + WINDOWS_ALLOCATION_UNIT
+        assert fresh.size == 4096
+        assert windows_bytes == 131_072
+        assert MIN_MAX_BYTES == required_quota
+        assert (Policy {}).max_bytes >= required_quota
+
+        assert (try service.set_policy("irc", Policy { max_bytes: MIN_MAX_BYTES - 1 })) is .Err(.PolicyOutOfBounds)
+        service.set_policy("irc", Policy { enabled: true, max_bytes: MIN_MAX_BYTES })?
+        service.activate(scope)?
+        service.upsert(scope, [test_document("minimum", "fresh write")])?
+        assert hit_count(service, "fresh")? == 1
+
+        service.set_policy("irc", enabled_policy())?
+        service.activate(scope)?
+        service.upsert(scope, [test_document("default", "default write")])?
+        assert hit_count(service, "default")? == 1
+    }
+}
+
+test "full store evicts oldest and admits new content" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, Visibility.None, Reranker.None } {
+        provide { Index.Live("/store/search", "app", ["irc"]) } {
+            let quota: u64 = 1_048_576
+            let scope = test_scope()
+            enable(scope)?
+            set_quota(quota)?
+            let body = "retained searchable ".repeat(800)
+            for index in 0..30 {
+                let value = test_document("$index", body)
+                value.refreshed_at -= 100 - index.to_i64()
+                Index.upsert(scope, [value])?
+            }
+            let hits = Index.search(test_query("retained"))?.hits.clone()
+            assert hits.view_of().any { hit => hit.document.id == "29" }
+            assert !(hits.view_of().any { hit => hit.document.id == "0" })
+            assert Index.sources()?[0].bytes <= quota
+        }
+    }
+}
+
+test "allocated overhead counts once towards the write quota" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, Visibility.None, Reranker.None } {
+        provide { Index.Live("/store/search", "app", ["irc"]) } {
+            let quota: u64 = 640 * 1024
+            let scope = test_scope()
+            enable(scope)?
+            set_quota(quota)?
+            // In DELETE journal mode this sidecar is left alone. It supplies extra size.
+            let sidecar = "/store/search/617070/697263.search.sqlite-shm"
+            std.sys.Fs.write(sidecar, Vec.filled(128 * 1024, 0))?
+            Index.upsert(scope, [test_document("within-budget", "admitted content")])?
+            assert search_count("admitted")? == 1
+            assert Index.sources()?[0].bytes <= quota
+            std.sys.Fs.write(sidecar, Vec.filled(768 * 1024, 0))?
+            assert (try Index.upsert(scope, [test_document("over-budget", "rejected content")])) is .Err(.Quota)
+            assert search_count("admitted")? == 1
+            assert search_count("rejected")? == 0
+        }
+    }
+}
+
+test "index growth hits page limit and rolls back content and fts together" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, Visibility.None, Reranker.None } {
+        provide { Index.Live("/store/search", "app", ["irc"]) } {
+            let scope = test_scope()
+            enable(scope)?
+            let quota: u64 = 500_000
+            set_quota(quota)?
+            let body = ""
+            for index in 0..8000 {
+                body.push("word$index ")
+            }
+            assert body.len() < 128 * 1024
+            assert (try Index.upsert(scope, [test_document("oversize-index", body)])) is .Err(.EvictionLimit)
+            assert Index.sources()?[0].records == 0
+            assert Index.sources()?[0].bytes <= quota
+            assert search_count("word1")? == 0
+            Index.upsert(scope, [test_document("small", "recovered")])?
+            assert search_count("recovered")? == 1
+            assert (try Index.upsert(scope, [test_document("still-too-large", body)])) is .Err
+            // Failed quota retries must roll back eviction with the write.
+            assert search_count("recovered")? == 1
+        }
+    }
+}
+
+// Modes need a real file system.
+test "database and app directory are private" {
+    provide { std.sys.Host, Visibility.None, Reranker.None } {
+        let root = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move root)
+        let service = Engine.open(root.join("search")?, "app", ["irc"])?
+        defer Engine.close(move service)
+        let directory = root.join("search/617070")?
+        assert std.sys.Fs.stat(directory)?.mode.to_u32() % 512 == 448
+        let file = root.join("search/617070/697263.search.sqlite")?
+        assert std.sys.Fs.stat(file)?.mode.to_u32() % 512 == 384
+    }
+}
+
+test "a symbolic link in place of the storage is refused" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, Visibility.None, Reranker.None } {
+        std.sys.Fs.make_dir_all("/store/elsewhere")?
+        std.sys.Fs.symlink("/store/elsewhere", "/store/search")?
+        assert open_refusal() == .Some(.SymlinkStorage)
+        std.sys.Fs.remove("/store/search")?
+        std.sys.Fs.make_dir_all("/store/search/617070")?
+        std.sys.Fs.symlink("/store/elsewhere/file", "/store/search/617070/697263.search.sqlite")?
+        assert open_refusal() == .Some(.NotRegularFile)
+    }
+}
+
+priv fn open_refusal() -> Option<Error> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    match try open_test(["irc"]) {
+        .Ok(engine) => {
+            Engine.close(move engine)
+            .None
+        }
+        .Err(error) => .Some(error)
+    }
+}

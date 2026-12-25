@@ -1,0 +1,70 @@
+namespace search
+
+test "another instance clear cancels queued activation" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, Visibility.None, Reranker.None } {
+        let scope = test_scope()
+        let service = open_test(["irc"])?
+        defer Engine.close(move service)
+        enable_engine(service, scope)?
+        let ticket = service.prepare_activation(scope)?
+        let other = open_test(["irc"])?
+        defer Engine.close(move other)
+        other.clear("irc")?
+        assert (try service.activate_prepared(ticket)) is .Err
+        assert hit_count(other, "hello")? == 0
+    }
+}
+
+test "same second older fetch cannot overwrite newer response" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, Visibility.None, Reranker.None } {
+        let scope = test_scope()
+        let service = open_test(["irc"])?
+        defer Engine.close(move service)
+        enable_engine(service, scope)?
+        let older = service.lease(scope)?
+        let other = open_test(["irc"])?
+        defer Engine.close(move other)
+        let newer = other.lease(scope)?
+        let newest = test_document("same", "newer")
+        let obsolete = Document { body: "older", ..newest.clone() }
+        other.upsert_leased(newer, [newest.clone()])?
+        service.upsert_leased(older, [obsolete])?
+        assert hit_count(service, "newer")? == 1
+        let latest = service.lease(scope)?
+        service.upsert_leased(latest, [Document { body: "latest", ..newest.clone() }])?
+        assert hit_count(service, "latest")? == 1
+        service.remove_leased(older, ["same"])?
+        assert hit_count(service, "latest")? == 1
+    }
+}
+
+test "current selection is shared between independent instances" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, Visibility.None, Reranker.None } {
+        let scope = test_scope()
+        let service = open_test(["irc"])?
+        defer Engine.close(move service)
+        enable_engine(service, scope)?
+        service.upsert(scope, [test_document("old", "hello")])?
+        let other = open_test(["irc"])?
+        defer Engine.close(move other)
+        service.activate(Scope { account: "new-account", ..scope.clone() })?
+        assert hit_count(other, "hello")? == 0
+    }
+}
+
+test "explicit transition blocks other instance but routine lookup failure preserves offline" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, Visibility.None, Reranker.None } {
+        let scope = test_scope()
+        let service = open_test(["irc"])?
+        defer Engine.close(move service)
+        enable_engine(service, scope)?
+        service.upsert(scope, [test_document("old", "hello")])?
+        let other = open_test(["irc"])?
+        defer Engine.close(move other)
+        let _ = service.begin_activation("irc")?
+        assert hit_count(other, "hello")? == 1
+        let _ = service.begin_transition("irc")?
+        assert hit_count(other, "hello")? == 0
+        assert other.read(Target { scope: scope.clone(), id: "old" })? is .None
+    }
+}

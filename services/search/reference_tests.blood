@@ -1,0 +1,43 @@
+namespace search
+
+test "registered kind is stored and matched while others stay refused" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, Visibility.None, Reranker.None } {
+        provide { ReferenceKinds.Live } {
+            provide { Index.Live("/store/search", "app", ["irc"]) } {
+                assert (try ReferenceIdentity.parse("example-ref:42")) is .Err(.InvalidReference)
+                assert (try ReferenceKinds.register("Example Ref")) is .Err(.InvalidReferenceKind)
+                ReferenceKinds.register("example-ref")?
+                ReferenceKinds.register("example-ref")?
+                let identity = ReferenceIdentity.from_kind("example-ref", [" 42 "])?
+                assert identity.as_str() == "example-ref:42"
+                assert ReferenceIdentity.parse("example-ref:42")? == identity
+                assert (try ReferenceIdentity.parse("example-other:42")) is .Err
+                assert (try ReferenceIdentity.from_kind("example-other", ["42"])) is .Err
+                assert (try ReferenceIdentity.from_kind("example-ref:parent", ["42"])) is .Err
+                assert (try ReferenceIdentity.from_kind("github:Owner/Repo", ["1"])) is .Err
+
+                let scope = test_scope()
+                enable(scope)?
+                Index.upsert(scope, [test_document("a", "needle")])?
+                let metadata = IndexMetadata {
+                    references: [Reference { identity: identity.clone(), relation_type: "work-item" }],
+                }
+                Index.index_metadata(scope, "a", metadata)?
+                let related = Index.related_items(identity, RelatedQuery { limit: 20 })?
+                assert related.len() == 1
+            }
+        }
+    }
+}
+
+test "kind names are bounded lower case and start with a letter" {
+    provide { ReferenceKinds.Live } {
+        for refused in ["", "1ref", "-ref", "example_ref", "exampleRef", "example:ref"] {
+            assert (try ReferenceKinds.register(refused)) is .Err
+        }
+        let longest = "x${"0".repeat(63)}"
+        ReferenceKinds.register(longest)?
+        assert (try ReferenceIdentity.from_kind(longest, ["1"])) is .Ok
+        assert (try ReferenceKinds.register("${longest}0")) is .Err
+    }
+}

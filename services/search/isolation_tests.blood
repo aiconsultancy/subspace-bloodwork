@@ -1,0 +1,245 @@
+namespace search
+
+/// Hides what `hidden` answers for while `on` holds.
+priv layer Visibility.Theirs(move on: Shared<std.sync.Atomic<bool>>): Visibility {
+    defer release_flag(move on)
+
+    fn hides(scope: Scope, document: Document) -> bool {
+        on.with({ flag => flag.load(.SeqCst) }) && document.id.starts_with("theirs")
+    }
+}
+
+priv fn release_flag(move flag: Shared<std.sync.Atomic<bool>>) { Shared.release_atomic(move flag) }
+
+priv layer Visibility.Prefix: Visibility {
+    fn hides(scope: Scope, document: Document) -> bool { document.id.starts_with("a-theirs") }
+}
+
+priv layer Visibility.OtherAccount(account: str): Visibility {
+    fn hides(scope: Scope, document: Document) -> bool { scope.account != account }
+}
+
+priv fn result_ids() -> Vec<str> needs { Index } fails { Error } {
+    let ids: Vec<str> = []
+    for hit in Index.search(test_query("launch"))?.hits {
+        ids.push(hit.target.id.clone())
+    }
+    ids.sort()
+    ids
+}
+
+priv fn shown_count(hits: [Hit]) -> u64 needs { Index } {
+    let count: u64 = 0
+    for hit in hits {
+        if Index.shows(hit) { count += 1 }
+    }
+    count
+}
+
+/// A document without a payload, so a search that returns it whole is not truncated.
+priv fn plain(id: str, body: str) -> Document needs { std.sys.Clock } {
+    let document = test_document(id, body)
+    document.payload = .None
+    document
+}
+
+/// A store holding `z-mine` and the hidden `a-theirs`, both linking pull request 42.
+priv fn hiding(scope: Scope) -> ReferenceIdentity needs { Index, ReferenceKinds, std.sys.Clock } fails { Error } {
+    let identity = ReferenceIdentity.github("owner/repo", 42)?
+    // The hidden one is newest, so it would come first.
+    for id in ["z-mine", "a-theirs"] {
+        Index.upsert(scope, [plain(id, "launch window")])?
+        let metadata = IndexMetadata {
+            project: .Some("repo"),
+            references: [Reference { identity: identity.clone(), relation_type: "mentioned-pull-request" }],
+        }
+        Index.index_metadata(scope, id, metadata)?
+    }
+    identity
+}
+
+priv fn related_ids(identity: ReferenceIdentity, limit: u64) -> Vec<str> needs { Index } fails { Error } {
+    let ids: Vec<str> = []
+    for item in Index.related_items(identity, RelatedQuery { limit })? {
+        ids.push(item.hit.target.id.clone())
+    }
+    ids
+}
+
+priv fn just(id: str) -> Vec<str> { [id.clone()] }
+
+test "disabled by default and persists verified scope for headless restart" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, Visibility.None, Reranker.None } {
+        provide { Index.Live("/store/search", "app", ["irc"]) } {
+            let scope = test_scope()
+            assert Index.policy("irc")? == Policy {}
+            assert (try Index.upsert(scope, [test_document("1", "hello")])) is .Err(.Inactive)
+            enable(scope)?
+            Index.upsert(scope, [test_document("1", "hello")])?
+        }
+        provide { Index.Live("/store/search", "app", ["irc"]) } {
+            let hits = Index.search(test_query("hello"))?.hits.clone()
+            assert hits.len() == 1
+            assert hits[0].target.scope == test_scope()
+            let read = Index.read(hits[0].target)?
+            assert read is .Some(document) && document.payload == .Some("{\"cached\":true}")
+        }
+    }
+}
+
+test "account app isolation and clear lease fences" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, Visibility.None, Reranker.None } {
+        let scope = test_scope()
+        let service = open_test(["irc"])?
+        defer Engine.close(move service)
+        enable_engine(service, scope)?
+        let lease = service.lease(scope)?
+        service.upsert(scope, [test_document("1", "hello")])?
+        let other = Scope { account: "other", ..scope.clone() }
+        service.activate(other)?
+        assert hit_count(service, "hello")? == 0
+        assert (try service.upsert_leased(lease, [test_document("late", "hello")])) is .Err
+        service.activate(scope)?
+        assert hit_count(service, "hello")? == 1
+        service.clear("irc")?
+        assert (try service.upsert(scope, [test_document("late", "hello")])) is .Err
+        service.activate(scope)?
+        assert (try service.upsert_leased(lease, [test_document("late", "hello")])) is .Err
+        let other_app = Engine.open("/store/search", "different", ["irc"])?
+        defer Engine.close(move other_app)
+        assert hit_count(other_app, "hello")? == 0
+        assert (try other_app.activate(scope)) is .Err(.InvalidScope)
+    }
+}
+
+test "expiry disable and invalid query fail closed" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, Visibility.None, Reranker.None } {
+        provide { Index.Live("/store/search", "app", ["irc"]) } {
+            let scope = test_scope()
+            enable(scope)?
+            let expired = test_document("expired", "hello")
+            expired.refreshed_at -= 61 * 86_400
+            Index.upsert(scope, [expired, test_document("new", "hello")])?
+            assert search_count("hello")? == 1
+            let lease = Index.lease(scope)?
+            Index.set_policy("irc", Policy {})?
+            assert search_count("hello")? == 0
+            enable(scope)?
+            assert (try Index.upsert_leased(lease, [test_document("late", "hello")])) is .Err
+            assert (try Index.search(test_query("a".repeat(2049)))) is .Err(.QueryBounds)
+            assert (try Index.search(Query { text: "hello", limit: 101 })) is .Err(.QueryBounds)
+        }
+    }
+}
+
+// That `Index` may be shared between tasks is its `shareable` declaration.
+test "independent handles observe invalidation and service is send sync" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, Visibility.None, Reranker.None } {
+        let scope = test_scope()
+        let service = open_test(["irc"])?
+        defer Engine.close(move service)
+        enable_engine(service, scope)?
+        let lease = service.lease(scope)?
+        let other = open_test(["irc"])?
+        defer Engine.close(move other)
+        let revoker = open_test(["irc"])?
+        defer Engine.close(move revoker)
+        revoker.invalidate(scope)?
+        assert (try service.upsert_leased(lease, [test_document("late", "hello")])) is .Err
+        service.activate(scope)?
+        service.upsert(scope, [test_document("1", "hello")])?
+        assert hit_count(other, "hello")? == 1
+        service.sweep()?
+    }
+}
+
+test "a board hides documents from every search without deleting them" {
+    let hidden = Shared.new_atomic(true)
+    defer release_flag(move hidden)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, Visibility.Theirs(hidden.share()), Reranker.None } {
+        provide { Index.Live("/store/search", "app", ["irc"]) } {
+            let scope = test_scope()
+            enable(scope)?
+            Index.upsert(scope, [test_document("mine", "launch window"), test_document("theirs", "launch window")])?
+            let mine: Vec<str> = ["mine"]
+            let both: Vec<str> = ["mine", "theirs"]
+            assert result_ids()? == mine
+            let shown = Index.search(test_query("launch"))?.hits.clone()
+            hidden.with({ flag => flag.store(false, .SeqCst) })
+            // Nothing was deleted.
+            assert result_ids()? == both
+            let kept = Index.search(test_query("launch"))?.hits.clone()
+            hidden.with({ flag => flag.store(true, .SeqCst) })
+            assert shown.len() == 1
+            // A result kept from earlier is asked again.
+            assert shown_count(kept.view_of()) == 1
+        }
+    }
+}
+
+test "hidden records are neither related nor read by their citation" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, Visibility.Prefix, Reranker.None, ReferenceKinds.Live } {
+        provide { Index.Live("/store/search", "app", ["irc"]) } {
+            let scope = test_scope()
+            enable(scope)?
+            let identity = hiding(scope)?
+            assert related_ids(identity, 20)? == just("z-mine")
+            // A hidden one takes no place.
+            assert related_ids(identity, 1)? == just("z-mine")
+            let theirs = Target { scope: scope.clone(), id: "a-theirs" }
+            let mine = Target { scope: scope.clone(), id: "z-mine" }
+            assert Index.read(theirs)? is .None
+            assert Index.read(mine)? is .Some(_)
+            assert Index.read_fenced(theirs)? is .None
+            assert Index.read_fenced(mine)? is .Some(_)
+        }
+    }
+}
+
+test "hidden records never crowd visible ones out of a search" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, Visibility.Prefix, Reranker.None, ReferenceKinds.Live } {
+        provide { Index.Live("/store/search", "app", ["irc"]) } {
+            let scope = test_scope()
+            enable(scope)?
+            let _ = hiding(scope)?
+            // More hidden matches than a search reads candidates, each ranking above the visible one.
+            for batch in 0..2 {
+                let theirs: Vec<Document> = []
+                for n in 0..80 {
+                    theirs.push(plain("a-theirs-$batch-$n", "launch launch"))
+                }
+                Index.upsert(scope, theirs.view_of())?
+            }
+            let response = Index.search(test_query("launch"))?
+            assert response.hits.len() == 1 && response.hits[0].target.id == "z-mine"
+            assert !response.truncated
+        }
+    }
+}
+
+test "inactive boards hide cached hits and fence old reads until reenabled" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, Visibility.OtherAccount("account"), Reranker.None } {
+        provide { Index.Live("/store/search", "app", ["irc"]) } {
+            let scope = test_scope()
+            enable(scope)?
+            Index.upsert(scope, [test_document("1", "hello")])?
+            let hit = Index.search(test_query("hello"))?.hits[0].clone()
+            assert hit.document.payload is .None
+            assert Index.shows(hit)
+            let read = Index.read_fenced(hit.target)? ?? fail Error.NotRetained
+
+            Index.set_active_boards([])?
+            assert !read.permit.valid()
+            assert !Index.shows(hit)
+            assert Index.sources()?.is_empty()
+            assert Index.read(hit.target)? is .None
+            assert search_count("hello")? == 0
+
+            Index.set_active_boards(["irc"])?
+            assert search_count("hello")? == 1
+            let again = Index.read_fenced(hit.target)? ?? fail Error.NotRetained
+            assert again.permit.valid()
+            assert !read.permit.valid()
+        }
+    }
+}

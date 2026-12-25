@@ -1,0 +1,172 @@
+/// The records boards write and read.
+namespace search
+
+/// Whose content a record is: one app, board, service endpoint, tenant and account.
+@derive(Eq, std.Json)
+pub struct Scope {
+    pub app: str
+    pub board: str
+    pub endpoint: str
+    pub tenant: str
+    pub account: str
+}
+
+@derive(Eq, std.Json)
+pub struct Document {
+    pub id: str
+    pub title: str
+    pub body: str
+    pub metadata: str = ""
+    pub parent_id: Option<str> = .None
+    pub kind: str
+    pub url: Option<str> = .None
+    pub navigation: str
+    pub refreshed_at: i64
+    pub payload: Option<str> = .None
+}
+
+@derive(Eq, std.Json)
+pub struct Target {
+    pub scope: Scope
+    pub id: str
+}
+
+@derive(std.Json)
+pub struct Hit {
+    pub target: Target
+    pub document: Document
+    pub excerpt: str
+    pub score: f64
+}
+
+@derive(Copy, Eq, std.Json)
+pub struct Policy {
+    pub enabled: bool = false
+    pub retention_days: u32 = 60
+    pub max_bytes: u64 = 2_000_000_000
+}
+
+/// Smallest quota a policy may name.
+pub const MIN_MAX_BYTES: u64 = 458_752
+
+@derive(Copy, Eq, std.Json)
+pub enum Ranking {
+    Bm25
+    Reranked
+}
+
+@derive(std.Json)
+pub struct Query {
+    pub text: str
+    pub boards: Vec<str> = []
+    pub limit: u64
+    pub ranking: Ranking = .Bm25
+}
+
+/// Optional facets of a query. Each value that is set must match.
+@derive(Eq, std.Json, Default)
+pub struct Filters {
+    pub kind: Option<str> = .None
+    pub account: Option<str> = .None
+    pub project: Option<str> = .None
+    pub parent_id: Option<str> = .None
+    pub refreshed_after: Option<i64> = .None
+    pub refreshed_before: Option<i64> = .None
+}
+
+/// Where the next page of a board's records starts: after the record with this time and id, in
+/// newest-first order.
+@derive(Eq, std.Json)
+pub struct RecordCursor {
+    pub refreshed_at: i64
+    pub id: str
+}
+
+/// A board reading its own retained documents back, newest first.
+@derive(std.Json)
+pub struct RecordQuery {
+    pub filters: Filters = Filters {}
+    /// Only records older than this cursor, from a previous page's `next`.
+    pub before: Option<RecordCursor> = .None
+    pub limit: u64 = 0
+}
+
+/// One page of a board's records, with payloads, and the cursor of the next.
+@derive(std.Json)
+pub struct RecordPage {
+    pub documents: Vec<Document>
+    pub next: Option<RecordCursor>
+}
+
+/// One `parent_id` among a board's records, such as a conversation, with how many records it
+/// holds and its newest time.
+@derive(Eq, std.Json)
+pub struct RecordGroup {
+    pub parent_id: str
+    pub records: u64
+    pub newest: i64
+}
+
+/// Why a retained document refers to an identity.
+@derive(std.Json)
+pub enum ReferenceMatch {
+    Exact
+    Heuristic { evidence: str, confidence: f32 }
+}
+
+/// One relation written by a board adapter for a retained document.
+@derive(std.Json)
+pub struct Reference {
+    pub identity: ReferenceIdentity
+    pub relation_type: str
+    pub matched: ReferenceMatch = .Exact
+}
+
+/// Optional index data which is not part of a board's retained payload.
+@derive(std.Json, Default)
+pub struct IndexMetadata {
+    pub project: Option<str> = .None
+    pub references: Vec<Reference> = []
+}
+
+@derive(Default)
+pub struct RelatedQuery {
+    pub relation_types: Vec<str> = []
+    pub boards: Vec<str> = []
+    pub limit: u64 = 0
+}
+
+@derive(std.Json)
+pub struct RelatedItem {
+    pub hit: Hit
+    pub relation_type: str
+    pub matched: ReferenceMatch
+}
+
+@derive(std.Json)
+pub struct Response {
+    pub hits: Vec<Hit>
+    pub sources: Vec<SourceStatus>
+    pub ranking: str
+    pub warning: Option<str>
+    pub truncated: bool
+}
+
+@derive(std.Json)
+pub struct SourceStatus {
+    pub board: str
+    pub enabled: bool
+    pub account: Option<str>
+    pub records: u64
+    pub bytes: u64
+    pub message: str
+}
+
+/// Capture before a background fetch and use it in `upsert_leased` when the fetch completes.
+/// Unlike a scope alone, this fences clear, re-enable and reactivation of the same account.
+@derive(std.Json)
+pub struct Lease {
+    priv scope: Scope
+    priv generation: i64
+    priv sequence: i64
+}

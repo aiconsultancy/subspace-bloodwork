@@ -1,0 +1,87 @@
+namespace search
+
+priv const CRASH_ROOT: str = "SUBSPACE_SEARCH_CRASH_CHILD_ROOT"
+
+priv fn board_scope() -> Scope {
+    Scope { app: "app", board: "board", endpoint: "example", tenant: "", account: "account" }
+}
+
+priv fn board_target() -> Target { Target { scope: board_scope(), id: "1" } }
+
+priv fn revision_fixture(service: Engine) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    enable_engine(service, board_scope())?
+    service.upsert(board_scope(), [Document { id: "1", title: "title", body: "body", kind: "test", navigation: "1", refreshed_at: now_seconds() }])?
+}
+
+/// Starts a write, deletes everything and leaves without ending either.
+priv fn stop_during_write(root: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    let service = Engine.open(root, "app", ["board"])?
+    defer Engine.close(move service)
+    let db = open_writer(service.stores[0])?
+    defer bsqlite.Database.close(move db)
+    script(mut db, "BEGIN IMMEDIATE")?
+    let _ = begin_write(service.stores[0].path)?
+    script(mut db, "DELETE FROM documents")?
+    assert counters(service.stores[0].path)?.writer != 0
+}
+
+test "reader cannot mint valid permit from old sql snapshot during writer transaction" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, Visibility.None, Reranker.None } {
+        let service = open_test(["board"])?
+        defer Engine.close(move service)
+        revision_fixture(service)?
+        let reader = open_test(["board"])?
+        defer Engine.close(move reader)
+        let path = service.stores[0].path.clone()
+        let token = {
+            let db = open_writer(service.stores[0])?
+            defer bsqlite.Database.close(move db)
+            script(mut db, "BEGIN IMMEDIATE")?
+            let token = begin_write(path)?
+            script(mut db, "DELETE FROM documents")?
+            // bsqlite's rollback-mode writer excludes readers, so they fail instead of reading the
+            // old document, after the busy timeout.
+            assert (try reader.read(board_target())) is .Err(.Storage)
+            assert (try reader.read_fenced(board_target())) is .Err(.Storage)
+            script(mut db, "COMMIT")?
+            token
+        }
+        finish_write(path, token)
+        assert reader.read_fenced(board_target())? is .None
+    }
+}
+
+test "child exits during mutation" {
+    provide { std.sys.Host, Visibility.None, Reranker.None } {
+        if std.sys.Env.var(CRASH_ROOT) is .Some(path) {
+            stop_during_write(path)?
+        } else {
+            assert std.sys.Env.var(CRASH_ROOT) is .None
+        }
+    }
+}
+
+test "crashed writer fails closed until database recovery and revision reset" {
+    provide { std.sys.Host, Visibility.None, Reranker.None } {
+        if std.sys.Env.var(CRASH_ROOT) is .Some(path) {
+            stop_during_write(path)?
+            return
+        }
+        let root = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move root)
+        let path = root.join("search")?
+        let service = Engine.open(path, "app", ["board"])?
+        defer Engine.close(move service)
+        revision_fixture(service)?
+        let before = service.read_fenced(board_target())? ?? fail Error.NotRetained
+        assert run_again(CRASH_ROOT, path)? is .Code { code: 0 }
+        assert !before.permit.valid()
+        assert service.read_fenced(board_target())? is .None
+        let recovered = Engine.open(path, "app", ["board"])?
+        defer Engine.close(move recovered)
+        let after = recovered.read_fenced(board_target())? ?? fail Error.NotRetained
+        assert after.document.body == "body"
+        assert after.permit.valid()
+        assert !before.permit.valid()
+    }
+}

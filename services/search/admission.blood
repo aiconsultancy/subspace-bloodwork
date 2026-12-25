@@ -1,0 +1,45 @@
+/// The bounds of a write, and the page budget its quota allows.
+namespace search
+
+priv const MAX_DOCUMENT: u64 = 131_072
+priv const MAX_BATCH_BYTES: u64 = 1_048_576
+priv const JOURNAL_RESERVE: u64 = 65_536
+
+/// The most pages the database may hold under `policy`.
+priv fn reserve(mut db: bsqlite.Database, path: str, policy: Policy) -> u64 needs { std.sys.Fs } fails { Error } {
+    let pages = pages(mut db)?
+    // Sidecars count once. The rollback journal records pages, so only the page budget needs the
+    // storage factor.
+    let extra = less(file_usage(path)?, pages.count * pages.size)
+    let budget = less(less(policy.max_bytes, JOURNAL_RESERVE), extra) / STORAGE_FACTOR / pages.size
+    if budget < pages.count { fail .Quota }
+    budget
+}
+
+priv fn less(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0 } }
+
+/// The JSON of each document of a batch, within the bounds of one write.
+priv fn encode_batch(documents: [Document]) -> Vec<str> needs { std.sys.Clock } fails { Error } {
+    if documents.len() > MAX_RESULTS { fail .BatchLimit }
+    let total: u64 = 0
+    let encoded: Vec<str> = []
+    for document in documents {
+        if raw_size(document) > MAX_DOCUMENT { fail .DocumentBounds }
+        let json = std.json.encode(document.clone())
+        total += json.len()
+        if json.len() > MAX_DOCUMENT || total > MAX_BATCH_BYTES || document.id.is_empty() ||
+            document.id.len() > MAX_IDENTIFIER || document.refreshed_at > now_seconds() {
+            fail .DocumentBounds
+        }
+        encoded.push(json)
+    }
+    encoded
+}
+
+priv fn raw_size(d: Document) -> u64 {
+    let size = d.id.len() + d.title.len() + d.body.len() + d.metadata.len() + d.kind.len() + d.navigation.len()
+    if d.parent_id is .Some(text) { size += text.len() }
+    if d.url is .Some(text) { size += text.len() }
+    if d.payload is .Some(text) { size += text.len() }
+    size
+}

@@ -1,0 +1,135 @@
+namespace search
+
+/// Five records in two parents, a second apart, `a-0` the oldest.
+priv fn records_fixture() -> Scope needs { Index, std.sys.Clock } fails { Error } {
+    let scope = test_scope()
+    enable(scope)?
+    let now = now_seconds()
+    let documents: Vec<Document> = []
+    for index in 0..5 {
+        let parent = if index % 2 == 0 { "a" } else { "b" }
+        let record = test_document("$parent-$index", "stored line")
+        record.parent_id = .Some(parent.clone())
+        record.refreshed_at = now - 10 + index.to_i64()
+        documents.push(record)
+    }
+    Index.upsert(scope, documents.view_of())?
+    scope
+}
+
+priv fn ids(page: RecordPage) -> Vec<str> {
+    let out: Vec<str> = []
+    for record in page.documents {
+        out.push(record.id.clone())
+    }
+    out
+}
+
+priv fn texts(items: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in items {
+        out.push(item.clone())
+    }
+    out
+}
+
+test "records page newest first by facet with a cursor and payloads" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, Visibility.None, Reranker.None } {
+        provide { Index.Live("/store/search", "app", ["irc"]) } {
+            let scope = records_fixture()?
+            let query = RecordQuery { filters: Filters { parent_id: .Some("a") }, limit: 2 }
+            let first = Index.records(scope, query)?
+            assert ids(first) == texts(["a-4", "a-2"])
+            assert first.documents[0].payload == .Some("{\"cached\":true}")
+            query.before = first.next.clone()
+            let second = Index.records(scope, query)?
+            assert ids(second) == texts(["a-0"])
+            assert second.next is .None
+            query.limit = 0
+            assert (try Index.records(scope, query)) is .Err(.PageBounds)
+        }
+    }
+}
+
+test "groups list each parent with its count newest first" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, Visibility.None, Reranker.None } {
+        provide { Index.Live("/store/search", "app", ["irc"]) } {
+            let scope = records_fixture()?
+            let groups = Index.groups(scope, Filters {}, 10)?
+            assert groups.len() == 2
+            assert groups[0].parent_id == "a" && groups[0].records == 3
+            assert groups[1].parent_id == "b" && groups[1].records == 2
+            assert groups[0].newest > groups[1].newest
+        }
+    }
+}
+
+test "remove matching deletes one parent and refuses an empty filter" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, Visibility.None, Reranker.None } {
+        provide { Index.Live("/store/search", "app", ["irc"]) } {
+            let scope = records_fixture()?
+            assert (try Index.remove_matching(scope, Filters {})) is .Err(.FilterlessRemoval)
+            let by_parent = Filters { parent_id: .Some("b") }
+            assert Index.remove_matching(scope, by_parent)? == 2
+            let all = RecordQuery { limit: 10 }
+            assert ids(Index.records(scope, all)?) == texts(["a-4", "a-2", "a-0"])
+        }
+    }
+}
+
+test "records need the active scope and caching on" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, Visibility.None, Reranker.None } {
+        provide { Index.Live("/store/search", "app", ["irc"]) } {
+            let scope = records_fixture()?
+            let all = RecordQuery { limit: 10 }
+            let other = scope.clone()
+            other.account = "other"
+            assert (try Index.records(other, all)) is .Err(.Inactive)
+            Index.set_policy("irc", Policy {})?
+            assert (try Index.records(scope, all)) is .Err(.Inactive)
+        }
+    }
+}
+
+test "metadata batch sets the project facet of many records" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, Visibility.None, Reranker.None } {
+        provide { Index.Live("/store/search", "app", ["irc"]) } {
+            let scope = records_fixture()?
+            let entries: Vec<(str, IndexMetadata)> = []
+            for id in ["a-0", "a-2"] {
+                entries.push((id.clone(), IndexMetadata { project: .Some("network") }))
+            }
+            Index.index_metadata_batch(scope, entries.view_of())?
+            let query = RecordQuery { filters: Filters { project: .Some("network") }, limit: 10 }
+            assert ids(Index.records(scope, query)?) == texts(["a-2", "a-0"])
+        }
+    }
+}
+
+test "a board default applies until the person chooses" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, Visibility.None, Reranker.None } {
+        provide { Index.Live("/store/search", "app", ["irc"]) } {
+            let default_on = enabled_policy()
+            assert Index.offer_default("irc", default_on)?
+            assert Index.policy("irc")?.enabled
+            assert !Index.offer_default("irc", default_on)?
+            Index.set_policy("irc", Policy {})?
+            assert !Index.offer_default("irc", default_on)?
+            assert !Index.policy("irc")?.enabled
+        }
+    }
+}
+
+test "an excerpt comes from the body even when the title matched" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, Visibility.None, Reranker.None } {
+        provide { Index.Live("/store/search", "app", ["irc"]) } {
+            let scope = test_scope()
+            enable(scope)?
+            let record = test_document("one", "Rollout is green on staging")
+            record.title = "#deploys · alice"
+            Index.upsert(scope, [record])?
+            let hits = Index.search(test_query("deploy"))?.hits.clone()
+            assert hits[0].excerpt == "Rollout is green on staging"
+        }
+    }
+}

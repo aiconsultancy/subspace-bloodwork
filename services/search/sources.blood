@@ -1,0 +1,31 @@
+/// What each board's store holds.
+namespace search
+
+priv fn source(store: Store, deadline: Deadline) -> SourceStatus needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    deadline.check()?
+    let db = open_reader(store)?
+    defer bsqlite.Database.close(move db)
+    script(mut db, "BEGIN")?
+    let policy = read_policy(mut db)?
+    let active = selected(mut db)?.active
+    let account: Option<str> = .None
+    if active is .Some(key) { account = .Some(decode_scope(key)?.account.clone()) }
+    deadline.check()?
+    let rows = select(mut db, "SELECT count(*) FROM documents WHERE scope=?1 AND refreshed>=?2 AND refreshed<=?3",
+        [optional_text(active), int_value(cutoff(policy)), int_value(now_seconds())])?
+    deadline.check()?
+    SourceStatus {
+        board: store.board.clone(),
+        enabled: policy.enabled,
+        account,
+        records: int_at(rows, 0, 0)?.to_u64(),
+        bytes: usage(mut db, store.path)?,
+        message: coverage(policy.enabled, active.is_some()),
+    }
+}
+
+priv fn coverage(enabled: bool, chosen: bool) -> str {
+    if !enabled { return "Caching disabled" }
+    if !chosen { return "No verified account selected; waiting for an authorized fetch" }
+    "Partial history: only fetched content is indexed; expired content is hidden. Usage includes database, index and sidecars; writes reserve rollback space."
+}

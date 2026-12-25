@@ -1,0 +1,462 @@
+/// The boards' stores, their locks, and the operations of [[Index]] on them.
+namespace search
+
+/// One lock for each board, in board order, so that a call on one board never waits for another.
+pub struct Engine {
+    app: str
+    stores: Vec<Store>
+    locks: Vec<std.sync.Semaphore>
+    rules: Mutex<Rules>
+}
+
+pub fn Engine.open(root: str, app: str, boards: [str]) -> Engine needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    validate_name(app)?
+    if boards.len() > MAX_BOARDS { fail .TooManyBoards }
+    let names: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    for board in boards {
+        names.insert(board.clone(), 0)
+    }
+    let directory = private_app_directory(root, app)?
+    let root_path = match try std.sys.Fs.resolve(directory) {
+        .Ok(resolved) => resolved.clone()
+        .Err(_) => fail .Storage
+    }
+    let key = match try std.crypto.SipKey.random() {
+        .Ok(key) => key
+        .Err(_) => fail .Storage
+    }
+    let stores: Vec<Store> = []
+    for board in std.BTreeMap.keys_cloned(names) {
+        validate_name(board)?
+        let store = Store { board: board.clone(), path: database_path(root_path, board)?, key }
+        initialize(store)?
+        create_revision(store.path)?
+        recover_revision(store)?
+        stores.push(store)
+    }
+    Engine { app: app.clone(), locks: new_locks(stores.len()), rules: new_rules(), stores }
+}
+
+priv fn new_locks(count: u64) -> Vec<std.sync.Semaphore> {
+    let locks: Vec<std.sync.Semaphore> = []
+    for _ in 0..count {
+        locks.push(std.sync.Semaphore.new(1))
+    }
+    locks
+}
+
+priv fn new_rules() -> Mutex<Rules> { Mutex.new(Rules {}) }
+
+pub fn Engine.close(move engine: Engine) {
+    let Engine { app: _, stores: _, locks: _, rules } = move engine
+    let _ = Mutex.into_inner(move rules)
+}
+
+/// A writer that stopped half way leaves its mark. The database write lock shows that no live
+/// writer is inside its transaction.
+priv fn recover_revision(store: Store) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    if counters_or_busy(store.path) == 0 { return }
+    let db = open_writer(store)?
+    defer bsqlite.Database.close(move db)
+    script(mut db, "BEGIN IMMEDIATE")?
+    let token = begin_write(store.path)?
+    defer finish_write(store.path, token)
+    script(mut db, "COMMIT")?
+}
+
+/// The token of the writer at work; non-zero too when the file cannot be checked.
+priv fn counters_or_busy(database: str) -> u64 needs { std.sys.Fs } {
+    match try counters(database) {
+        .Ok(now) => now.writer
+        .Err(_) => 1
+    }
+}
+
+priv fn validate_name(name: str) fails { Error } {
+    if name.is_empty() || name.len() > MAX_NAME { fail .InvalidName }
+}
+
+priv fn validate_policy(policy: Policy) fails { Error } {
+    if policy.retention_days == 0 || policy.retention_days > MAX_RETENTION ||
+        policy.max_bytes < MIN_MAX_BYTES || policy.max_bytes > MAX_QUOTA {
+        fail .PolicyOutOfBounds
+    }
+}
+
+pub fn Engine.position(engine: Engine, board: str) -> u64 fails { Error } {
+    for i in 0..engine.stores.len() {
+        if engine.stores[i].board == board { return i }
+    }
+    fail .UnknownBoard
+}
+
+/// Runs `body` while the locks of the boards at `positions` are held. The positions rise, so two
+/// calls never wait for each other.
+pub fn Engine.holding<R>(engine: Engine, positions: [u64], body: || -> R from { body } fails E) -> R fails E {
+    for at in positions {
+        engine.locks[at].acquire(1)
+    }
+    defer engine.release(positions)
+    body()?
+}
+
+pub fn Engine.release(engine: Engine, positions: [u64]) {
+    for at in positions {
+        engine.locks[at].release(1)
+    }
+}
+
+pub fn Engine.with_store<R>(engine: Engine, board: str, body: |Store| -> R from { body } fails E) -> R fails { Error, E } {
+    let at = engine.position(board)?
+    engine.locks[at].acquire(1)
+    defer engine.locks[at].release(1)
+    body(engine.stores[at])?
+}
+
+pub fn Engine.is_locked(engine: Engine, board: str) -> bool fails { Error } {
+    let at = engine.position(board)?
+    engine.locks[at].available_permits() == 0
+}
+
+pub fn Engine.rules(engine: Engine) -> Rules {
+    engine.rules.with { mut rules => rules.clone() }
+}
+
+pub fn Engine.validate_scope(engine: Engine, scope: Scope) fails { Error } {
+    if scope.app != engine.app || scope.account.is_empty() || scope.endpoint.is_empty() ||
+        scope.account.len() > MAX_IDENTIFIER || scope.endpoint.len() > MAX_IDENTIFIER ||
+        scope.tenant.len() > MAX_IDENTIFIER {
+        fail .InvalidScope
+    }
+}
+
+pub fn Engine.change_stamp(engine: Engine) -> u64 needs { std.sys.Fs } fails { Error } {
+    let stamp: u64 = 0
+    for store in engine.stores {
+        stamp = stamp.wrapping_add(observed(store.path)?)
+    }
+    stamp
+}
+
+pub fn Engine.revoke(engine: Engine, board: str) needs { std.sys.Fs } fails { Error } {
+    let at = engine.position(board)?
+    revoke(engine.stores[at].path)?
+}
+
+pub fn Engine.visibility_changed(engine: Engine, board: str) needs { std.sys.Fs } fails { Error } {
+    if (try engine.position(board)) is .Ok(_) {
+        engine.revoke(board)?
+    }
+}
+
+pub fn Engine.set_policy(engine: Engine, board: str, policy: Policy) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    engine.revoke(board)?
+    validate_policy(policy)?
+    engine.with_store(board, { store => write_policy(store, policy, true)? })?
+}
+
+pub fn Engine.offer_default(engine: Engine, board: str, policy: Policy) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    validate_policy(policy)?
+    engine.with_store(board, { store =>
+        let changed = apply_default(store, policy)?
+        if changed { engine.revoke(board)? }
+        changed
+    })?
+}
+
+pub fn Engine.search(engine: Engine, query: Query, filters: Filters) -> Response needs { std.sys.Fs, std.sys.Clock, Visibility, Reranker } fails { Error } {
+    let words = literal(query)?
+    validate_filters(filters)?
+    let found = engine.candidates(query, filters, words.view_of())?
+    let ranked = rank(query, found.hits.view_of())
+    let sources = engine.sources()?
+    let hits: Vec<Hit> = []
+    for hit in engine.revalidate(ranked.hits.view_of(), found.snapshots, true)? {
+        if engine.shows(hit) { hits.push(hit.clone()) }
+    }
+    let used = std.json.encode(clone_sources(sources.view_of())).len()
+    let budget = less(less(RESPONSE_BYTES, used), RESPONSE_RESERVE)
+    let bounded = bound(move hits, query.limit, budget)
+    Response {
+        hits: bounded.hits.clone(),
+        sources,
+        ranking: ranked.ranking.clone(),
+        warning: ranked.warning.clone(),
+        truncated: bounded.truncated,
+    }
+}
+
+priv fn clone_sources(sources: [SourceStatus]) -> Vec<SourceStatus> {
+    let out: Vec<SourceStatus> = []
+    for source in sources {
+        out.push(source.clone())
+    }
+    out
+}
+
+priv struct Candidates {
+    hits: Vec<Hit>
+    snapshots: std.BTreeMap<str, BoardSnapshot>
+}
+
+pub fn Engine.candidates(engine: Engine, query: Query, filters: Filters, words: [Word]) -> Candidates needs { std.sys.Fs, std.sys.Clock, Visibility } fails { Error } {
+    let rules = engine.rules()
+    for board in query.boards {
+        let _ = engine.position(board)?
+    }
+    let out = Candidates { hits: [], snapshots: std.BTreeMap.new() }
+    let remaining = SEARCH_BUDGET_NS
+    for i in 0..engine.stores.len() {
+        let board = engine.stores[i].board.clone()
+        if !rules.includes(board) || (!query.boards.is_empty() && !query.boards.contains(board)) { continue }
+        let part = engine.with_store(board, { store => board_candidates(store, words, filters, remaining)? })?
+        remaining = less(remaining, part.spent)
+        out.snapshots.insert(board, part.state)
+        for hit in part.hits {
+            out.hits.push(hit.clone())
+        }
+        out.hits.sort_by({ a, b => compare_scores(a.score, b.score) })
+        if out.hits.len() > CANDIDATES {
+            out.hits = out.hits.slice(0, CANDIDATES)
+        }
+    }
+    out
+}
+
+priv struct BoardCandidates {
+    hits: Vec<Hit>
+    state: BoardSnapshot
+    spent: u64
+}
+
+priv fn board_candidates(store: Store, words: [Word], filters: Filters, budget: u64) -> BoardCandidates needs { std.sys.Fs, std.sys.Clock, Visibility } fails { Error } {
+    let seen = observed(store.path)?
+    let started = std.sys.Clock.now()
+    let deadline = deadline_after(budget)
+    let db = open_reader(store)?
+    defer bsqlite.Database.close(move db)
+    script(mut db, "BEGIN")?
+    let generation = selected(mut db)?.generation
+    let found = find(mut db, words, filters, deadline)?
+    BoardCandidates {
+        hits: found.hits.clone(),
+        state: BoardSnapshot {
+            generation,
+            observed: seen,
+            earliest_expiry: found.earliest_expiry,
+            latest_refreshed: found.latest_refreshed,
+        },
+        spent: std.sys.Clock.now() - started,
+    }
+}
+
+pub fn Engine.shows(engine: Engine, hit: Hit) -> bool needs { Visibility } {
+    !hides(engine.rules(), hit.target.scope, hit.document)
+}
+
+pub fn Engine.sources(engine: Engine) -> Vec<SourceStatus> needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let positions: Vec<u64> = []
+    for i in 0..engine.stores.len() {
+        positions.push(i)
+    }
+    engine.holding(positions.view_of()) { engine.sources_locked()? }?
+}
+
+pub fn Engine.sources_locked(engine: Engine) -> Vec<SourceStatus> needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let rules = engine.rules()
+    let remaining = SEARCH_BUDGET_NS
+    let out: Vec<SourceStatus> = []
+    for store in engine.stores {
+        if !rules.includes(store.board) { continue }
+        let started = std.sys.Clock.now()
+        out.push(source(store, deadline_after(remaining))?)
+        remaining = less(remaining, std.sys.Clock.now() - started)
+    }
+    out
+}
+
+pub fn Engine.activate(engine: Engine, scope: Scope) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let activation = engine.prepare_activation(scope)?
+    engine.activate_prepared(activation)?
+}
+
+pub fn Engine.begin_activation(engine: Engine, board: str) -> ActivationTicket needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    engine.with_store(board, { store => begin_selection(store, false)? })?
+}
+
+pub fn Engine.begin_transition(engine: Engine, board: str) -> ActivationTicket needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    engine.revoke(board)?
+    engine.with_store(board, { store => begin_selection(store, true)? })?
+}
+
+pub fn Engine.prepare_activation(engine: Engine, scope: Scope) -> Activation needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    engine.validate_scope(scope)?
+    let ticket = engine.begin_activation(scope.board)?
+    engine.prepare_activation_ticket(ticket, scope)?
+}
+
+pub fn Engine.prepare_activation_ticket(engine: Engine, ticket: ActivationTicket, scope: Scope) -> Activation needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    engine.validate_scope(scope)?
+    engine.with_store(scope.board, { store => prepare_selection(store, ticket, scope)? })?
+}
+
+pub fn Engine.activate_prepared(engine: Engine, activation: Activation) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    engine.validate_scope(activation.scope)?
+    engine.with_store(activation.scope.board, { store => activate_selection(store, activation)? })?
+}
+
+pub fn Engine.lease(engine: Engine, scope: Scope) -> Lease needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    engine.validate_scope(scope)?
+    engine.with_store(scope.board, { store => take_lease(store, scope, .None)? })?
+}
+
+pub fn Engine.renew_lease(engine: Engine, lease: Lease) -> Lease needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    engine.validate_scope(lease.scope)?
+    engine.with_store(lease.scope.board, { store => take_lease(store, lease.scope, .Some(lease.generation))? })?
+}
+
+pub fn Engine.upsert(engine: Engine, scope: Scope, documents: [Document]) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let lease = engine.lease(scope)?
+    engine.upsert_leased(lease, documents)?
+}
+
+pub fn Engine.upsert_leased(engine: Engine, lease: Lease, documents: [Document]) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    engine.validate_scope(lease.scope)?
+    engine.with_store(lease.scope.board, { store => write_batch(store, lease, documents)? })?
+}
+
+pub fn Engine.remove(engine: Engine, scope: Scope, ids: [str]) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let lease = engine.lease(scope)?
+    engine.remove_leased(lease, ids)?
+}
+
+pub fn Engine.remove_leased(engine: Engine, lease: Lease, ids: [str]) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    engine.validate_scope(lease.scope)?
+    engine.with_store(lease.scope.board, { store => remove_ids(store, lease, ids)? })?
+}
+
+pub fn Engine.index_metadata(engine: Engine, scope: Scope, entries: [(str, IndexMetadata)]) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    engine.validate_scope(scope)?
+    engine.with_store(scope.board, { store => write_metadata(store, scope, entries)? })?
+}
+
+pub fn Engine.records(engine: Engine, scope: Scope, query: RecordQuery) -> RecordPage needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    engine.validate_scope(scope)?
+    engine.with_store(scope.board, { store => record_page(store, scope, query)? })?
+}
+
+pub fn Engine.groups(engine: Engine, scope: Scope, filters: Filters, limit: u64) -> Vec<RecordGroup> needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    engine.validate_scope(scope)?
+    engine.with_store(scope.board, { store => record_groups(store, scope, filters, limit)? })?
+}
+
+pub fn Engine.remove_matching(engine: Engine, scope: Scope, filters: Filters) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let lease = engine.lease(scope)?
+    engine.with_store(scope.board, { store => remove_records(store, lease, filters)? })?
+}
+
+pub fn Engine.clear(engine: Engine, board: str) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    engine.revoke(board)?
+    engine.with_store(board, { store => clear_store(store)? })?
+}
+
+pub fn Engine.sweep(engine: Engine) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    for i in 0..engine.stores.len() {
+        engine.holding([i]) { sweep_store(engine.stores[i])? }?
+    }
+}
+
+pub fn Engine.invalidate(engine: Engine, scope: Scope) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    engine.revoke(scope.board)?
+    engine.validate_scope(scope)?
+    engine.with_store(scope.board, { store => detach_scope(store, scope)? })?
+}
+
+pub fn Engine.policy(engine: Engine, board: str) -> Policy needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    engine.with_store(board, { store => stored_policy(store)? })?
+}
+
+priv fn stored_policy(store: Store) -> Policy needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let db = open_reader(store)?
+    defer bsqlite.Database.close(move db)
+    read_policy(mut db)?
+}
+
+priv fn check_target(engine: Engine, target: Target) fails { Error } {
+    engine.validate_scope(target.scope)?
+    if target.id.len() > MAX_IDENTIFIER { fail .TargetTooLarge }
+}
+
+pub fn Engine.read(engine: Engine, target: Target) -> Option<Document> needs { std.sys.Fs, std.sys.Clock, Visibility } fails { Error } {
+    check_target(engine, target)?
+    engine.with_store(target.scope.board, { store =>
+        let found = read_stored(store, target)?
+        // The active boards may change while the file is read: ask again.
+        if found is .Some(document) && !hides(engine.rules(), target.scope, document) {
+            .Some(document.clone())
+        } else {
+            .None
+        }
+    })?
+}
+
+priv fn read_stored(store: Store, target: Target) -> Option<Document> needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let db = open_reader(store)?
+    defer bsqlite.Database.close(move db)
+    script(mut db, "BEGIN")?
+    read_document(mut db, target.scope, target.id)?
+}
+
+pub fn Engine.read_fenced(engine: Engine, target: Target) -> Option<CachedRead> needs { std.sys.Fs, std.sys.Clock, Visibility } fails { Error } {
+    check_target(engine, target)?
+    engine.with_store(target.scope.board, { store =>
+        let seen = observed(store.path)?
+        let rules = engine.rules()
+        match read_permitted(store, target, seen)? {
+            .Some(read) => {
+                if !hides(rules, target.scope, read.document) && read.permit.valid() {
+                    .Some(CachedRead { document: read.document.clone(), permit: read.permit.clone() })
+                } else {
+                    .None
+                }
+            }
+            .None => .None
+        }
+    })?
+}
+
+/// The record with a permit made at the revision `seen`, when the permit still holds.
+priv fn read_permitted(store: Store, target: Target, seen: u64) -> Option<CachedRead> needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let db = open_reader(store)?
+    defer bsqlite.Database.close(move db)
+    script(mut db, "BEGIN")?
+    let .Some(document) = read_document(mut db, target.scope, target.id)? else { return .None }
+    let policy = read_policy(mut db)?
+    let permit = ReadPermit {
+        database: store.path.clone(),
+        observed: seen,
+        expires: document.refreshed_at + retention_seconds(policy),
+    }
+    if permit.valid() { .Some(CachedRead { document, permit }) } else { .None }
+}
+
+pub fn Engine.set_active_boards(engine: Engine, active: [str]) needs { std.sys.Fs } fails { Error } {
+    let next: Vec<str> = []
+    for board in active {
+        next.push(board.clone())
+    }
+    let changed = engine.rules.with { mut rules =>
+        let changed: Vec<u64> = []
+        for i in 0..engine.stores.len() {
+            if rules.includes(engine.stores[i].board) != next.contains(engine.stores[i].board) {
+                changed.push(i)
+            }
+        }
+        rules.active = .Some(next.clone())
+        rules.version = rules.version.wrapping_add(1)
+        changed
+    }
+    for i in changed {
+        revoke(engine.stores[i].path)?
+    }
+}

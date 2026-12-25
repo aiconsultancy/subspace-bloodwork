@@ -1,0 +1,108 @@
+namespace search
+
+/// Mode 0 clears the store during the call, 1 invents a target, 2 invents text and a score.
+priv layer Reranker.Fixture(move mode: Shared<std.sync.Atomic<u64>>): Reranker needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    defer release_mode(move mode)
+
+    fn rerank(query: str, hits: [Hit]) -> Vec<Hit> fails { RerankError } {
+        assert hits.len() == 1
+        let out = copy_hits(hits)
+        let chosen = mode.with({ value => value.load(.SeqCst) })
+        if chosen == 0 {
+            if (try clear_elsewhere()) is .Err { fail .Failed }
+        } else if chosen == 1 {
+            out[0].target.id = "invented"
+        } else {
+            out[0].document.body = "invented"
+            out[0].score = 42.0
+        }
+        out
+    }
+    fn status() -> Option<RerankerStatus> {
+        .Some(RerankerStatus { installed: true, name: "test", download_bytes: 0, message: "fixture" })
+    }
+    fn install() fails { RerankError } {}
+}
+
+priv fn clear_elsewhere() needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    let other = open_test(["irc"])?
+    defer Engine.close(move other)
+    other.clear("irc")?
+}
+
+priv fn release_mode(move mode: Shared<std.sync.Atomic<u64>>) { Shared.release_atomic(move mode) }
+
+test "reranking revalidates after clear and cannot fabricate targets or text" {
+    let mode = Shared.new_atomic<u64>(1)
+    defer release_mode(move mode)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, Visibility.None } {
+        let reranked = Query { ranking: .Reranked, ..test_query("hello") }
+        provide { Reranker.None } {
+            provide { Index.Live("/store/search", "app", ["irc"]) } {
+                let scope = test_scope()
+                enable(scope)?
+                Index.upsert(scope, [test_document("real", "hello")])?
+                assert Index.search(reranked)?.warning is .Some(_)
+            }
+        }
+        // greybeard: the reranker comes from a layer, so it is chosen before the index opens,
+        // not replaced on an open one.
+        provide { Reranker.Fixture(mode.share()) } {
+            provide { Index.Live("/store/search", "app", ["irc"]) } {
+                for chosen in [1u64, 2, 0] {
+                    mode.with({ value => value.store(chosen, .SeqCst) })
+                    let response = Index.search(reranked)?
+                    if chosen == 0 {
+                        assert response.hits.is_empty()
+                    } else {
+                        assert response.hits[0].target.id == "real"
+                        assert response.hits[0].document.body == "hello"
+                        assert response.ranking == if chosen == 1 { "bm25" } else { "reranked" }
+                    }
+                }
+                let status = Index.reranker_status() ?? fail Error.RerankerUnavailable
+                assert status.name == "test"
+                assert (try Index.install_reranker()) is .Ok
+            }
+        }
+    }
+}
+
+test "bm25 prefers title and responses are bounded without truncating cached payload" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, Visibility.None, Reranker.None } {
+        provide { Index.Live("/store/search", "app", ["irc"]) } {
+            let scope = test_scope()
+            enable(scope)?
+            let title = test_document("title", "other")
+            title.title = "needle"
+            Index.upsert(scope, [test_document("body", "needle"), title])?
+            assert Index.search(test_query("needle"))?.hits[0].target.id == "title"
+            let body = "needle ".repeat(3000)
+            Index.upsert(scope, [test_document("long", body)])?
+            let response = Index.search(test_query("needle"))?
+            assert response.truncated
+            assert std.json.encode(clone_response(response)).len() < 1024 * 1024
+            let long = long_hit(response.hits.view_of()) ?? fail Error.NotRetained
+            assert long.document.body.len() <= 8192
+            assert long.document.payload is .None
+            let stored = Index.read(long.target)? ?? fail Error.NotRetained
+            assert stored.body == body
+        }
+    }
+}
+
+priv fn clone_response(response: Response) -> Response { response.clone() }
+
+priv fn long_hit(hits: [Hit]) -> Option<Hit> {
+    for hit in hits {
+        if hit.target.id == "long" { return .Some(hit.clone()) }
+    }
+    .None
+}
+
+test "idf and length follow the SQLite formula" {
+    assert inverse_frequency(2, 2) == 0.000001
+    assert inverse_frequency(10, 1) == std.f64.ln(9.5 / 1.5)
+    assert word_score(1.0, 1.0, 10, 10.0) == 1.0
+    assert word_score(1.0, 5.0, 10, 10.0) > word_score(1.0, 1.0, 10, 10.0)
+}

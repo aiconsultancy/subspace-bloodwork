@@ -1,0 +1,35 @@
+/// The facets of queries and record pages, always bound as values.
+namespace search
+
+priv const MAX_FACET_BYTES: u64 = 1024
+
+pub struct Clauses {
+    sql: str
+    values: Vec<bsqlite.OwnedVal>
+}
+
+pub fn Clauses.add(mut c: Clauses, clause: str, move value: bsqlite.OwnedVal) {
+    c.values.push(move value)
+    c.sql.push(" AND ")
+    c.sql.push(clause)
+    c.sql.push("?${c.values.len()}")
+}
+
+/// Appends `AND` clauses for each facet that is set, on the documents table aliased `d`.
+pub fn Clauses.facets(mut c: Clauses, filters: Filters) {
+    if filters.kind is .Some(value) { c.add("d.kind=", text_value(value)) }
+    if filters.account is .Some(value) { c.add("d.account=", text_value(value)) }
+    if filters.project is .Some(value) { c.add("d.project=", text_value(value)) }
+    if filters.parent_id is .Some(value) { c.add("d.parent_id=", text_value(value)) }
+    if filters.refreshed_after is .Some(value) { c.add("d.refreshed_at>=", int_value(value)) }
+    if filters.refreshed_before is .Some(value) { c.add("d.refreshed_at<=", int_value(value)) }
+}
+
+priv fn validate_filters(filters: Filters) fails { Error } {
+    for value in [filters.kind.clone(), filters.account.clone(), filters.project.clone(), filters.parent_id.clone()] {
+        if value is .Some(text) && (text.is_empty() || text.len() > MAX_FACET_BYTES) { fail .InvalidFilter }
+    }
+    if filters.refreshed_after is .Some(after) && filters.refreshed_before is .Some(before) && after > before {
+        fail .InvalidFilter
+    }
+}

@@ -1,0 +1,43 @@
+namespace search
+
+priv fn open_test(boards: [str]) -> Engine needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    Engine.open("/store/search", "app", boards)?
+}
+
+priv fn hit_count(engine: Engine, text: str) -> u64 needs { std.sys.Fs, std.sys.Clock, Visibility, Reranker } fails { Error } {
+    engine.search(test_query(text), Filters {})?.hits.len()
+}
+
+priv fn test_scope() -> Scope {
+    Scope { app: "app", board: "irc", endpoint: "https://example.test", tenant: "tenant", account: "account" }
+}
+
+priv fn test_document(id: str, body: str) -> Document needs { std.sys.Clock } {
+    Document {
+        id: id.clone(),
+        title: "Title",
+        body: body.clone(),
+        kind: "message",
+        navigation: "chat/$id",
+        refreshed_at: now_seconds(),
+        payload: .Some("{\"cached\":true}"),
+    }
+}
+
+priv fn test_query(text: str) -> Query { Query { text: text.clone(), limit: 100 } }
+
+priv fn enabled_policy() -> Policy { Policy { enabled: true } }
+
+priv fn enable(scope: Scope) needs { Index } fails { Error } {
+    Index.set_policy(scope.board, enabled_policy())?
+    Index.activate(scope)?
+}
+
+priv fn enable_engine(engine: Engine, scope: Scope) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    engine.set_policy(scope.board, enabled_policy())?
+    engine.activate(scope)?
+}
+
+priv fn search_count(text: str) -> u64 needs { Index } fails { Error } {
+    Index.search(test_query(text))?.hits.len()
+}

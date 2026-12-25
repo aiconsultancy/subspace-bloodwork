@@ -1,0 +1,103 @@
+/// The paths beside search: a board reads its own retained documents back by facet, newest
+/// first, lists their parents and deletes them by facet. Each call is held to the active scope,
+/// the policy and the retention window, as search is.
+namespace search
+
+/// The scope, retention window and facets that each path shares.
+priv fn retained(scope: Scope, policy: Policy, filters: Filters) -> Clauses needs { std.sys.Clock } {
+    let c = Clauses { sql: " FROM documents d WHERE 1=1", values: [] }
+    c.add("d.scope=", text_value(scope_key(scope)))
+    c.add("d.refreshed>=", int_value(cutoff(policy)))
+    c.add("d.refreshed<=", int_value(now_seconds()))
+    c.facets(filters)
+    c
+}
+
+priv fn record_page(store: Store, scope: Scope, query: RecordQuery) -> RecordPage needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    validate_record_query(query)?
+    let db = open_reader(store)?
+    defer bsqlite.Database.close(move db)
+    script(mut db, "BEGIN")?
+    let policy = require_eligible(mut db, scope)?
+    let c = retained(scope, policy, query.filters)
+    if query.before is .Some(cursor) {
+        c.values.push(int_value(cursor.refreshed_at))
+        let time = c.values.len()
+        c.values.push(text_value(cursor.id))
+        c.sql.push(" AND (d.refreshed_at<?$time OR (d.refreshed_at=?$time AND d.id<?${c.values.len()}))")
+    }
+    c.values.push(count_value(query.limit + 1))
+    let rows = select(mut db, "SELECT d.json${c.sql} ORDER BY d.refreshed_at DESC,d.id DESC LIMIT ?${c.values.len()}", c.values.view_of())?
+    let documents: Vec<Document> = []
+    for row in 0..rows.len() {
+        if documents.len() == query.limit { break }
+        documents.push(decode_document(text_at(rows, row, 0)?)?)
+    }
+    let next: Option<RecordCursor> = .None
+    if rows.len() > query.limit && documents.len() > 0 {
+        let last = documents.len() - 1
+        next = .Some(RecordCursor { refreshed_at: documents[last].refreshed_at, id: documents[last].id.clone() })
+    }
+    RecordPage { documents, next }
+}
+
+priv fn record_groups(store: Store, scope: Scope, filters: Filters, limit: u64) -> Vec<RecordGroup> needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    validate_filters(filters)?
+    validate_page_limit(limit)?
+    let db = open_reader(store)?
+    defer bsqlite.Database.close(move db)
+    script(mut db, "BEGIN")?
+    let policy = require_eligible(mut db, scope)?
+    let c = retained(scope, policy, filters)
+    c.values.push(count_value(limit))
+    let rows = select(mut db,
+        "SELECT d.parent_id,count(*),max(d.refreshed_at)${c.sql} AND d.parent_id IS NOT NULL GROUP BY d.parent_id ORDER BY max(d.refreshed_at) DESC,d.parent_id LIMIT ?${c.values.len()}",
+        c.values.view_of())?
+    let groups: Vec<RecordGroup> = []
+    for row in 0..rows.len() {
+        groups.push(RecordGroup {
+            parent_id: text_at(rows, row, 0)?,
+            records: int_at(rows, row, 1)?.to_u64(),
+            newest: int_at(rows, row, 2)?,
+        })
+    }
+    groups
+}
+
+/// Removal ignores the retention window: expired records go too.
+priv fn remove_records(store: Store, lease: Lease, filters: Filters) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    validate_removal(filters)?
+    let db = open_writer(store)?
+    defer bsqlite.Database.close(move db)
+    script(mut db, "BEGIN IMMEDIATE")?
+    let token = begin_write(store.path)?
+    defer finish_write(store.path, token)
+    let _ = require_eligible(mut db, lease.scope)?
+    if selected(mut db)?.generation != lease.generation { fail .RemovalCancelled }
+    let c = Clauses { sql: "DELETE FROM documents WHERE rowid IN (SELECT d.rowid FROM documents d WHERE 1=1", values: [] }
+    c.add("d.scope=", text_value(scope_key(lease.scope)))
+    c.facets(filters)
+    c.sql.push(")")
+    let removed = execute(mut db, c.sql, c.values.view_of())?
+    if removed > 0 {
+        script(mut db, "UPDATE settings SET generation=generation+1")?
+    }
+    script(mut db, "COMMIT")?
+    removed.to_u64()
+}
+
+priv fn validate_record_query(query: RecordQuery) fails { Error } {
+    validate_filters(query.filters)?
+    validate_page_limit(query.limit)?
+    if query.before is .Some(cursor) && cursor.id.len() > MAX_IDENTIFIER { fail .CursorBounds }
+}
+
+priv fn validate_page_limit(limit: u64) fails { Error } {
+    if limit < 1 || limit > MAX_RECORDS { fail .PageBounds }
+}
+
+/// A removal names at least one facet; [[Index.clear]] removes everything.
+priv fn validate_removal(filters: Filters) fails { Error } {
+    validate_filters(filters)?
+    if filters == (Filters {}) { fail .FilterlessRemoval }
+}
