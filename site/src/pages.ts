@@ -41,7 +41,7 @@ function summary({ crates }: Site) {
   const ported = count("ported");
   const partial = count("partial");
   if (!ported && !partial) return html`<p class="summary">0 of ${plural(crates.length, "crate")} ported. No framework code is merged yet.</p>`;
-  return html`<p class="summary">${number(ported)} of ${plural(crates.length, "crate")} ported${partial > 0 && `, ${number(partial)} in part`}. ${crates.every((c) => c.ported !== undefined) && `${number(sum(crates, "ported"))} of ${number(sum(crates, "tests"))} Rust tests are ported.`}</p>`;
+  return html`<p class="summary">${number(ported)} of ${plural(crates.length, "crate")} ported${partial > 0 && `, ${number(partial)} in part`}. ${crates.some((c) => c.ported === undefined) && "At least "}${number(sum(crates, "ported"))} of ${number(sum(crates, "tests"))} Rust tests are ported.</p>`;
 }
 
 const sentence = (c: Crate) =>
@@ -60,7 +60,7 @@ function rack({ crates }: Site) {
 }
 
 function parity({ crates, parityFound }: Site) {
-  return html`${!parityFound && html`<p class="notice"><code>parity.json</code> is not merged yet. Until then, a crate with a Blood package counts as partial, and a question mark means its ported tests are not counted.</p>`}
+  return html`${!parityFound && html`<p class="notice"><code>parity.json</code> is not merged yet. Until then, a crate with a Blood package counts as partial.</p>`}${crates.some((c) => c.ported === undefined) && html`<p class="notice">A question mark means the crate has merged code, but <code>parity.json</code> does not count its tests yet.</p>`}
 <table class="parity"><thead><tr><th scope="col">Crate</th><th scope="col" class="n">Rust lines</th><th scope="col" class="n">Tests ported</th><th scope="col">Status</th></tr></thead>
 ${byLayer(crates).map(
     ({ layer, crates: group }) => html`<tbody><tr class="layer"><th scope="rowgroup" colspan="4">${layers[layer]} <span>${number(
@@ -175,7 +175,7 @@ function examples({ examples: list, commit }: Site) {
     return html`<figure><figcaption>${language === "rust" ? "Rust" : "Blood"} <a href="${url}">${path}</a></figcaption><pre tabindex="0"><code>${highlight(code, language)}</code></pre></figure>`;
   };
   return html`${list.map(
-    (e) => html`<article class="example"><h3 id="${slug(e.title)}">${e.title}</h3>${markdown(e.note, { base: `${repositoryUrl}/`, top: 4 })}${block("rust", e.rust)}${block("blood", e.blood)}${e.pr && html`<p><a href="${repositoryUrl}/pull/${e.pr}">Pull request #${e.pr}</a></p>`}</article>`,
+    (e) => html`<article class="example"><h3 id="${slug(e.title)}">${e.title}</h3>${markdown(e.note, { base: `${repositoryUrl}/`, top: 4 })}${block("rust", e.rust)}${block("blood", e.blood)}${e.pr && html`<p>From <a href="${repositoryUrl}/pull/${e.pr}">pull request #${e.pr}</a></p>`}</article>`,
   )}`;
 }
 

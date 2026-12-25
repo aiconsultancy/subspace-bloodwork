@@ -15,7 +15,7 @@ GITHUB_TOKEN=$(gh auth token) bun site/build.ts   # writes site/dist
 | --- | --- |
 | Prose | `content/*.md` |
 | Changelog | Git history and merged pull requests |
-| Crate table and tubes | `parity.json`; without it, a crate with a `package.blood` counts as partial |
+| Crate table and tubes | `parity.json`; a crate with a `package.blood` and no entry, or a `todo` entry, shows as partial |
 | Porting order | `content/crates.json` |
 | Code examples | `### Idiom:` sections in merged pull requests |
 | Suco abilities | `abilities/*/contract.ts` |
