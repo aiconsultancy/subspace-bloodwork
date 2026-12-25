@@ -156,6 +156,7 @@ summary:hover h3 { text-decoration: underline; text-decoration-thickness: 1px; t
 .steps ul li { margin: 0 0 .625rem; }
 .steps ul p { margin: 0; color: var(--muted); font-size: .9688rem; }
 .steps .status { font-size: .9375rem; margin-left: .5rem; }
+@media (max-width: 47.99rem) { .example pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: .8125rem; padding-inline: .75rem; } }
 .example + .example { margin-top: 2.5rem; }
 .example h3 { font-size: 1.1875rem; margin-bottom: .5rem; }
 .example figure { margin: 0 0 .75rem; }

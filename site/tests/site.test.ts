@@ -129,6 +129,9 @@ describe("parity", () => {
       ["subspace-core", "services", "partial", 1],
       ["subspace-framework", "facade", "dropped", 1],
     ]);
+    await Bun.write(join(folder, "services/core/package.blood"), "");
+    await write([{ ...row, status: "todo", ported_tests: 0 }]);
+    expect((await readParity(folder)).crates[0]).toMatchObject({ status: "partial", ported: undefined });
     await write([{ ...row, status: "done" }]);
     expect(readParity(folder)).rejects.toThrow("subspace-core");
   });

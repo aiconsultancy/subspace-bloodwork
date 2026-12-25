@@ -73,19 +73,23 @@ interface ParityRow {
 
 export const shortName = (name: string) => name.replace(/^subspace-/, "");
 
-/** Reads parity.json. Without the file, a crate is partial if its folder holds a Blood package. */
+/**
+ * Reads parity.json. A pull request can merge code before parity.json counts it. So a crate that
+ * has a Blood package but no entry, or a "todo" entry, is partial, and its test count is unknown.
+ */
 export async function readParity(folder = root): Promise<{ crates: Crate[]; found: boolean }> {
   const facts = crateFacts as (Omit<Crate, "ported" | "status" | "note"> & { path: string })[];
   const file = Bun.file(join(folder, "parity.json"));
+  const recount = async (crate: Crate, path: string): Promise<Crate> => {
+    const started = crate.status === "todo" && (await Bun.file(join(folder, path, "package.blood")).exists());
+    return started ? { ...crate, status: "partial", ported: undefined } : crate;
+  };
   if (!(await file.exists())) {
-    const crates = facts.map(async (fact): Promise<Crate> => {
-      const started = fact.path !== "." && (await Bun.file(join(folder, fact.path, "package.blood")).exists());
-      return { ...fact, ported: started ? undefined : 0, status: started ? "partial" : "todo", note: "" };
-    });
+    const crates = facts.map((fact) => recount({ ...fact, ported: 0, status: "todo", note: "" }, fact.path));
     return { found: false, crates: await Promise.all(crates) };
   }
   const data = (await file.json()) as { crates: ParityRow[] };
-  const crates = data.crates.map((row): Crate => {
+  const rows = data.crates.map((row) => {
     const folder = row.source.split("/")[0]!;
     const layer = folder === "src" ? "facade" : folder;
     const counts = [row.rust_lines, row.rust_tests, row.ported_tests];
@@ -93,7 +97,7 @@ export async function readParity(folder = root): Promise<{ crates: Crate[]; foun
       throw new Error(`parity.json: the site cannot read the entry for ${row.name}`);
     }
     const fact = facts.find((f) => f.name === row.name);
-    return {
+    const crate: Crate = {
       name: row.name,
       layer: layer as Layer,
       lines: row.rust_lines,
@@ -104,7 +108,9 @@ export async function readParity(folder = root): Promise<{ crates: Crate[]; foun
       deps: fact?.deps ?? [],
       about: fact?.about ?? "",
     };
+    return recount(crate, row.source);
   });
+  const crates = await Promise.all(rows);
   const order = Object.keys(layers);
   return { found: true, crates: crates.sort((x, y) => order.indexOf(x.layer) - order.indexOf(y.layer)) };
 }
