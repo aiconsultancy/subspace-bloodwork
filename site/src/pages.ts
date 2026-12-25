@@ -55,7 +55,7 @@ function rack({ crates }: Site) {
       (c) => html`<li><a href="#${shortName(c.name)}" title="${sentence(c)}" aria-label="${sentence(c)}">${tube(c, longest)}</a></li>`,
     )}</ul></li>`,
   )}</ul>
-<figcaption>Each tube is one Rust crate. Its length shows the lines of Rust, on a square-root scale. A tube fills as its tests are ported. An empty tube means no work on that crate is merged.</figcaption>
+<figcaption>Each tube is one Rust crate. Its length shows the lines of Rust, on a square-root scale. A tube fills as its tests are ported. A tick marks a ported crate. An empty tube means no merged work.</figcaption>
 </figure>`;
 }
 

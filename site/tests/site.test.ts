@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { share } from "../src/art.ts";
+import { ring, share } from "../src/art.ts";
 import {
   changedAreas, findExamples, isExcerpt, makeEntries, parseTitle, portingOrder, readAbilities, readCommits, readParity,
 } from "../src/data.ts";
@@ -140,6 +140,11 @@ describe("parity", () => {
     expect(share({ status: "todo", tests: 10, ported: 0 })).toBe(0);
     expect(share({ status: "partial", tests: 10, ported: 5 })).toBe(0.5);
     expect(share({ status: "ported", tests: 10, ported: 9 })).toBe(1);
+  });
+
+  test("marks only a ported crate with a tick", () => {
+    expect(ring({ status: "ported", tests: 10, ported: 10 }).text).toContain('class="tick"');
+    expect(ring({ status: "partial", tests: 10, ported: 10 }).text).not.toContain('class="tick"');
   });
 
   test("puts a crate after the crates that it uses", () => {

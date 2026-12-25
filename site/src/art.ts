@@ -27,8 +27,8 @@ const markBody = `<circle cx="15" cy="18" r="11.5"/>${level(15, 18, 10.2, 0.5)}<
 export const mark = raw(`<svg class="mark" viewBox="0 0 32 32" aria-hidden="true"><g class="line">${markBody}</g></svg>`);
 
 export const favicon =
-  `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><style>.line{fill:none;stroke:#1c5a96;stroke-width:3.4}.fluid,.moon{fill:#1c5a96;stroke:none}` +
-  `@media(prefers-color-scheme:dark){.line{stroke:#8cc4ee}.fluid,.moon{fill:#8cc4ee}}</style><g class="line">${markBody}</g></svg>`;
+  `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><style>.line{fill:none;stroke:#12201e;stroke-width:3.4}.fluid,.moon{fill:#9a1a2c;stroke:none}` +
+  `@media(prefers-color-scheme:dark){.line{stroke:#e2eae7}.fluid,.moon{fill:#cc343f}}</style><g class="line">${markBody}</g></svg>`;
 
 /** Share of a crate that is ported, from 0 to 1. */
 export function share(crate: Pick<Crate, "status" | "tests" | "ported">): number {
@@ -37,9 +37,14 @@ export function share(crate: Pick<Crate, "status" | "tests" | "ported">): number
   return Math.min(0.95, Math.max(0.01, crate.tests ? (crate.ported ?? 0) / crate.tests : 0));
 }
 
+/** A tick marks a ported crate, so that ported and partial differ in shape and not only in level. */
+const tick = (y: number) => `<path class="tick" d="M5.4 ${y}l1.9 1.9 3.3-3.9"/>`;
+
 /** A small ring for a table row. It fills like a tube. */
-export const ring = (crate: Pick<Crate, "status" | "tests" | "ported">) =>
-  raw(`<svg class="ring ${crate.status}" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6.6"/>${level(8, 8, 4.4, share(crate) && Math.max(0.35, share(crate)))}</svg>`);
+export const ring = (crate: Pick<Crate, "status" | "tests" | "ported">) => {
+  const fill = crate.status === "ported" ? level(8, 8, 5.9, 1) + tick(8.2) : level(8, 8, 4.4, share(crate) && Math.max(0.35, share(crate)));
+  return raw(`<svg class="ring ${crate.status}" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6.6"/>${fill}</svg>`);
+};
 
 /** One crate as a tube that hangs from the rack. Its length is the square root of its Rust lines. */
 export function tube(crate: Crate, longest: number): Raw {
@@ -52,6 +57,6 @@ export function tube(crate: Crate, longest: number): Raw {
   const id = `level-${crate.name}`;
   return html`<svg class="tube ${crate.status}" viewBox="0 0 16 ${length}" aria-hidden="true">${
     fill > 0 &&
-    html`<clipPath id="${id}"><path d="${raw(inside)}"/></clipPath><g clip-path="url(#${id})"><path class="fluid" d="M0 ${surface.toFixed(1)}Q8 ${(surface + 2).toFixed(1)} 16 ${surface.toFixed(1)}V${length}H0Z"/></g>`
+    html`<clipPath id="${id}"><path d="${raw(inside)}"/></clipPath><g clip-path="url(#${id})"><path class="fluid" d="M0 ${surface.toFixed(1)}Q8 ${(surface + 2).toFixed(1)} 16 ${surface.toFixed(1)}V${length}H0Z"/></g>${crate.status === "ported" && raw(tick(surface + 5))}`
   }<path class="glass" d="M1 1.5H15M2.5 1.5V${(bottom - 5.5).toFixed(1)}a5.5 5.5 0 0 0 11 0V1.5"/></svg>`;
 }
