@@ -45,7 +45,10 @@ function summary({ crates: all }: Site) {
   const deferred = all.filter(isDeferred);
   const crates = all.filter((c) => !isDeferred(c));
   const inScope = deferred.length > 0 && "In scope: ";
-  const scope = deferred.length > 0 && html`<p>Full source: ${size(all)}. Deferred: ${size(deferred)}. The scope was cut to defer features that are off by default or experimental, so the smaller total does not mean that more code was ported.</p>`;
+  // The names and the reasons come from parity.json, so a new scope needs no change here.
+  const reasons = [...Map.groupBy(deferred, (c) => c.note || "No reason is recorded.")];
+  const scope = deferred.length > 0 && html`<p>Full source: ${size(all)}. Deferred: ${size(deferred)}. The scope was cut for the reasons below, so the smaller total does not mean that more code was ported.</p>
+<ul class="reasons">${reasons.map(([note, group]) => html`<li>${group.map((c, i) => html`${i > 0 && ", "}<a href="#${shortName(c.name)}">${shortName(c.name)}</a>`)}: ${note}</li>`)}</ul>`;
   const count = (status: string) => crates.filter((c) => c.status === status).length;
   const ported = count("ported");
   const partial = count("partial");

@@ -208,6 +208,7 @@ describe("pages", () => {
     expect(page).not.toContain("In scope");
     expect(page).not.toContain("The scope was cut");
     expect(page).not.toContain("Two bars");
+    expect(page).not.toContain('class="reasons"');
   });
 
   test("count progress against the active scope, beside the full source and the deferred part", async () => {
@@ -220,6 +221,14 @@ describe("pages", () => {
     for (const [name, tests] of [["In scope", "25/60"], ["Deferred", "0/40"], ["Full source", "25/100"]]) {
       expect(page).toMatch(new RegExp(`<th scope="row">${name}</th><td class="n">[\\d,]+</td><td class="n">${tests}</td>`));
     }
+  });
+
+  test("take the reasons for the smaller scope from parity.json", async () => {
+    const page = (await render([
+      ...active, crate("chat", "deferred", 1, 0, "Not needed yet."), crate("agent", "deferred", 1, 0, "Not needed yet."), crate("mcp", "deferred", 1, 0),
+    ])).get("index.html")!;
+    const list = page.match(/<ul class="reasons">.*?<\/ul>/s)![0].replace(/<[^>]+>/g, "|").replace(/\|+/g, "|");
+    expect(list).toBe("|chat|, |agent|: Not needed yet.|mcp|: No reason is recorded.|");
   });
 
   test("show an unknown status by its name and keep the crate in scope", async () => {
