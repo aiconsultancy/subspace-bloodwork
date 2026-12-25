@@ -1,0 +1,310 @@
+{
+  "origin": {
+    "repository": "aiconsultancy/subspace",
+    "path": "subspace-framework",
+    "commit": "411dc5eac94bacddb12123d39e78334ba831b34c"
+  },
+  "crates": [
+    {
+      "name": "subspace-framework",
+      "source": "src",
+      "rust_lines": 82,
+      "rust_tests": 0,
+      "ported_tests": 0,
+      "status": "dropped",
+      "note": "It only re-exports the other crates behind Cargo features. Blood has neither; a program lists the packages it uses."
+    },
+    {
+      "name": "subspace-dashboard",
+      "source": "board-kit/dashboard",
+      "target": "board-kit/dashboard",
+      "package": "dashboard",
+      "rust_lines": 77274,
+      "rust_tests": 879,
+      "ported_tests": 0,
+      "status": "todo"
+    },
+    {
+      "name": "subspace-lucide",
+      "source": "board-kit/lucide",
+      "target": "board-kit/lucide",
+      "package": "lucide",
+      "rust_lines": 142,
+      "rust_tests": 1,
+      "ported_tests": 0,
+      "status": "todo"
+    },
+    {
+      "name": "subspace-client-github",
+      "source": "clients/github",
+      "target": "clients/github",
+      "package": "client-github",
+      "rust_lines": 17306,
+      "rust_tests": 224,
+      "ported_tests": 0,
+      "status": "todo"
+    },
+    {
+      "name": "subspace-client-test-support",
+      "source": "clients/test-support",
+      "target": "clients/test-support",
+      "package": "client-test-support",
+      "rust_lines": 159,
+      "rust_tests": 0,
+      "ported_tests": 0,
+      "status": "todo"
+    },
+    {
+      "name": "subspace-shell",
+      "source": "host/app",
+      "target": "host/app",
+      "package": "shell",
+      "rust_lines": 57764,
+      "rust_tests": 724,
+      "ported_tests": 0,
+      "status": "todo"
+    },
+    {
+      "name": "subspace-board-command",
+      "source": "host/board-command",
+      "target": "host/board-command",
+      "package": "board-command",
+      "rust_lines": 2829,
+      "rust_tests": 51,
+      "ported_tests": 0,
+      "status": "todo"
+    },
+    {
+      "name": "subspace-chat",
+      "source": "host/chat",
+      "target": "host/chat",
+      "package": "chat",
+      "rust_lines": 12903,
+      "rust_tests": 187,
+      "ported_tests": 0,
+      "status": "todo"
+    },
+    {
+      "name": "subspace-mcp",
+      "source": "host/mcp",
+      "target": "host/mcp",
+      "package": "mcp",
+      "rust_lines": 3942,
+      "rust_tests": 56,
+      "ported_tests": 0,
+      "status": "todo"
+    },
+    {
+      "name": "subspace-report-issue",
+      "source": "host/report-issue",
+      "target": "host/report-issue",
+      "package": "report-issue",
+      "rust_lines": 4429,
+      "rust_tests": 53,
+      "ported_tests": 0,
+      "status": "todo"
+    },
+    {
+      "name": "subspace-search-ui",
+      "source": "host/search-ui",
+      "target": "host/search-ui",
+      "package": "search-ui",
+      "rust_lines": 1789,
+      "rust_tests": 15,
+      "ported_tests": 0,
+      "status": "todo"
+    },
+    {
+      "name": "subspace-update",
+      "source": "host/update",
+      "target": "host/update",
+      "package": "update",
+      "rust_lines": 3883,
+      "rust_tests": 84,
+      "ported_tests": 0,
+      "status": "todo"
+    },
+    {
+      "name": "subspace-agent",
+      "source": "runtimes/agent",
+      "target": "runtimes/agent",
+      "package": "agent",
+      "rust_lines": 20399,
+      "rust_tests": 248,
+      "ported_tests": 0,
+      "status": "todo"
+    },
+    {
+      "name": "subspace-account",
+      "source": "services/account",
+      "target": "services/account",
+      "package": "account",
+      "rust_lines": 736,
+      "rust_tests": 7,
+      "ported_tests": 0,
+      "status": "todo"
+    },
+    {
+      "name": "subspace-agent-model",
+      "source": "services/agent-model",
+      "target": "services/agent-model",
+      "package": "agent-model",
+      "rust_lines": 51,
+      "rust_tests": 0,
+      "ported_tests": 0,
+      "status": "ported"
+    },
+    {
+      "name": "subspace-agent-tools",
+      "source": "services/agent-tools",
+      "target": "services/agent-tools",
+      "package": "agent-tools",
+      "rust_lines": 3411,
+      "rust_tests": 46,
+      "ported_tests": 0,
+      "status": "todo"
+    },
+    {
+      "name": "subspace-auth-return",
+      "source": "services/auth-return",
+      "target": "services/auth-return",
+      "package": "auth-return",
+      "rust_lines": 90,
+      "rust_tests": 1,
+      "ported_tests": 1,
+      "status": "ported"
+    },
+    {
+      "name": "subspace-charts",
+      "source": "services/charts",
+      "target": "services/charts",
+      "package": "charts",
+      "rust_lines": 1247,
+      "rust_tests": 20,
+      "ported_tests": 15,
+      "status": "partial",
+      "note": "The Flint compiler and its five tests are not ported yet."
+    },
+    {
+      "name": "subspace-contracts",
+      "source": "services/contracts",
+      "target": "services/contracts",
+      "package": "contracts",
+      "rust_lines": 2030,
+      "rust_tests": 36,
+      "ported_tests": 36,
+      "status": "ported"
+    },
+    {
+      "name": "subspace-core",
+      "source": "services/core",
+      "target": "services/core",
+      "package": "core",
+      "rust_lines": 21779,
+      "rust_tests": 392,
+      "ported_tests": 0,
+      "status": "todo"
+    },
+    {
+      "name": "subspace-entra-auth",
+      "source": "services/entra-auth",
+      "target": "services/entra-auth",
+      "package": "entra-auth",
+      "rust_lines": 1557,
+      "rust_tests": 20,
+      "ported_tests": 0,
+      "status": "todo"
+    },
+    {
+      "name": "subspace-github-auth",
+      "source": "services/github-auth",
+      "target": "services/github-auth",
+      "package": "github-auth",
+      "rust_lines": 1571,
+      "rust_tests": 19,
+      "ported_tests": 0,
+      "status": "todo"
+    },
+    {
+      "name": "subspace-product",
+      "source": "services/product",
+      "target": "services/product",
+      "package": "product",
+      "rust_lines": 2678,
+      "rust_tests": 63,
+      "ported_tests": 61,
+      "status": "ported",
+      "note": "Two tests cover the release_channel! macro. Blood has no compile-time environment lookup, so an app passes its channel instead."
+    },
+    {
+      "name": "subspace-search",
+      "source": "services/search",
+      "target": "services/search",
+      "package": "search",
+      "rust_lines": 5562,
+      "rust_tests": 60,
+      "ported_tests": 0,
+      "status": "todo"
+    },
+    {
+      "name": "subspace-search-onnx",
+      "source": "services/search-onnx",
+      "target": "services/search-onnx",
+      "package": "search-onnx",
+      "rust_lines": 780,
+      "rust_tests": 14,
+      "ported_tests": 0,
+      "status": "todo"
+    },
+    {
+      "name": "subspace-web",
+      "source": "services/web",
+      "target": "services/web",
+      "package": "web",
+      "rust_lines": 689,
+      "rust_tests": 7,
+      "ported_tests": 0,
+      "status": "todo"
+    },
+    {
+      "name": "subspace-workos-auth",
+      "source": "services/workos-auth",
+      "target": "services/workos-auth",
+      "package": "workos-auth",
+      "rust_lines": 1978,
+      "rust_tests": 25,
+      "ported_tests": 0,
+      "status": "todo"
+    },
+    {
+      "name": "subspace-component-gallery-board",
+      "source": "spaces/component-gallery",
+      "target": "spaces/component-gallery",
+      "package": "component-gallery-board",
+      "rust_lines": 15017,
+      "rust_tests": 54,
+      "ported_tests": 0,
+      "status": "todo"
+    }
+  ],
+  "vendored": [
+    {
+      "name": "gpui-base",
+      "source": "vendor/gpui-base",
+      "rust_lines": 164117,
+      "rust_tests": 2002,
+      "ported_tests": 0,
+      "status": "replaced",
+      "note": "Blood's ui package"
+    },
+    {
+      "name": "markdown",
+      "source": "vendor/markdown",
+      "rust_lines": 42540,
+      "rust_tests": 53,
+      "ported_tests": 0,
+      "status": "replaced",
+      "note": "Blood's md package"
+    }
+  ]
+}

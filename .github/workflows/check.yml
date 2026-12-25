@@ -34,3 +34,4 @@ jobs:
       - run: blood check
       - run: blood lint
       - run: blood test
+      - run: blood run port_check.main -- parity

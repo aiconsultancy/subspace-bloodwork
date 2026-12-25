@@ -1,0 +1,156 @@
+/// Finds the packages of this repository, and the crates of the Rust workspace it ports.
+namespace port_check
+
+/// The folders that hold ported packages. `apps/` holds this repository's own programs.
+pub const LAYERS: [str; 6] = ["services", "clients", "board-kit", "runtimes", "host", "spaces"]
+
+/// One Blood package in this repository.
+@derive(Eq, Show)
+pub struct Package {
+    /// The folder, relative to the repository, with `/`.
+    pub folder: str
+    pub manifest: Manifest
+    /// The titles of the tests that run.
+    pub tests: Vec<str>
+}
+
+/// The `.blood` or `.rs` text below a crate's or package's folder.
+@derive(Eq, Show)
+pub struct Crate {
+    pub folder: str
+    /// Newlines in its `.rs` files, as `wc -l` counts them.
+    pub lines: u64
+    /// The names of its test functions.
+    pub tests: Vec<str>
+}
+
+/// A `package.blood` that this tool cannot read.
+@derive(Eq)
+pub struct PackageError {
+    pub path: str
+    pub error: ManifestError
+}
+
+impl std.Show for PackageError {
+    fn show(e: Self, mut s: str) { s.push("${e.path}: ${e.error}") }
+}
+
+/// The names in `folder`, sorted, that are folders (or, without `folders`, files).
+priv fn names_in(folder: str, folders: bool) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names: Vec<str> = []
+    for entry in std.sys.Fs.list(folder)? {
+        let wanted = if folders { entry.kind is .Dir } else { entry.kind is .File }
+        if wanted && !entry.name.starts_with(".") { names.push(entry.name.clone()) }
+    }
+    names.sort()
+    names
+}
+
+/// Adds each file below `folder` whose name ends in `suffix`. A folder that holds `boundary` is
+/// another package, and `target` is Cargo's output.
+priv fn add_files(folder: str, suffix: str, boundary: str, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for name in names_in(folder, false)? {
+        if name.ends_with(suffix) { out.push(std.path.join(folder, name)) }
+    }
+    for name in names_in(folder, true)? {
+        let inner = std.path.join(folder, name)
+        if name != "target" && !std.sys.Fs.exists(std.path.join(inner, boundary))? {
+            add_files(inner, suffix, boundary, mut out)?
+        }
+    }
+}
+
+/// The packages in the layer folders of the repository at `root`, one level deep.
+pub fn read_packages(root: str) -> Vec<Package> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, PackageError } {
+    let packages: Vec<Package> = []
+    for layer in LAYERS {
+        let parent = std.path.join(root, layer)
+        if !std.sys.Fs.exists(parent)? { continue }
+        for name in names_in(parent, true)? {
+            let folder = std.path.join(parent, name)
+            let path = std.path.join(folder, "package.blood")
+            if !std.sys.Fs.exists(path)? { continue }
+            let text = std.sys.Fs.read_text(path)?
+            let manifest = try { Manifest.parse(text)? } catch {
+                ManifestError { line, message } => fail PackageError { path, error: ManifestError { line, message } }
+            }
+            let files: Vec<str> = []
+            add_files(folder, ".blood", "package.blood", mut files)?
+            let tests: Vec<str> = []
+            for file in files { add_blood_tests(std.sys.Fs.read_text(file)?, mut tests) }
+            packages.push(Package { folder: "$layer/$name", manifest, tests })
+        }
+    }
+    packages
+}
+
+/// The Rust crate in `folder` of the workspace at `root`.
+pub fn read_crate(root: str, folder: str) -> Crate needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let files: Vec<str> = []
+    add_files(std.path.join(root, folder), ".rs", "Cargo.toml", mut files)?
+    let found = Crate { folder: folder.clone(), lines: 0, tests: [] }
+    for file in files {
+        let text = std.sys.Fs.read_text(file)?
+        for b in std.bytes.of_str(text) { if b == '\n' { found.lines += 1 } }
+        add_rust_tests(text, mut found.tests)
+    }
+    found
+}
+
+/// The folders of the Rust workspace at `root` that hold a crate, with `src` for the crate at the
+/// root itself.
+pub fn crate_folders(root: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let folders: Vec<str> = ["src"]
+    for parent in names_in(root, true)? {
+        for name in names_in(std.path.join(root, parent), true)? {
+            let folder = "$parent/$name"
+            if std.sys.Fs.exists(std.path.join(std.path.join(root, folder), "Cargo.toml"))? { folders.push(folder) }
+        }
+    }
+    folders
+}
+
+/// Adds the title of each test in Blood `source` that runs. A test under `@skip` does not.
+///
+/// greybeard: this reads lines, not syntax, so a line in a block string that starts with `test "`
+/// also counts. Use `blood test --list` if a package needs such text.
+priv fn add_blood_tests(source: str, mut out: Vec<str>) {
+    let skipped = false
+    for raw in source.lines() {
+        let line = raw.trim()
+        if line.starts_with("@") {
+            skipped = skipped || line.contains("@skip")
+        } else if line.starts_with("test \"") {
+            if !skipped { out.push(quoted(line)) }
+            skipped = false
+        } else if !line.is_empty() && !line.starts_with("//") {
+            skipped = false
+        }
+    }
+}
+
+/// The text between the first two quotes of `line`.
+priv fn quoted(line: str) -> str {
+    let start = (line.find("\"") ?? line.len() - 1) + 1
+    let end = line.find_from("\"", start) ?? line.len()
+    line[start..end].clone()
+}
+
+const RUST_TESTS: [str; 4] = ["#[test]", "#[gpui::test", "#[gpui_kit::test", "#[tokio::test"]
+
+/// Adds the name of each function in Rust `source` that a test attribute marks.
+priv fn add_rust_tests(source: str, mut out: Vec<str>) {
+    let marked = false
+    for raw in source.lines() {
+        let line = raw.trim()
+        for attribute in RUST_TESTS { if line.starts_with(attribute) { marked = true } }
+        if !marked || line.starts_with("//") { continue }
+        let at = if line.starts_with("fn ") { 0 } else { line.find(" fn ") ?? line.len() }
+        if at == line.len() { continue }
+        let rest = line[at..].trim().replace("fn ", "").trim()
+        let end: u64 = 0
+        while end < rest.len() && is_word_byte(rest.byte(end)) { end += 1 }
+        out.push(rest[0..end].clone())
+        marked = false
+    }
+}

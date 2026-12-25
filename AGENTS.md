@@ -7,8 +7,9 @@ The source is commit `411dc5ea`, under Apache-2.0. Never read or copy from
 ## Layout
 
 One Blood package replaces one Rust crate, at the same path. The package name is
-the crate name without `subspace-`: `subspace-product` in `services/product` is
-the package `product` in `services/product`, with `namespace product`.
+the crate name without `subspace-`. The namespace is the same with `_` for `-`:
+`subspace-agent-tools` in `services/agent-tools` is the package `agent-tools` in
+`services/agent-tools`, with `namespace agent_tools`.
 
 | Folder | Holds |
 | --- | --- |
@@ -46,9 +47,10 @@ These come from the Rust `AGENTS.md`. They cover `deps` and `test_deps`.
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
 blood test services/product   # inner loop
-blood check                   # the three checks CI runs
+blood check                   # this and the next three are what CI runs
 blood lint
 blood test
+blood run port_check.main -- parity
 ```
 
 `blood lint` exits 1 on a warning. Fix the code; do not add an `allow` entry.
@@ -57,6 +59,26 @@ blood test
 dependency, run `blood pkg lock`. On a merge conflict in the lock, take either
 side and run `blood pkg lock` again. Commit the result.
 
+## parity.json
+
+`parity.json` records how far the port of each crate is. The site and the
+documentation read it. Change the crate's entry in the same pull request as its
+package:
+
+- `status` is `todo`, `partial`, `ported`, `replaced` or `dropped`.
+- `ported_tests` is the number of Rust tests that have a Blood test with the same
+  name. Extra Blood tests do not count.
+- `note` gives the reason. Each status except `todo` and a complete `ported`
+  needs one.
+- `vendored` holds copies of other projects. Totals do not include them.
+
+`port-check parity` fails when a claim and the packages disagree. With a checkout
+of the Rust source it also checks the numbers and lists the tests still to port:
+
+```sh
+blood run port_check.main -- parity --source /path/to/subspace-framework
+```
+
 ## Port rules
 
 1. Read the Rust module and its tests before you write Blood.
@@ -64,7 +86,9 @@ side and run `blood pkg lock` again. Commit the result.
    text, JSON names, file names and limits.
 3. Title a ported test with the Rust test name, `_` replaced by a space:
    `fn stable_names_are_unchanged` becomes `test "stable names are unchanged"`.
-   This lets a tool match the two lists. Extra tests may have any other title.
+   `port-check` matches the two lists. When two modules of a crate use one name,
+   add the module: `test "round trips (links)"`. Extra tests may have any other
+   title.
 4. Keep every assertion of a ported test. If one cannot apply, say why in the
    package README.
 5. Record each deliberate difference from Rust in the package README.

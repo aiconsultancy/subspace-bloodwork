@@ -3,7 +3,8 @@
 An experimental port of the Subspace Framework from Rust to
 [Blood](https://github.com/anomalyco/blood).
 
-Status: started. `services/product` is ported. The other modules are not.
+Status: started. [parity.json](parity.json) records how far the port of each
+Rust crate is.
 
 The source is `subspace-framework` in
 [aiconsultancy/subspace](https://github.com/aiconsultancy/subspace), at commit
@@ -18,6 +19,7 @@ Install Blood 0.0.23 with its
 blood check
 blood lint
 blood test
+blood run port_check.main -- parity
 ```
 
 [AGENTS.md](AGENTS.md) has the layout, the layer rules and the port rules.
