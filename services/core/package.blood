@@ -2,4 +2,5 @@
 Package {
     name: "core"
     caps: []
+    test_caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio]
 }

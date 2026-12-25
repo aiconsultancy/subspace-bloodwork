@@ -202,9 +202,9 @@
       "package": "core",
       "rust_lines": 21779,
       "rust_tests": 392,
-      "ported_tests": 24,
+      "ported_tests": 28,
       "status": "partial",
-      "note": "Ported: secret, text, features, keyed_request, task_state, search and palette. The other modules are not."
+      "note": "Module by module. services/core/README.md lists the ported modules."
     },
     {
       "name": "subspace-entra-auth",
