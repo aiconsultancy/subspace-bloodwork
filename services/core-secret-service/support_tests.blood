@@ -48,7 +48,11 @@ priv fn start_session(arguments: [str]) -> Option<Session>
     let command = std.sys.command("/usr/bin/env")
     command.args.push("python3")
     command.args.push(HELPER.clone())
-    for argument in arguments { command.args.push(argument.clone()) }
+    let said = "ran: private_bus.py"
+    for argument in arguments {
+        command.args.push(argument.clone())
+        said.push(" $argument")
+    }
     let options = std.sys.SpawnOptions {
         stdin: .Pipe,
         stdout: .Capture,
@@ -64,7 +68,7 @@ priv fn start_session(arguments: [str]) -> Option<Session>
         let address = line["ready ".len()..line.len()].clone()
         name_bus(address)?
         // `blood test --show-output` shows what a test ran against.
-        std.sys.Stdio.eprintln("ran: private_bus.py ${std.text.join(arguments, " ")}")
+        std.sys.Stdio.eprintln(said)
         return .Some(Session { child, pending, address })
     }
     child.abort()
