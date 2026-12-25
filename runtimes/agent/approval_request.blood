@@ -15,6 +15,10 @@ pub struct ApprovalRequest {
     pub call_id: Option<str> = .None
     /// Who asks, and for what. The text of the agent is as it came, with its line breaks and hidden characters.
     pub summary: str
+    /// The name and the kind of the tool, such as `shell` and `execute`, when the agent sent them. They are a claim of the
+    /// agent, and nothing here checks them. So they are no part of what makes a request complete.
+    pub tool_name: Option<str> = .None
+    pub tool_kind: Option<str> = .None
     /// All arguments and content that the agent sent for the call. Empty when it sent none: the summary is then all
     /// that is known.
     pub parts: Vec<ApprovalPart> = []
@@ -114,6 +118,10 @@ priv fn CardText.take(mut t: CardText, text: str, events: EventQueue) -> str {
     kept
 }
 
+priv fn CardText.take_claim(mut t: CardText, claim: Option<str>, events: EventQueue) -> Option<str> {
+    match claim { .Some(text) => .Some(t.take(text, events)), .None => .None }
+}
+
 /// JSON text of `value`. Each text in it is masked before it is escaped, so an escape cannot hide a secret.
 priv fn CardText.take_json(mut t: CardText, value: std.json.Value, events: EventQueue) -> str {
     let clean = t.masked_value(value, events)
@@ -161,8 +169,10 @@ priv fn agent_request(request_id: str, agent: str, call: std.json.Value, options
         }
         shown.push(ApprovalOption { name: t.take(option.name, events), kind: option.kind })
     }
-    let title = call_title(call)
+    let title = filled_text_at(call, ["title"])
     let summary = t.take("$agent asks to ${title ?? "use a tool"}", events)
+    let tool_name = t.take_claim(filled_text_at(call, ["name"]), events)
+    let tool_kind = t.take_claim(filled_text_at(call, ["kind"]), events)
     let parts: Vec<ApprovalPart> = []
     if at_path(call, ["rawInput"]) is .Some(input) && !is_blank(input) { parts.push(.Arguments { json: t.take_json(input, events) }) }
     let places = [place_text(place) for place in items_at(call, ["locations"])]
@@ -178,12 +188,14 @@ priv fn agent_request(request_id: str, agent: str, call: std.json.Value, options
         }
         parts.push(t.content_part(item, events))
     }
-    // Without any word on what the call does, nobody can say yes to it.
+    // Without any word on what the call does, nobody can say yes to it. The name and the kind of a tool are no such word.
     if title is .None && parts.is_empty() { t.is_complete = false }
     ApprovalRequest {
         request_id: request_id.clone(),
         call_id: text_at(call, ["toolCallId"]),
         summary,
+        tool_name,
+        tool_kind,
         parts,
         is_complete: t.is_complete,
         is_masked: t.is_masked,
@@ -196,12 +208,6 @@ priv fn tool_request(request_id: str, summary: str, events: EventQueue) -> Appro
     let t = CardText {}
     let text = t.take(summary, events)
     ApprovalRequest { is_complete: t.is_complete, is_masked: t.is_masked, ..ApprovalRequest.new(request_id, text) }
-}
-
-priv fn call_title(call: std.json.Value) -> Option<str> {
-    let names: Vec<str> = ["title", "name", "kind"]
-    for name in names { if filled_text_at(call, [name.clone()]) is .Some(title) { return .Some(title) } }
-    .None
 }
 
 /// `null`, `{}`, `[]` or an empty text, which say nothing.

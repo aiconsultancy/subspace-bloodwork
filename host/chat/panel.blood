@@ -65,8 +65,8 @@ pub fn Card.notices(card: Card) -> Vec<(str, bool)> {
     if r.is_complete && r.parts.is_empty() {
         out.push((if r.call_id is .Some(_) { "The agent sent only this title, and no details of what it will do." } else { "The request has only this text, and no details." }, true))
     }
-    // The engine does not pass the kind of a call on, so a read and a delete of one file look the same without this.
-    if r.is_complete && r.call_id is .Some(_) && card.tool == "" { out.push(("It is not known here which tool this is. It can read, change or delete.", true)) }
+    // Without a word of the agent on the tool, a read and a delete of one file look the same.
+    if r.is_complete && r.call_id is .Some(_) && card.tool == "" && r.tool_name is .None && r.tool_kind is .None { out.push(("It is not known here which tool this is. It can read, change or delete.", true)) }
     if r.is_complete && !r.can_allow_once() { out.push(("The agent offers no approval for this one time.", false)) }
     out
 }
@@ -307,7 +307,11 @@ priv fn Panel.open(mut p: Panel, request: agent.ApprovalRequest) {
     let at: Option<u64> = match request.call_id { .Some(call_id) => running_call(p.rows, call_id), .None => .None }
     let card = Card.new(request, match at { .Some(i) => p.rows[i].tool.clone(), .None => "" })
     let asked = Asked { request_id: request.request_id.clone(), pieces: card.pieces.clone(), answer: .Waiting }
-    match at { .Some(i) => p.rows[i].asked = .Some(asked), .None => p.rows.push(asked_row(request, asked)) }
+    // A request that comes after the turn does not change the row of a call that the turn left behind.
+    match at {
+        .Some(i) if !p.rows[i].was_left => p.rows[i].asked = .Some(asked)
+        _ => p.rows.push(asked_row(request, asked))
+    }
     p.cards.push(card)
 }
 

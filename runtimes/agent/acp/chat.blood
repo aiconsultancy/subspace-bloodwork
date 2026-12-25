@@ -3,6 +3,9 @@ namespace agent
 
 /// How long Stop lets the agent finish before the turn ends here.
 priv const CANCEL_GRACE_NS: u64 = 3_000_000_000
+/// How long text that comes after a turn is collected before its row shows. Such text has no end mark, and a row for each
+/// piece would copy a long report again and again.
+priv const LATE_NS: u64 = 250_000_000
 
 /// What a request was for, so that its answer can be read.
 @derive(Eq)
@@ -71,6 +74,8 @@ pub struct AcpChat {
     replaying: bool = false
     authenticated: bool = false
     busy: bool = false
+    /// When the text that came after the turn has to show.
+    late_deadline: Option<u64> = .None
     transcript: Transcript = Transcript {}
     models: ModelOptions = ModelOptions {}
 }
@@ -91,7 +96,7 @@ pub fn AcpChat.request(mut c: AcpChat, pending: Pending, method: str, params: st
 
 /// Reads one record. A permission request goes back to the engine, which asks the person.
 pub fn AcpChat.receive(mut c: AcpChat, record: std.json.Value, events: EventQueue) -> Option<PermissionAsk>
-    needs { AgentProcesses, agent_tools.ChatToolServer, std.Log } fails { ChatError } {
+    needs { AgentProcesses, agent_tools.ChatToolServer, std.sys.Clock, std.Log } fails { ChatError } {
     match classify(record) {
         .Response { id, result } => {
             // An answer to no request changes nothing.
@@ -143,7 +148,7 @@ priv fn AcpChat.refused(c: AcpChat, pending: Pending, error: RpcError) -> ChatEr
     .Refused { request: pending.clone(), error: error.clone(), sign_in: c.capabilities.sign_in.clone() }
 }
 
-priv fn AcpChat.update(mut c: AcpChat, update: std.json.Value, events: EventQueue) {
+priv fn AcpChat.update(mut c: AcpChat, update: std.json.Value, events: EventQueue) needs { std.sys.Clock } {
     if c.recovering && c.replaying { return }
     match text_at(update, ["sessionUpdate"]) ?? "" {
         "session_info_update" => c.retitle(text_at(update, ["title"]), events),
@@ -153,12 +158,34 @@ priv fn AcpChat.update(mut c: AcpChat, update: std.json.Value, events: EventQueu
             c.publish_models(events)
         },
         _ => {
-            // The answer to the prompt ends a turn. Text that comes after it must not open the turn again.
-            if !c.busy && !c.replaying { return }
+            // The answer to the prompt ends a turn. What comes after it must not open the turn again.
+            if !c.busy && !c.replaying {
+                c.update_late(update, events)
+                return
+            }
             let outputs = c.transcript.apply(update, c.replaying)
             if c.replaying { fold_rows(mut c.entries, outputs.view_of()) } else { c.emit(outputs.view_of(), events) }
         },
     }
+}
+
+/// Shows what the agent sends while no turn runs. Before the chat is ready it is lost: the history comes then.
+priv fn AcpChat.update_late(mut c: AcpChat, update: std.json.Value, events: EventQueue) needs { std.sys.Clock } {
+    if !c.ready { return }
+    let rows = c.transcript.apply_late(update)
+    c.emit(rows.view_of(), events)
+    if c.transcript.open is .None {
+        c.late_deadline = .None
+    } else if c.late_deadline is .None {
+        c.late_deadline = .Some(std.sys.Clock.now().saturating_add(LATE_NS))
+    }
+}
+
+/// Shows the text that came after the turn so far. More of it goes into the same row.
+pub fn AcpChat.show_late(mut c: AcpChat, events: EventQueue) {
+    if c.late_deadline is .None { return }
+    c.late_deadline = .None
+    if c.transcript.open_row() is .Some(row) { c.emit([.Row { row }], events) }
 }
 
 pub fn AcpChat.retitle(mut c: AcpChat, title: Option<str>, events: EventQueue) {
@@ -364,6 +391,7 @@ pub fn AcpChat.send(mut c: AcpChat, text: str, context: [agent_model.ContextRef]
             ("data", string(std.enc.base64_str(image.data.view_of(), .Standard))),
         ]))
     }
+    c.late_deadline = .None
     let rows = c.transcript.user(message)
     c.emit(rows.view_of(), events)
     c.request(.Prompt, "session/prompt", object([("sessionId", string(c.session ?? "")), ("prompt", list(blocks))]))?
@@ -423,6 +451,7 @@ priv fn AcpChat.asked(mut c: AcpChat, id: std.json.Value, method: str, params: s
     let generation = std.sync.next_unique_id()
     c.permissions.push(OpenPermission { request: id.clone(), generation })
     let call = c.transcript.described_call(at_path(params, ["toolCall"]) ?? std.json.Value.Null)
+    c.transcript.note_request(call)
     .Some(PermissionAsk {
         request: id.clone(),
         generation,

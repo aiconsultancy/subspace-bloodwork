@@ -135,6 +135,16 @@ test "the tool shows when the title does not say it" {
     for tool in ["Run", ""] { assert request_pieces(request, tool)[1] is .Head { label, .. } && label == "Files and places" }
 }
 
+test "the name and the kind of a tool show as claims of the agent" {
+    let request = agent.ApprovalRequest { tool_name: .Some("shell"), tool_kind: .Some("exec\u{200b}ute"), ..asking([.Places { paths: ["/work/notes.txt"] }]) }
+    let pieces = request_pieces(request, "")
+    assert pieces[1] == .Head { label: "Tool, as the agent says", about: "shell", note: "the app cannot check this" }
+    assert pieces[2] == .Head { label: "Kind of action, as the agent says", about: "exec\\u{200b}ute", note: "the app cannot check this" }
+    // Two names that differ both show; the same name shows one time.
+    assert request_pieces(request, "read").len() == pieces.len() + 1
+    assert request_pieces(request, "shell").len() == pieces.len()
+}
+
 test "a file change comes first, and its text does not come a second time" {
     let after = "one\ntwo\n"
     let json = "{\"content\":${std.json.encode(after)},\"mode\":\"one\"}"

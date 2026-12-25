@@ -75,6 +75,8 @@ test "every text of a tool row and an approval is redacted" {
             .Change { path: "ghp_example6", before: .Some("opaque-service-credential"), after: "gho_example7" },
             .Places { paths: ["/tmp/ghp_example8"] },
         ],
+        tool_name: .Some("ghp_example9"),
+        tool_kind: .Some("opaque-service-credential"),
         options: [ApprovalOption { name: "Allow opaque-service-credential", kind: .AllowOnce }],
         ..ApprovalRequest.new("r", "Post opaque-service-credential")
     }

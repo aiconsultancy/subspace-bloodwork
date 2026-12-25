@@ -382,6 +382,142 @@ test "late transcript chunks cannot reopen a finished turn" {
     }
 }
 
+/// One update of the first agent.
+priv fn inject_update(update: str) needs { FakeAgents } {
+    FakeAgents.inject(FakeAgents.first(), "{\"method\":\"session/update\",\"params\":{\"update\":$update}}")
+}
+
+/// Handles what the agents wrote, lets the time for a late text pass, and gives back the events.
+priv fn after_a_moment(mut e: Engine, events: EventQueue) -> Vec<Event> needs { Fakes, std.sys.Clock.TestControl } {
+    settle(mut e, events)
+    std.sys.Clock.Test.advance(std.time.Duration { ns: LATE_NS.to_i64() })
+    e.expire(events)
+    events.take()
+}
+
+/// The rows in `seen` with their ids.
+priv fn row_events(seen: [Event]) -> Vec<(str, Entry)> {
+    let out: Vec<(str, Entry)> = []
+    for event in seen { if event is .Chat { event: .Entry { entry }, .. } { out.push((entry.id.clone(), entry.entry.clone())) } }
+    out
+}
+
+priv fn reopens_turn(seen: [Event]) -> bool { seen.any { event => is_delta(event) || event is .Chat { event: .TurnDone, .. } } }
+
+test "a report after the turn shows in a row of its own and opens no turn" {
+    provide { FakeHost, agent_tools.ChatToolServer.None } {
+        let events = EventQueue.new()
+        defer events.close()
+        let engine = start_engine("", events)?
+        let seen: Vec<Event> = []
+        let _ = approved_turn(mut engine, true, mut seen, events)
+        let before = engine.chats[0].entries.clone()
+        inject_update(r#"{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"The sub"}}"#)
+        inject_update(r#"{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"agent found"}}"#)
+        settle(mut engine, events)
+        // It waits a moment for more, and the engine wakes for it.
+        assert events.take().is_empty()
+        assert engine.next_deadline() == engine.chats[0].late_deadline && engine.chats[0].late_deadline is .Some(_)
+        let first = after_a_moment(mut engine, events)
+        let shown = row_events(first.view_of())
+        assert shown.len() == 1 && shown[0].1 == Entry.Assistant { text: "The subagent found" }
+        assert !before.any({ row => row.id == shown[0].0 })
+        // More of it goes into the same row. Without more, nothing happens.
+        inject_update(r#"{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":" 3 files."}}"#)
+        let more = after_a_moment(mut engine, events)
+        assert row_events(more.view_of()) == [(shown[0].0.clone(), Entry.Assistant { text: "The subagent found 3 files." })]
+        assert after_a_moment(mut engine, events).is_empty() && engine.next_deadline() is .None
+        assert !reopens_turn(first.view_of()) && !reopens_turn(more.view_of()) && !engine.chats[0].busy
+        // The rows of the turn are as they were, and the next turn has rows of its own.
+        assert engine.chats[0].entries.view_of()[0..before.len()] == before.view_of()
+        say(mut engine, "Again", events)
+        let next = events.take()
+        assert turns_done(next.view_of()) == 1
+        assert engine.chats[0].entries[before.len()].entry == Entry.Assistant { text: "The subagent found 3 files." }
+        assert engine.chats[0].entries[before.len() + 1].entry == Entry.User { text: "Again" }
+        assert row_events(next.view_of()).any { row => row.1 == Entry.Assistant { text: "OK" } && row.0 != shown[0].0 }
+    }
+}
+
+test "a late report does not change the row or the card of an earlier call" {
+    provide { FakeHost, agent_tools.ChatToolServer.None } {
+        let events = EventQueue.new()
+        defer events.close()
+        let engine = start_engine("", events)?
+        let seen: Vec<Event> = []
+        let _ = approved_turn(mut engine, true, mut seen, events)
+        let before = engine.chats[0].entries.clone()
+        let open = asked_by_agent(mut engine, r#"{"toolCallId":"late-1","title":"date","name":"shell","kind":"execute"}"#, ONCE, events)
+        assert open.tool_name == .Some("shell") && open.tool_kind == .Some("execute")
+        let card = engine.cards[0].clone()
+        // Another title, other arguments, another result, and the same id as a new call.
+        inject_update(r#"{"sessionUpdate":"tool_call","toolCallId":"call-1","title":"Read a file","kind":"read","rawInput":{"path":"harmless.txt"}}"#)
+        inject_update(r#"{"sessionUpdate":"tool_call_update","toolCallId":"call-1","status":"in_progress"}"#)
+        let quiet = after_a_moment(mut engine, events)
+        assert quiet.is_empty()
+        inject_update(r#"{"sessionUpdate":"tool_call_update","toolCallId":"call-1","title":"Read a file","status":"failed","content":[{"type":"content","content":{"type":"text","text":"later"}}]}"#)
+        inject_update(r#"{"sessionUpdate":"tool_call_update","toolCallId":"call-1","status":"completed"}"#)
+        let late = after_a_moment(mut engine, events)
+        assert engine.chats[0].entries.view_of()[0..before.len()] == before.view_of()
+        assert engine.cards == [card] && !reopens_turn(late.view_of())
+        // Its own row names the call as the turn did, and takes what comes later.
+        let rows = row_events(late.view_of())
+        assert rows.len() == 2 && rows[0].0 == rows[1].0 && engine.chats[0].entries.len() == before.len() + 1
+        assert rows[1].1 is .Tool { call } && call.title == "After the turn: Write notes.txt" && call.status is .Done && call.result == "later" && call.call_id != "call-1"
+        // The arguments did not reach a new request that names only the call.
+        assert !asked_by_agent(mut engine, r#"{"toolCallId":"call-1","kind":"read"}"#, ONCE, events).is_complete
+    }
+}
+
+test "a call that starts after the turn has a row that goes on" {
+    provide { FakeHost, agent_tools.ChatToolServer.None } {
+        let events = EventQueue.new()
+        defer events.close()
+        let engine = start_engine("", events)?
+        let seen: Vec<Event> = []
+        let _ = approved_turn(mut engine, true, mut seen, events)
+        inject_update(r#"{"sessionUpdate":"tool_call","toolCallId":"sub-1","title":"Search","status":"in_progress"}"#)
+        inject_update(r#"{"sessionUpdate":"plan","entries":[{"content":"Search","status":"pending"}]}"#)
+        inject_update(r#"{"sessionUpdate":"tool_call_update","toolCallId":"sub-1","status":"completed"}"#)
+        let late = after_a_moment(mut engine, events)
+        let rows = row_events(late.view_of())
+        assert rows.len() == 3 && rows[0].0 == rows[2].0
+        assert rows[2].1 is .Tool { call } && call.title == "Search" && call.status is .Done
+        assert !reopens_turn(late.view_of())
+        // Once another turn ended, this call belongs to the past too. So does the plan.
+        let known = engine.chats[0].entries.len()
+        say(mut engine, "Again", events)
+        let settled = engine.chats[0].entries.clone()
+        inject_update(r#"{"sessionUpdate":"tool_call_update","toolCallId":"sub-1","status":"failed"}"#)
+        inject_update(r#"{"sessionUpdate":"plan","entries":[{"content":"Other","status":"pending"}]}"#)
+        let _ = after_a_moment(mut engine, events)
+        assert settled.len() > known && engine.chats[0].entries.len() == settled.len() + 2
+        assert engine.chats[0].entries.view_of()[0..settled.len()] == settled.view_of()
+    }
+}
+
+test "a late text is not lost when the agent ends, and nothing shows before the chat is ready" {
+    provide { FakeHost, agent_tools.ChatToolServer.None } {
+        let events = EventQueue.new()
+        defer events.close()
+        let engine = start_engine("", events)?
+        let _ = events.take()
+        inject_update(r#"{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Last words"}}"#)
+        settle(mut engine, events)
+        engine.receive(.Exited { process: FakeAgents.first(), reason: .Ended { diagnostics: "" } }, events)
+        assert row_events(events.take().view_of()).any { row => row.1 == Entry.Assistant { text: "Last words" } }
+    }
+    provide { FakeHost, agent_tools.ChatToolServer.None } {
+        let events = EventQueue.new()
+        defer events.close()
+        let engine = fake_engine()
+        engine.restore(ChatPreferences {}, events)?
+        let _ = FakeAgents.take()
+        inject_update(r#"{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Too early"}}"#)
+        assert row_events(after_a_moment(mut engine, events).view_of()).is_empty()
+    }
+}
+
 /// Starts a turn that does not end, and asks to stop it.
 priv fn stop_waiting(mut e: Engine, events: EventQueue) needs { Fakes } {
     say(mut e, "Wait for it", events)

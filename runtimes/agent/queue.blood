@@ -226,12 +226,18 @@ priv fn Waiting.sanitized_chat(w: Waiting, event: ChatEvent) -> ChatEvent {
 priv fn Waiting.sanitized_request(w: Waiting, request: ApprovalRequest) -> ApprovalRequest {
     let clean = ApprovalRequest {
         summary: w.redacted(request.summary),
+        tool_name: w.redacted_claim(request.tool_name),
+        tool_kind: w.redacted_claim(request.tool_kind),
         parts: [w.sanitized_part(part) for part in request.parts],
         options: [ApprovalOption { name: w.redacted(option.name), kind: option.kind } for option in request.options],
         ..request.clone()
     }
     if clean != request { clean.is_masked = true }
     clean
+}
+
+priv fn Waiting.redacted_claim(w: Waiting, claim: Option<str>) -> Option<str> {
+    match claim { .Some(text) => .Some(w.redacted(text)), .None => .None }
 }
 
 priv fn Waiting.sanitized_part(w: Waiting, part: ApprovalPart) -> ApprovalPart {

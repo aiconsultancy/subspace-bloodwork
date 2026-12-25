@@ -108,7 +108,38 @@ test "a request that does not say what the call does is not complete" {
     }
     // A title alone is all that some agents send.
     assert card_for("{\"title\":\"npm install\"}", events).is_complete
-    assert card_for("{\"kind\":\"delete\",\"locations\":[{\"path\":\"/w/a\"}]}", events).summary == "OpenCode asks to delete"
+    assert card_for("{\"kind\":\"delete\",\"locations\":[{\"path\":\"/w/a\"}]}", events).is_complete
+}
+
+test "the name and the kind of a tool are claims beside the request" {
+    let events = EventQueue.new()
+    defer events.close()
+    events.remember_secret(core.Secret.new("opaque-credential"))
+    let request = card_for(r#"{"toolCallId":"c","title":"date","name":"shell\nrm","kind":"execute","rawInput":{"command":"date"}}"#, events)
+    assert request.tool_name == .Some("shell\nrm") && request.tool_kind == .Some("execute")
+    assert request.summary == "OpenCode asks to date" && request.is_complete && !request.is_masked
+    // They say nothing about what the call does, so they complete nothing, and they are no title.
+    let cases: Vec<str> = [
+        r#"{"toolCallId":"c","name":"read","kind":"read"}"#, r#"{"kind":"read"}"#, r#"{"name":"read","rawInput":{},"content":[]}"#,
+    ]
+    for call in cases {
+        let bare = card_for(call, events)
+        std.test.assert_eq(call, bare.is_complete || bare.can_allow_once(), false)
+        assert bare.summary == "OpenCode asks to use a tool"
+    }
+    // Text that is cut stays cut, whatever the tool is.
+    let long = "x".repeat(APPROVAL_TEXT_LIMIT)
+    assert !card_for("{\"title\":\"W\",\"name\":\"read\",\"kind\":\"read\",\"rawInput\":{\"a\":\"$long\"}}", events).is_complete
+    // They are masked and bounded as everything else.
+    for field in ["name", "kind"] {
+        let masked = card_for("{\"title\":\"W\",\"$field\":\"opaque-credential ghp_example\"}", events)
+        assert masked.is_masked && !"$masked".contains("opaque-credential") && !"$masked".contains("_example")
+        let cut = card_for("{\"title\":\"W\",\"$field\":\"$long\"}", events)
+        assert !cut.is_complete && "$cut".len() < APPROVAL_TEXT_LIMIT + 4_096
+    }
+    // What is no text, or empty, is no claim.
+    let odd = card_for(r#"{"title":"W","name":" ","kind":7}"#, events)
+    assert odd.tool_name is .None && odd.tool_kind is .None
 }
 
 test "a card has the exact answers of the agent" {
