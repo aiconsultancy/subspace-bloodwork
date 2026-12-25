@@ -1,0 +1,49 @@
+namespace charts
+
+test "a series reports its extent over values and points" {
+    let values = Series { label: "web", values: [.Some(3.0), .None, .Some(-1.5)] }
+    assert values.extent() == .Some(Extent { min: -1.5, max: 3.0 })
+    let points = Series { label: "api", points: [Point { x: 1.0, y: 9.0 }, Point { x: 2.0, y: 4.0 }] }
+    assert points.extent() == .Some(Extent { min: 4.0, max: 9.0 })
+    assert Series { label: "gap", values: [.None] }.extent() == .None
+}
+
+test "a point chart is the one whose series carry points" {
+    let categories = ChartModel { labels: ["Mon"], series: [Series { label: "web", values: [.Some(1.0)] }] }
+    assert !categories.is_point_chart()
+    assert categories.value_count() == 1
+    let points = ChartModel { kind: .Scatter, series: [Series { label: "api", points: [Point { x: 1.0, y: 2.0 }] }] }
+    assert points.is_point_chart()
+    assert !points.is_empty()
+}
+
+test "the description names the title, the kind and the size" {
+    let model = ChartModel {
+        stacked: true,
+        title: "Daily cost",
+        labels: ["Mon", "Tue"],
+        series: [Series { label: "web", values: [.Some(1.0), .Some(2.0)] }],
+    }
+    assert model.description() == "Daily cost, stacked bar chart, 1 series, 2 values"
+    assert ChartModel.default().description() == "bar chart, 0 series, 0 values"
+}
+
+test "the model round trips through JSON for the gallery file" {
+    let model = ChartModel {
+        kind: .Doughnut,
+        orientation: .Horizontal,
+        stacked: true,
+        title: "Top services",
+        subtitle: "USD, amortized",
+        labels: ["AKS"],
+        category_axis_title: "service",
+        value_axis_title: "cost",
+        series: [Series { label: "AKS", values: [.Some(12.5)], color: .Some(0x36a2eb) }],
+        x_scale: .Timestamp,
+        legend: true,
+        format: .Currency { code: "USD" },
+    }
+    let json = std.json.encode(model)
+    assert std.json.decode<ChartModel>(json)? == model
+    assert json == "{\"kind\":\"doughnut\",\"orientation\":\"horizontal\",\"stacked\":true,\"title\":\"Top services\",\"subtitle\":\"USD, amortized\",\"labels\":[\"AKS\"],\"categoryAxisTitle\":\"service\",\"valueAxisTitle\":\"cost\",\"series\":[{\"label\":\"AKS\",\"values\":[12.5],\"color\":3580651}],\"xScale\":\"timestamp\",\"legend\":true,\"format\":{\"currency\":{\"code\":\"USD\"}}}"
+}
