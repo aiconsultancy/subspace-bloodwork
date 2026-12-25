@@ -51,7 +51,7 @@ provide { std.sys.Host, core_secret_service.LibSecret, core_secret_service.Live 
 
 libsecret has less code of our own where a mistake loses a secret. Its cost is C in the process.
 
-A third way is to start `secret-tool`, as this package does for `gh`. It gives exit code 1 for a
+A third way is to start `secret-tool`, as `core.credentials` does for `gh`. It gives exit code 1 for a
 secret that is missing and for a prompt that was cancelled, so it cannot say what is wrong.
 
 This package is separate from `core` because in Blood each package on the way to native code must
