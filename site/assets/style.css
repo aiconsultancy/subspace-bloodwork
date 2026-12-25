@@ -171,6 +171,7 @@ summary:hover h3 { text-decoration: underline; text-decoration-thickness: 1px; t
 
 /* Evaluation */
 .topic > div > h3 { font-size: 1.1875rem; margin: 2.25rem 0 .75rem; }
+.topic > div > h3:first-child { margin-top: 0; }
 .verdict { display: inline-flex; align-items: center; gap: .45rem; font: 600 1rem/1.4 var(--display); white-space: nowrap; }
 .verdict svg { width: 1.125rem; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
 .verdict .half { fill: currentColor; stroke: none; }

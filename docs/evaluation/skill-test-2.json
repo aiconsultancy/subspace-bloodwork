@@ -1,0 +1,195 @@
+{
+ "about": "Repeated skills test, 25 December 2026, with suco 8b258cc and one small model. Ten other runs are left out: four had an old package.lock, and six had a rule that could be read in two ways.",
+ "runs": [
+  {
+   "task": "missing tests",
+   "help": "script",
+   "run": 1,
+   "correct": true,
+   "tool_calls": 2,
+   "tokens": 34336,
+   "tokens_of_the_first_step": 9635,
+   "seconds": 9.5
+  },
+  {
+   "task": "missing tests",
+   "help": "script",
+   "run": 2,
+   "correct": true,
+   "tool_calls": 3,
+   "tokens": 50019,
+   "tokens_of_the_first_step": 9635,
+   "seconds": 13.9
+  },
+  {
+   "task": "checks",
+   "help": "script",
+   "run": 1,
+   "correct": true,
+   "tool_calls": 3,
+   "tokens": 43001,
+   "tokens_of_the_first_step": 9598,
+   "seconds": 21.5
+  },
+  {
+   "task": "checks",
+   "help": "script",
+   "run": 2,
+   "correct": true,
+   "tool_calls": 2,
+   "tokens": 31061,
+   "tokens_of_the_first_step": 9598,
+   "seconds": 19.6
+  },
+  {
+   "task": "checks",
+   "help": "script",
+   "run": 3,
+   "correct": true,
+   "tool_calls": 3,
+   "tokens": 42914,
+   "tokens_of_the_first_step": 9598,
+   "seconds": 21.6
+  },
+  {
+   "task": "missing tests",
+   "help": "suco",
+   "run": 1,
+   "correct": true,
+   "tool_calls": 7,
+   "tokens": 167230,
+   "tokens_of_the_first_step": 9921,
+   "seconds": 26.8
+  },
+  {
+   "task": "missing tests",
+   "help": "suco",
+   "run": 2,
+   "correct": true,
+   "tool_calls": 6,
+   "tokens": 142021,
+   "tokens_of_the_first_step": 9921,
+   "seconds": 24.5
+  },
+  {
+   "task": "missing tests",
+   "help": "suco",
+   "run": 3,
+   "correct": true,
+   "tool_calls": 6,
+   "tokens": 126140,
+   "tokens_of_the_first_step": 9921,
+   "seconds": 22.6
+  },
+  {
+   "task": "missing tests",
+   "help": "suco",
+   "run": 4,
+   "correct": true,
+   "tool_calls": 4,
+   "tokens": 65161,
+   "tokens_of_the_first_step": 9921,
+   "seconds": 15.0
+  },
+  {
+   "task": "missing tests",
+   "help": "suco",
+   "run": 5,
+   "correct": true,
+   "tool_calls": 7,
+   "tokens": 174552,
+   "tokens_of_the_first_step": 9921,
+   "seconds": 20.0
+  },
+  {
+   "task": "checks",
+   "help": "suco",
+   "run": 1,
+   "correct": true,
+   "tool_calls": 3,
+   "tokens": 62627,
+   "tokens_of_the_first_step": 9884,
+   "seconds": 23.1
+  },
+  {
+   "task": "checks",
+   "help": "suco",
+   "run": 2,
+   "correct": true,
+   "tool_calls": 9,
+   "tokens": 119353,
+   "tokens_of_the_first_step": 9884,
+   "seconds": 27.7
+  },
+  {
+   "task": "checks",
+   "help": "suco",
+   "run": 3,
+   "correct": true,
+   "tool_calls": 5,
+   "tokens": 78340,
+   "tokens_of_the_first_step": 9884,
+   "seconds": 26.0
+  },
+  {
+   "task": "one function in two repositories",
+   "help": "script copied into both",
+   "run": 1,
+   "correct": true,
+   "tool_calls": 4,
+   "tokens": 41187,
+   "tokens_of_the_first_step": 9532,
+   "seconds": 7.0
+  },
+  {
+   "task": "one function in two repositories",
+   "help": "script copied into both",
+   "run": 2,
+   "correct": true,
+   "tool_calls": 3,
+   "tokens": 40658,
+   "tokens_of_the_first_step": 9535,
+   "seconds": 5.9
+  },
+  {
+   "task": "one function in two repositories",
+   "help": "skill in the home folder",
+   "run": 1,
+   "correct": true,
+   "tool_calls": 4,
+   "tokens": 41054,
+   "tokens_of_the_first_step": 9532,
+   "seconds": 6.0
+  },
+  {
+   "task": "one function in two repositories",
+   "help": "skill in the home folder",
+   "run": 2,
+   "correct": true,
+   "tool_calls": 4,
+   "tokens": 41075,
+   "tokens_of_the_first_step": 9535,
+   "seconds": 6.4
+  },
+  {
+   "task": "one function in two repositories",
+   "help": "suco",
+   "run": 1,
+   "correct": true,
+   "tool_calls": 2,
+   "tokens": 38905,
+   "tokens_of_the_first_step": 9812,
+   "seconds": 5.0
+  },
+  {
+   "task": "one function in two repositories",
+   "help": "suco",
+   "run": 2,
+   "correct": true,
+   "tool_calls": 2,
+   "tokens": 38180,
+   "tokens_of_the_first_step": 9812,
+   "seconds": 5.2
+  }
+ ]
+}

@@ -16,9 +16,9 @@ that a search of the 2,446 issue titles found none. Nobody opened an issue for t
 
 | What | Severity | Workaround and its cost | Seen in | Upstream |
 | --- | --- | --- | --- | --- |
-| No store for secrets that a package without `ui` can use. `ui.desktop` has one for the macOS Keychain, and none for Linux or Windows | High | For Linux, a package of its own with 336 lines of C over libsecret, and tests that need a keyring in CI. On macOS and Windows `Keychain.Unavailable` fails each operation, so a release build cannot keep a sign-in | [#19][19], [#59][59], [#60][60] | [#351][u351], open, for Windows in `ui.desktop` only |
+| No store for secrets that a package without `ui` can use. `ui.desktop` has one for the macOS Keychain, and none for Linux or Windows | High | For Linux, a package of its own with 336 lines of C over libsecret, and tests that need a keyring in CI. If the keyring ends while its prompt is open, libsecret never returns. On macOS and Windows `Keychain.Unavailable` fails each operation, so a release build cannot keep a sign-in | [#19][19], [#59][59], [#60][60], [#63][63] | [#351][u351], open, for Windows in `ui.desktop` only |
 | `std` has no D-Bus client, no public AES-CBC and no modular power | Medium | Native code in place of Blood for the Linux keyring | [#59][59] | None found |
-| Cryptography and TLS are unaudited. TLS 1.3 only, no check of revocation | High | None. Each README that uses TLS has a warning | [#10][10], [#35][35] | [#1815][u1815] (OCSP) and [#177][u177] (TLS 1.2), open |
+| Cryptography and TLS are unaudited. TLS 1.3 only, no check of revocation | High | None. Each README that uses TLS has a warning. As a client it refused the 8 kinds of bad certificates that were tried, which is no audit | [#10][10], [#35][35], [#66][66] | [#1815][u1815] (OCSP) and [#177][u177] (TLS 1.2), open |
 | No way to limit a file to its owner on Windows | High for Windows | The functions fail closed. The state, config, settings, log and token files cannot be written there | [#12][12], [#26][26], [#36][36] | None found |
 | `http.Client` has no proxy support | Medium | None. On a network that needs a proxy, the GitHub client cannot connect | [#35][35], [#38][38] | None found |
 | `http.Client` connects over IPv4 only, and `BoundServer.bind` takes only IPv4 | Medium | None for the client. The server opens its own listener for IPv6 | [#10][10], [#56][56] | None found |
@@ -39,6 +39,7 @@ that a search of the 2,446 issue titles found none. Nobody opened an issue for t
 | A generic type that contains itself passes `check` and does not build | Medium | Another design for the type | [#17][17] | [#700][u700], closed on 25 December after 0.0.23. Not tried again |
 | `check` accepts code that a later stage refuses with the ownership error `UseUninit` | Medium | Write the loop in another way. 15 tests were refused after `ok: check` | [#53][53], session log | Open issues with the same error: [#4408][u4408], [#3092][u3092]. Not proved to be the same cause |
 | Each package between a program and native code must allow it | Medium | Native code goes into a small package, so that `core` and all that use it stay without | [#59][59] | By design |
+| `@target(os: "linux")` leaves a test out on macOS, and the run still passes | Medium | Name both systems, and read the number of skipped tests. 27 tests were left out this way | [#68][68] | None found |
 | A test cannot replace a C function | Low | A scripted keyring in Python on a private bus | [#59][59] | None found |
 | Nothing warns about a costly copy | Medium | Measure. A copy of the whole message for each piece took a full core | [#58][58] | None found |
 | A test that uses only `MemFs` or another simulated service runs again each time | Medium | None. In `services/core`, 153 tests that name `MemFs` and no real service were never cached | [Measurements](blood.md#the-edit-loop) | [#2345][u2345], open |
@@ -73,7 +74,7 @@ that a search of the 2,446 issue titles found none. Nobody opened an issue for t
   12 December 2026. It had five releases from 22 to 25 December, and 1,666 open issues of
   2,446 on 25 December.
 - This port stayed on 0.0.23, which came out one hour before the port began. On 25 December at
-  16:42 it was still the newest release, with 309 commits after it. So the cost of an update is not
+  19:20 it was still the newest release, with 407 commits after it. So the cost of an update is not
   known. The [plan to measure it](update-plan.md) is ready.
 - Upstream takes no outside pull requests, so a fix waits for the maintainers.
 - One check of a pull request failed because GitHub answered 503 to the download of the
@@ -107,6 +108,9 @@ that a search of the 2,446 issue titles found none. Nobody opened an issue for t
 [59]: https://github.com/aiconsultancy/subspace-bloodwork/pull/59
 [60]: https://github.com/aiconsultancy/subspace-bloodwork/pull/60
 [61]: https://github.com/aiconsultancy/subspace-bloodwork/pull/61
+[63]: https://github.com/aiconsultancy/subspace-bloodwork/pull/63
+[66]: https://github.com/aiconsultancy/subspace-bloodwork/pull/66
+[68]: https://github.com/aiconsultancy/subspace-bloodwork/pull/68
 [u351]: https://github.com/anomalyco/blood/issues/351
 [u1815]: https://github.com/anomalyco/blood/issues/1815
 [u177]: https://github.com/anomalyco/blood/issues/177
