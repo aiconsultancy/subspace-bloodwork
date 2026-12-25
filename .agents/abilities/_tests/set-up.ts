@@ -3,9 +3,6 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-// Blood waits for the build lock, which other work on this machine can hold.
-setDefaultTimeout(900_000);
-
 const SUCO = process.env["SUCO"] ?? "";
 export const FRAMEWORK = process.env["SUBSPACE_FRAMEWORK"] ?? "";
 export const NAMES = [
@@ -22,6 +19,9 @@ type Env = Readonly<Record<string, string>>;
 
 /** A temporary folder where Suco has the abilities, added as other people add them. */
 export const setUp = () => {
+  // Blood waits for the build lock, which other work on this machine can hold. Bun keeps
+  // this for one file, so each file has to set it.
+  setDefaultTimeout(900_000);
   const root = mkdtempSync(join(tmpdir(), "port-abilities-"));
 
   const execute = (

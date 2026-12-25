@@ -436,7 +436,9 @@ test("port-status gives the state of a crate", async () => {
   rmSync(join(port, "parity.json"));
 
   const { runs } = run("inspect-runs", { ability: "port-status" });
-  expect(JSON.stringify(runs[0])).toContain("blood-gate");
+  // The last one was of a deferred crate, which needs no gate.
+  expect(JSON.stringify(runs[0])).not.toContain("blood-gate");
+  expect(JSON.stringify(runs[1])).toContain("blood-gate");
 });
 
 test.skipIf(FRAMEWORK === "")(
@@ -577,7 +579,9 @@ test("trace-feature-use follows each way to an item of the feature", async () =>
   ]);
   expect(use("deep::needed").through).toBe("crate::old::Settings");
   // Through `pub use`, `as` and `*`.
-  expect(use("extra::shown").usedBy[0].file).toBe("app/src/main.rs");
+  expect(
+    use("extra::shown").usedBy.map(({ file }: { file: string }) => file),
+  ).toEqual(["libs/engine/src/lib.rs", "app/src/main.rs"]);
   expect(use("helpers::helper").usedBy[0].file).toBe(
     "libs/engine/src/fresh.rs",
   );
