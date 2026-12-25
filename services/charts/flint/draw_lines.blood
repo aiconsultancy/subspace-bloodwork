@@ -1,0 +1,346 @@
+/// The line, point and area templates beyond the first eight: Bump, Slope,
+/// ECDF, Connected Scatter and Strip charts.
+namespace charts.flint
+
+/// The column a line or point chart splits into series: `color`, else
+/// `detail`.
+priv fn series_channel(chart: Chart) -> Option<Sem> {
+    match sem_of(chart.semantics, "color") {
+        .Some(color) => Option.Some(color),
+        .None => sem_of(chart.semantics, "detail"),
+    }
+}
+
+/// One group over every row, for a chart with no series column: its dataset
+/// takes `name`.
+priv fn one_group(name: str, count: u64) -> Groups {
+    let names = keys_new()
+    let _ = keys_add(mut names, name)
+    let places: Vec<Vec<u64>> = [row_numbers(count)]
+    Groups { names, places }
+}
+
+/// What a bump chart orders a row by: a number, else the text of the cell.
+priv enum SortKey {
+    Number { value: f64 }
+    Text { value: str }
+}
+
+priv fn sort_key(cell: Cell, temporal: bool) -> SortKey {
+    // A date that does not parse has no point; it goes last.
+    if temporal { return .Number(position(cell, true) ?? std.f64.INFINITY) }
+    match cell {
+        .Num { value } => .Number(value),
+        .Str { value: text } => .Text(text.clone()),
+        .Bool { value: flag } => .Text("$flag"),
+        .Null => .Text("null"),
+        .Undefined => .Text("undefined"),
+    }
+}
+
+priv fn key_text(key: SortKey) -> str {
+    match key {
+        .Number { value } => js_number(value),
+        .Text { value } => value.clone(),
+    }
+}
+
+priv fn compare_keys(a: SortKey, b: SortKey) -> Ordering fails { Error } {
+    if a is .Number { value: x } && b is .Number { value: y } { return by_number(x, y) }
+    collate(key_text(a), key_text(b), false)?
+}
+
+/// The rows of one series in the order of their x values.
+priv fn sorted_by_x(picked: [u64], cells: [Cell], temporal: bool) -> Vec<u64> fails { Error } {
+    let keys: Vec<SortKey> = []
+    for i in picked { keys.push(sort_key(cells[i], temporal)) }
+    let order = row_numbers(picked.len())
+    order.sort_by({ a, b => compare_keys(keys[a], keys[b])? })?
+    let out: Vec<u64> = []
+    for i in order { out.push(picked[i]) }
+    out
+}
+
+priv fn draw_bump(chart: Chart, table: Table, rows: [u64]) -> Drawing fails { Error } {
+    let (x, y) = positions(chart)?
+    let discrete = is_discrete(x.typ)
+    let temporal = x.typ == .Temporal
+    let xs = cells_at(table, x.field, rows)
+    let ys = cells_at(table, y.field, rows)
+    let categories: Vec<str> = if discrete { categories_of(xs, x.order) } else { [] }
+    let colors = palette(chart, table, rows)
+    let color = sem_of(chart.semantics, "color")
+    let drawing = Drawing {
+        kind: .Line,
+        labels: categories,
+        category_title: shown_name(chart, x.field),
+        value_title: shown_name(chart, y.field),
+        legend: color.is_some(),
+    }
+    let groups = match color {
+        .Some(by) => grouped(cells_at(table, by.field, rows)),
+        .None => one_group(y.field, rows.len()),
+    }
+    check_series(groups.places.len())?
+    for g in 0..groups.places.len() {
+        let values: Vec<Option<f64>> = []
+        let points: Vec<charts.Point> = []
+        if !discrete {
+            points = points_at(xs, ys, sorted_by_x(groups.places[g], xs, temporal)?, temporal)
+        } else if color.is_some() {
+            values = aligned(xs, ys, groups.places[g], drawing.labels)
+        } else {
+            values = first_values(xs, ys, drawing.labels)
+        }
+        push_series(mut drawing, chart, groups.names.list[g], values, points, color_at(colors, g))
+    }
+    drawing
+}
+
+/// The periods of a slope chart in number or date order where they all read as
+/// one, else as they came.
+priv fn order_periods(mut periods: Vec<str>) {
+    if periods.len() <= 1 { return }
+    if periods.all({ p => !p.trim().is_empty() && !text_number(p).is_nan() }) {
+        periods.sort_by { a, b => by_number(text_number(a), text_number(b)) }
+    } else if periods.all({ p => date_parse(p).is_some() }) {
+        periods.sort_by { a, b => by_number(date_parse(a) ?? 0.0, date_parse(b) ?? 0.0) }
+    }
+}
+
+priv fn draw_slope(chart: Chart, table: Table, rows: [u64]) -> Drawing fails { Error } {
+    let (x, y) = positions(chart)?
+    let xs = cells_at(table, x.field, rows)
+    let ys = cells_at(table, y.field, rows)
+    let periods = categories_of(xs, x.order)
+    order_periods(mut periods)
+    let colors = palette(chart, table, rows)
+    let split = series_channel(chart)
+    let drawing = Drawing {
+        kind: .Line,
+        labels: periods,
+        category_title: shown_name(chart, x.field),
+        value_title: shown_name(chart, y.field),
+        legend: split.is_some(),
+    }
+    let groups = match split {
+        .Some(by) => grouped(cells_at(table, by.field, rows)),
+        .None => one_group(y.field, rows.len()),
+    }
+    check_series(groups.places.len())?
+    for g in 0..groups.places.len() {
+        let values = aligned(xs, ys, groups.places[g], drawing.labels)
+        push_series(mut drawing, chart, groups.names.list[g], values, [], color_at(colors, g))
+    }
+    drawing
+}
+
+/// The share of values at or below each distinct value.
+priv fn ecdf_points(values: [Cell], picked: [u64]) -> Vec<charts.Point> {
+    let sorted: Vec<f64> = []
+    for i in picked {
+        let n = cell_number(values[i])
+        if n.is_finite() { sorted.push(n) }
+    }
+    sorted.sort_by { a, b => by_number(a, b) }
+    let out: Vec<charts.Point> = []
+    let count = sorted.len()
+    for i in 0..count {
+        if i + 1 < count && sorted[i + 1] == sorted[i] { continue }
+        out.push(charts.Point { x: sorted[i], y: (i + 1).to_f64() / count.to_f64() })
+    }
+    out
+}
+
+priv fn draw_ecdf(chart: Chart, table: Table, rows: [u64]) -> Drawing fails { Error } {
+    let x = channel(chart, "x")?
+    let xs = cells_at(table, x.field, rows)
+    let colors = palette(chart, table, rows)
+    let split = series_channel(chart)
+    let drawing = Drawing {
+        kind: .Line,
+        takes_notes: false,
+        category_title: shown_name(chart, x.field),
+        value_title: shown_name(chart, "Cumulative proportion"),
+        legend: split.is_some(),
+    }
+    let groups = match split {
+        .Some(by) => grouped(cells_at(table, by.field, rows)),
+        .None => one_group(x.field, rows.len()),
+    }
+    check_series(groups.places.len())?
+    for g in 0..groups.places.len() {
+        push_series(mut drawing, chart, groups.names.list[g], [], ecdf_points(xs, groups.places[g]), color_at(colors, g))
+    }
+    drawing
+}
+
+priv fn draw_connected(chart: Chart, table: Table, rows: [u64]) -> Drawing fails { Error } {
+    let (x, y) = positions(chart)?
+    if sem_of(chart.semantics, "order").is_some() {
+        fail .Unsupported { what: "the `order` channel of a Connected Scatter Plot; put the rows in order" }
+    }
+    let xs = cells_at(table, x.field, rows)
+    let ys = cells_at(table, y.field, rows)
+    let colors = palette(chart, table, rows)
+    let split = series_channel(chart)
+    let drawing = Drawing {
+        kind: .Scatter,
+        takes_notes: false,
+        category_title: shown_name(chart, x.field),
+        value_title: shown_name(chart, y.field),
+        legend: split.is_some(),
+    }
+    let groups = match split {
+        .Some(by) => grouped(cells_at(table, by.field, rows)),
+        .None => one_group(y.field, rows.len()),
+    }
+    check_series(groups.places.len())?
+    for g in 0..groups.places.len() {
+        let points: Vec<charts.Point> = []
+        for i in groups.places[g] {
+            let across = cell_number(xs[i])
+            let up = cell_number(ys[i])
+            if across.is_finite() && up.is_finite() { points.push(charts.Point { x: across, y: up }) }
+        }
+        push_series(mut drawing, chart, groups.names.list[g], [], points, color_at(colors, g))
+    }
+    drawing
+}
+
+/// Flint's seeded generator for the sideways scatter of a strip plot, giving
+/// values from -1 to 1.
+@derive(Copy)
+priv struct Jitter {
+    state: u64 = 42
+}
+
+priv fn jitter_next(mut jitter: Jitter) -> f64 {
+    // JavaScript multiplies in floating point before it keeps the low bits.
+    let product = jitter.state.to_f64() * 1_103_515_245.0 + 12_345.0
+    jitter.state = product.to_u64() & 0x7fff_ffff
+    jitter.state.to_f64() / 2_147_483_647.0 * 2.0 - 1.0
+}
+
+/// How far a point may move from the middle of its category.
+priv const JITTER_HALF_WIDTH: f64 = 0.3
+
+/// The points of one dataset. Every row draws from `jitter`, also one that
+/// has no number to show.
+priv fn strip_points(
+    mut jitter: Jitter,
+    names: [Cell],
+    values: [Cell],
+    places: Keys,
+    picked: [u64],
+    across: bool,
+) -> Vec<charts.Point> {
+    let out: Vec<charts.Point> = []
+    for i in picked {
+        let index = keys_find(places, cell_or_empty(names[i])) ?? 0
+        let spread = index.to_f64() + jitter_next(mut jitter) * JITTER_HALF_WIDTH
+        if number_value(values[i]) is .Some(value) {
+            out.push(if across { charts.Point { x: spread, y: value } } else { charts.Point { x: value, y: spread } })
+        }
+    }
+    out
+}
+
+/// The palette colour at `value` between `lo` and `hi`, mixed from the two
+/// nearest entries. `.None` where Flint fails for want of a number.
+priv fn blend(palette: [u32], value: f64, lo: f64, hi: f64) -> Option<u32> {
+    let span = if hi > lo { hi - lo } else { 1.0 }
+    let share = (value - lo) / span
+    if share.is_nan() { return .None }
+    let top = palette.len() - 1
+    let scaled = std.num.max(0.0, std.num.min(1.0, share)) * top.to_f64()
+    let below = scaled.floor().to_u64()
+    let above = std.num.min(top, scaled.ceil().to_u64())
+    let part = scaled - below.to_f64()
+    let out: u32 = 0
+    let shifts: [u32; 3] = [16, 8, 0]
+    for shift in shifts {
+        let a = ((palette[below] >> shift) & 0xff).to_f64()
+        let b = ((palette[above] >> shift) & 0xff).to_f64()
+        out |= (a + (b - a) * part + 0.5).floor().to_u32() << shift
+    }
+    .Some(out)
+}
+
+/// The colour of a strip plot's one dataset when a number or a date shades its
+/// points: that of the first row.
+priv fn shade(chart: Chart, cells: [Cell], temporal: bool, colors: [u32]) -> Option<u32> fails { Error } {
+    let numbers: Vec<f64> = []
+    for cell in cells {
+        numbers.push(if cell_nullish(cell) {
+            std.f64.NAN
+        } else if temporal && cell is .Str { value: text } {
+            date_parse(text) ?? std.f64.NAN
+        } else {
+            cell_number(cell)
+        })
+    }
+    let lo = std.f64.INFINITY
+    let hi = std.f64.NEG_INFINITY
+    for n in numbers {
+        if !n.is_finite() { continue }
+        if n < lo { lo = n }
+        if n > hi { hi = n }
+    }
+    if lo > hi {
+        lo = 0.0
+        hi = 1.0
+    }
+    let first: Option<u32> = .None
+    for i in 0..numbers.len() {
+        let .Some(color) = blend(colors, numbers[i], lo, hi) else {
+            fail .CannotDraw { why: "a Strip Plot needs a number or a date in every row of the column that shades it" }
+        }
+        if i == 0 { first = .Some(color) }
+    }
+    // Flint writes `opacity` into the colour's text, where a comma spoils it.
+    if (chart.properties.get_view("opacity") is .Some(opacity)) && (opacity.as_str() ?? "").contains(",") {
+        return .None
+    }
+    first
+}
+
+priv fn draw_strip(chart: Chart, table: Table, rows: [u64]) -> Drawing fails { Error } {
+    let (x, y) = positions(chart)?
+    let across = is_discrete(x.typ) || !is_discrete(y.typ)
+    let category = if across { x.clone() } else { y.clone() }
+    let value = if across { y.clone() } else { x.clone() }
+    let names = cells_at(table, category.field, rows)
+    let values = cells_at(table, value.field, rows)
+    let places = keys_new()
+    for name in categories_of(names, category.order) { let _ = keys_add(mut places, name) }
+
+    let color = sem_of(chart.semantics, "color")
+    let color_type = match color { .Some(c) => c.typ, .None => VisType.Other }
+    let split = is_discrete(color_type)
+    let colors = palette_preferring(chart, table, rows, !split)
+    let drawing = Drawing {
+        kind: .Scatter,
+        takes_notes: false,
+        category_title: shown_name(chart, x.field),
+        value_title: shown_name(chart, y.field),
+        legend: split,
+    }
+    let jitter = Jitter {}
+    if color is .Some(by) && split {
+        let groups = grouped(cells_at(table, by.field, rows))
+        check_series(groups.places.len())?
+        for g in 0..groups.places.len() {
+            let points = strip_points(mut jitter, names, values, places, groups.places[g], across)
+            push_series(mut drawing, chart, groups.names.list[g], [], points, color_at(colors, g))
+        }
+        return drawing
+    }
+    let solid = color_at(colors, 0)
+    if color is .Some(by) && (color_type == .Quantitative || color_type == .Temporal) {
+        solid = shade(chart, cells_at(table, by.field, rows), color_type == .Temporal, colors)?
+    }
+    let points = strip_points(mut jitter, names, values, places, row_numbers(rows.len()), across)
+    push_series(mut drawing, chart, "", [], points, solid)
+    drawing
+}
