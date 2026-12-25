@@ -210,6 +210,11 @@ export const LandPrLive = LandPr.live(
           ) {
             return runs.filter((run) => !isGood(run));
           }
+          // GitHub can still show the old head for a moment after the push.
+          const { headRefOid: found } = yield* readPull;
+          if (found !== head && found !== start) {
+            return yield* HeadChanged.make({ expected: head, found });
+          }
           if ((yield* Clock.currentTimeMillis) >= end) {
             return yield* CiTimedOut.make({ head, minutes });
           }
