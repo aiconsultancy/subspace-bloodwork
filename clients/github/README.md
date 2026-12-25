@@ -179,3 +179,5 @@ are expanded.
   and count the same requests. Their one check of a Copilot answer, that a task has one session, does
   not apply.
 - The tests answer in memory. They do not cover sockets, HTTP framing, TLS or certificates.
+  [`apps/github-read`](../../apps/github-read/README.md) does, against GitHub and a local server. Run it by
+  hand after a change to `transport.blood` or `packages/git`.

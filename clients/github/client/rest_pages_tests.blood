@@ -39,6 +39,14 @@ test "rest pages follow same origin links and report truncation" {
     }
 }
 
+test "a link with the number of the repository is followed as github sends it" {
+    provide { http.Client.Stub(.empty()), client_test_support.Mock, Linked(r#"[{"number":1}]"#, r#"[{"number":2}]"#, "$BASE/repositories/1234/issues?per_page=100&page=2"), client_github.fixture.Signed(.Environment, "example-user", "fixture"), std.sys.Clock.Fixed } {
+        let all = test_client().rest_pages("example-user", "$ISSUES?per_page=100", 3)?
+        assert encoded(all.items) == [r#"{"number":1}"#, r#"{"number":2}"#]
+        assert client_test_support.target(client_test_support.requests()[1]) == "/repositories/1234/issues?per_page=100&page=2"
+    }
+}
+
 test "rest pages reject external links and invalid inputs" {
     provide { http.Client.Stub(.empty()), client_test_support.Mock, Linked("[]", "[]", "https://external.example.com/tasks"), client_github.fixture.Signed(.Environment, "example-user", "fixture"), std.sys.Clock.Fixed } {
         let client = test_client()

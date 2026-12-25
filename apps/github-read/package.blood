@@ -1,0 +1,13 @@
+/// `github_read`: reads a public repository from GitHub with the ported client, to compare the answers with `gh`.
+Package {
+    name: "github-read"
+    entry: "github_read.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "client-github", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "core" }
+        Dep { name: "product" }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "log", source: .Blood, caps: [.Clock, .Env, .Fs, .Stdio] }
+    ]
+}
