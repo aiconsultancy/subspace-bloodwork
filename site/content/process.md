@@ -14,6 +14,8 @@ The agents port the Rust framework at commit `411dc5ea`. Later changes in Subspa
 
 [Suco](https://github.com/aiconsultancy/suco) is a library of abilities for agents. An ability is a task with a contract for its input, output and ways it can fail. An agent calls an ability as a tool or from the command line. One ability can use others.
 
+This port is also a test of Suco. The [evaluation](../evaluation/#suco) shows what works and what does not.
+
 Abilities for this repository go in the `abilities` folder. The merged ones are:
 
 {{abilities}}
@@ -22,6 +24,7 @@ Abilities for this repository go in the `abilities` folder. The merged ones are:
 
 - The changelog comes from Git history and merged pull requests. Nobody writes entries by hand.
 - The crate table comes from `parity.json`.
+- The findings on the Evaluation page come from `docs/evaluation/evaluation.json`. Their dates come from Git.
 - The Rust line and test counts are for commit `411dc5ea`.
 - The build compares each code example with its source file. It leaves out an example that does not match.
 

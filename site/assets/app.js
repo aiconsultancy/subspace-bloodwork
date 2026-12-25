@@ -10,7 +10,7 @@ themeButton.addEventListener("click", () => {
   } catch {}
 });
 
-const form = document.querySelector(".filters");
+const form = document.querySelector(".filters[role=search]");
 if (form) {
   const entries = [...document.querySelectorAll(".entry")].map((element) => ({
     element,
@@ -58,4 +58,33 @@ if (form) {
   };
   addEventListener("hashchange", openTarget);
   openTarget();
+}
+
+// The comparison: show one tool at a time. Without this script, all of them show.
+const pick = document.querySelector(".pick");
+if (pick) {
+  const { compare } = pick.elements;
+  const blocks = [...document.querySelectorAll(".versus")];
+  const known = (value) => [...compare.options].some((option) => option.value === value);
+  const show = () => {
+    for (const block of blocks) block.hidden = compare.value !== "all" && block.id !== `compare-${compare.value}`;
+  };
+  const fromHash = () => {
+    const wanted = location.hash.replace("#compare-", "");
+    if (!location.hash.startsWith("#compare-") || !known(wanted)) return;
+    compare.value = wanted;
+    show();
+    document.getElementById(`compare-${wanted}`)?.scrollIntoView();
+  };
+  const saved = new URLSearchParams(location.search).get("compare");
+  if (known(saved)) compare.value = saved;
+  pick.hidden = false;
+  pick.addEventListener("submit", (event) => event.preventDefault());
+  compare.addEventListener("change", () => {
+    show();
+    history.replaceState(null, "", `${location.pathname}?compare=${compare.value}`);
+  });
+  addEventListener("hashchange", fromHash);
+  show();
+  fromHash();
 }

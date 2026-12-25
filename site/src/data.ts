@@ -204,7 +204,7 @@ export async function readPullRequests(commits: Commit[]): Promise<PullRequest[]
   return pulls.filter((p) => p.merged_at);
 }
 
-const pullNumber = (subject: string) => Number(subject.match(/\(#(\d+)\)$/)?.[1]) || undefined;
+export const pullNumber = (subject: string) => Number(subject.match(/\(#(\d+)\)$/)?.[1]) || undefined;
 
 export function changedAreas(files: string[]): string[] {
   const found = new Set(

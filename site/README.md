@@ -16,6 +16,7 @@ GITHUB_TOKEN=$(gh auth token) bun site/build.ts   # writes site/dist
 | Prose | `content/*.md` |
 | Changelog | Git history and merged pull requests |
 | Crate table and tubes | `parity.json`; a crate with a `package.blood` and no entry, or a `todo` entry, shows as partial. A `deferred` crate does not count in the scope, and the page takes the reason for the smaller scope from its `note`. A status that the site does not know shows as its name |
+| Evaluation page | `docs/evaluation/evaluation.json`; the date of each finding comes from Git |
 | Porting order | `content/crates.json` |
 | Code examples | `### Idiom:` sections in merged pull requests |
 | Suco abilities | `abilities/*/contract.ts` |
@@ -58,9 +59,17 @@ the Blood lines
 
 The Rust path starts at `subspace-framework` in the source commit. Copy whole lines. A line `// ...` marks lines that you left out. The build compares both blocks with the files. If one differs, the build leaves the example out and adds a warning to the workflow run.
 
+## Change the Evaluation page
+
+Edit `docs/evaluation/evaluation.json`. [Its README](../docs/evaluation/README.md) explains the values. The page changes after the merge, and the site needs no edit.
+
+- A missing value shows as "Not tested yet". A wrong value, such as an unknown verdict or an `http` address, fails the build.
+- A claim keeps its history while its `id` stays the same. Pros, cons and comparison rows have no `id`, so a new text starts a new history. A row keeps its history while its `criterion` stays the same.
+- The site also reads an optional list `usage` in a tool: `{ "ability": "blood-gate", "finding": "..", "evidence": [..] }`. Without it, each ability in `abilities/` shows as not tested yet.
+
 ## Security
 
-Anyone can write a pull request body, so the build treats it as hostile. `src/markdown.ts` escapes all text and writes only its own tags. `src/images.ts` downloads images only from GitHub and checks their first bytes. The pages have a content security policy that allows only files from the site.
+Anyone can write a pull request body, so the build treats it as hostile. `src/markdown.ts` escapes all text and writes only its own tags. `src/images.ts` downloads images only from GitHub and checks their first bytes. `src/evaluation.ts` allows only `https` addresses and files of this repository. The pages have a content security policy that allows only files from the site.
 
 ## Fonts
 
