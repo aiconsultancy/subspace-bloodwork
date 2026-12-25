@@ -1,0 +1,52 @@
+namespace shell
+
+priv fn boards(ids: Vec<str>) -> Vec<dashboard.Info> { ids.map({ id => dashboard.Info { id: id.clone(), title: "Fixture" } }) }
+
+priv fn listing(boards: Vec<(str, bool)>) -> product.Product fails { product.Error } {
+    let d = product.fixture.descriptor(.Stable)
+    d.boards = boards.map({ b => product.BoardDescriptor { id: b.0.clone(), default_enabled: b.1 } })
+    d.validate()?
+}
+
+priv fn ids(infos: [dashboard.Info], at: Vec<u64>) -> Vec<str> { at.map({ i => infos[i].id.clone() }) }
+
+test "factories follow selection order and reject missing providers" {
+    let available = boards(["github", "irc"])
+    let sets = registration_sets(listing([("irc", true), ("github", true)])?, available, Choices {})?
+    assert ids(available, sets.active) == ["irc", "github"]
+    let missing = try registration_sets(product.fixture.product(.Stable)?, available, Choices {})
+    let .Err(error) = missing else { fail std.NotFound {} }
+    assert "$error".contains("github-copilot-agents")
+}
+
+test "saved order is normalized before enablement filtering" {
+    let available = boards(["irc", "github"])
+    let choices = Choices { order: ["github", "github", "unknown"] }
+    let sets = registration_sets(listing([("irc", true), ("github", true)])?, available, choices)?
+    assert ids(available, sets.included) == ["github", "irc"]
+    assert ids(available, sets.active) == ["github", "irc"]
+}
+
+test "the config file leaves out disabled boards and cannot add others" {
+    let product = listing([("irc", true)])?
+    let available = boards(["github", "irc"])
+    let off = Choices { enabled: [("irc", false), ("github", true), ("unknown", true)] }
+    assert registration_sets(product, available, off)?.active.is_empty()
+    let on = Choices { enabled: [("irc", true)] }
+    assert ids(available, registration_sets(product, available, on)?.active) == ["irc"]
+}
+
+test "a disabled board still needs settings metadata" {
+    let off = Choices { enabled: [("irc", false)] }
+    let result = try registration_sets(listing([("irc", true)])?, boards(["github"]), off)
+    let .Err(error) = result else { fail std.NotFound {} }
+    assert "$error".contains("irc")
+}
+
+test "board defaults allow missing and explicit config choices" {
+    let product = listing([("irc", false)])?
+    let available = boards(["irc"])
+    assert registration_sets(product, available, Choices {})?.active.is_empty()
+    assert ids(available, registration_sets(product, available, Choices { enabled: [("irc", true)] })?.active) == ["irc"]
+    assert registration_sets(product, available, Choices { enabled: [("irc", false)] })?.active.is_empty()
+}

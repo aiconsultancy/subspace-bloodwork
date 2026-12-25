@@ -52,7 +52,7 @@ pub fn descriptor() -> product.Descriptor {
 
 pub fn new_app() -> shell.App<Spaces, SpaceMsg> fails { Refused } {
     let valid = try { descriptor().validate()? } catch { e => fail Refused { text: "$e" } }
-    try { shell.App.new(valid, Spaces {})? } catch { e => fail Refused { text: "$e" } }
+    try { shell.App.new(valid, Spaces {}, shell.Choices {})? } catch { e => fail Refused { text: "$e" } }
 }
 
 priv const HELP: str = """

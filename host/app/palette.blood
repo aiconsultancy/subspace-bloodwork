@@ -26,18 +26,18 @@ pub fn Palette.step<M>(mut p: Palette<M>, down: bool) {
     if !down && p.at > 0 { p.at -= 1 }
 }
 
-/// The message of the entry at `at`, and its label when it is a command.
+/// The message of the entry at `at`. A command also gives what the recent commands store for it.
 pub fn Palette.choose<M: std.Clone>(p: Palette<M>, at: u64) -> Option<(Msg<M>, Option<str>)> {
     if at < p.command_hits.len() {
         let c = p.commands[p.command_hits[at]]
-        return .Some((c.msg.clone(), .Some(c.label.clone())))
+        return .Some((c.msg.clone(), .Some(c.recent())))
     }
     let i = at - p.command_hits.len()
     if i >= p.item_hits.len() { return .None }
     .Some((.Show { ix: p.space, item: p.items.docs()[p.item_hits[i]].id.clone() }, .None))
 }
 
-/// Sets the query and finds its results. `recent_commands` holds labels and `recent_items` holds
+/// Sets the query and finds its results. `recent_commands` holds [[dashboard.Command.recent]] and `recent_items` holds
 /// ids, both newest first.
 pub fn Palette.search<M>(mut p: Palette<M>, move query: str, recent_commands: Vec<str>, recent_items: Vec<str>) {
     p.query = move query
@@ -49,7 +49,7 @@ pub fn Palette.search<M>(mut p: Palette<M>, move query: str, recent_commands: Ve
         p.command_hits = core.palette.filter_commands(p.commands, q) { c => (c.label.clone(), c.keywords.clone()) }
         if q == "" {
             let commands = p.commands
-            p.command_hits.sort_by { a, b => position(recent_commands, commands[a].label).cmp(position(recent_commands, commands[b].label)) }
+            p.command_hits.sort_by { a, b => position(recent_commands, commands[a]).cmp(position(recent_commands, commands[b])) }
         }
     }
     if q == "" {
@@ -63,10 +63,15 @@ pub fn Palette.search<M>(mut p: Palette<M>, move query: str, recent_commands: Ve
     }
 }
 
-/// Where `label` is in `recent`, or its length when it is not there.
-priv fn position(recent: Vec<str>, label: str) -> u64 {
-    for i in 0..recent.len() { if recent[i] == label { return i } }
+/// Where `c` is in `recent`, or its length when it is not there.
+priv fn position<Msg>(recent: Vec<str>, c: dashboard.Command<Msg>) -> u64 {
+    for i in 0..recent.len() { if recent[i] == c.recent() || recent[i] == c.label { return i } }
     recent.len()
+}
+
+/// What the palette says when it has no entry.
+priv fn empty_text(query: str, placeholder: str) -> str {
+    if query.trim() == "" { "Type to ${std.text.lower(placeholder)}" } else { "No match" }
 }
 
 /// A palette for the active Space: its commands and items, then the shell's commands.
@@ -74,18 +79,17 @@ priv fn open_palette<S: dashboard.SpaceSet<M>, M: std.Clone + std.Storable>(a: A
     let own: dashboard.Offers<M> = a.spaces.offers(a.active)
     let commands: Vec<dashboard.Command<Msg<M>>> = []
     for c in move own.commands {
-        commands.push(dashboard.Command { label: move c.label, keywords: move c.keywords, shortcut: move c.shortcut, msg: .Space { msg: move c.msg } })
+        commands.push(dashboard.Command { label: move c.label, keywords: move c.keywords, shortcut: move c.shortcut, recent_key: move c.recent_key, msg: .Space { msg: move c.msg } })
     }
-    commands.push(dashboard.Command { label: "Reload ${a.infos[a.active].title}", keywords: "refresh", shortcut: key_name(.Reload), msg: .Reload })
-    let nth: u64 = 0
-    for i in 0..a.infos.len() {
-        if !a.on[i] { continue }
-        nth += 1
+    commands.push(dashboard.Command { label: "Reload ${a.infos[a.active].title}", keywords: "refresh", shortcut: reload_key(), msg: .Reload })
+    let shown = a.shown()
+    for nth in 0..shown.len() {
+        let i = shown[nth]
         if i == a.active { continue }
-        let shortcut = if nth <= 9 { "${primary_name()}+$nth" } else { "" }
+        let shortcut = if nth < 9 { number_key(nth + 1) } else { "" }
         commands.push(dashboard.Command { label: "Show ${a.infos[i].title}", keywords: "space switch go", shortcut, msg: .Show { ix: i, item: "" } })
     }
-    commands.push(dashboard.Command { label: "Open settings", keywords: "preferences", shortcut: key_name(.Settings), msg: .OpenSettings { page: .Appearance } })
+    commands.push(dashboard.Command { label: "Open settings", keywords: "preferences", shortcut: settings_key(), msg: .OpenSettings { page: .Appearance } })
     for theme in dashboard.THEMES {
         if theme != a.theme { commands.push(dashboard.Command { label: "Use the ${theme.title()} theme", keywords: "appearance colour color", msg: .SetTheme { theme } }) }
     }

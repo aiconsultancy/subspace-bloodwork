@@ -1,8 +1,8 @@
 namespace dashboard
 
-@derive(Copy, Eq, Show) enum TallyMsg { Add, Undo }
+@derive(Copy, Eq, Show) priv enum TallyMsg { Add, Undo }
 
-struct Tally { n: u64 = 0, reloads: u64 = 0, active: bool = false, opened: str = "" }
+priv struct Tally { n: u64 = 0, reloads: u64 = 0, active: bool = false, opened: str = "" }
 
 impl Space<TallyMsg> for Tally {
     fn info() -> Info { Info { id: "tally", title: "Tally" } }
@@ -33,7 +33,7 @@ impl Space<TallyMsg> for Tally {
 }
 
 /// A Space with only the required methods.
-struct Plain {}
+priv struct Plain {}
 impl Space<()> for Plain {
     fn info() -> Info { Info { id: "plain", title: "Plain" } }
     fn view(s: Self, t: Tokens, mut v: ui.View<()>) { heading(mut v, "h", "Plain", t) }
@@ -41,13 +41,13 @@ impl Space<()> for Plain {
     fn reload(mut s: Self, mut out: Outbox<()>) {}
 }
 
-@derive(Copy, Eq, Show) enum AppMsg { Tally(TallyMsg) }
+@derive(Copy, Eq, Show) priv enum AppMsg { Tally(TallyMsg) }
 
-fn draw_tally(s: Tally, mut v: ui.View<AppMsg>) {
+priv fn draw_tally(s: Tally, mut v: ui.View<AppMsg>) {
     mount(s, Tokens.new(.Serum, .Regular), mut v) { move m => AppMsg.Tally(move m) }
 }
 
-fn on_tally(mut s: Tally, move msg: AppMsg, move cmds: ui.Cmds<AppMsg>) -> ui.Cmds<AppMsg> {
+priv fn on_tally(mut s: Tally, move msg: AppMsg, move cmds: ui.Cmds<AppMsg>) -> ui.Cmds<AppMsg> {
     let out = Outbox.new<AppMsg>()
     match move msg { .Tally(m) => forward(mut s, move m, mut out) { move m => AppMsg.Tally(move m) } }
     move cmds
@@ -117,12 +117,12 @@ test "theme text meets WCAG AA on every surface it is used on" {
     for theme in THEMES {
         let t = Tokens.new(theme, .Regular)
         for bg in [t.bg, t.chrome, t.surface, t.hover, t.select] {
-            for ink in [t.fg, t.fg_strong] { assert contrast(ink, bg) >= 4.5 }
+            for ink in [t.fg, t.fg_strong] { assert contrast.ratio_of(ink, bg) >= 4.5 }
         }
         for bg in [t.bg, t.chrome, t.surface] {
-            for ink in [t.muted, t.accent, t.red, t.yellow, t.green, t.blue] { assert contrast(ink, bg) >= 4.5 }
+            for ink in [t.muted, t.accent, t.red, t.yellow, t.green, t.blue] { assert contrast.ratio_of(ink, bg) >= 4.5 }
         }
-        assert contrast(t.on_accent, t.accent) >= 4.5
+        assert contrast.ratio_of(t.on_accent, t.accent) >= 4.5
         assert Theme.from_id(theme.id()) == .Some(theme)
     }
     assert Theme.from_id("none") == .None

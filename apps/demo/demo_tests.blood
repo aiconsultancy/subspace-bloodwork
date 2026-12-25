@@ -1,6 +1,6 @@
 namespace demo
 
-struct Rig { app: shell.App<Spaces, SpaceMsg>, scene: ui.Scene<shell.Msg<SpaceMsg>>, shell: ui.FakeShell = ui.FakeShell {} }
+priv struct Rig { app: shell.App<Spaces, SpaceMsg>, scene: ui.Scene<shell.Msg<SpaceMsg>>, shell: ui.FakeShell = ui.FakeShell {} }
 
 priv fn rig() -> Rig fails { Refused } {
     let r = Rig { app: new_app()?, scene: ui.Scene.open<shell.Msg<SpaceMsg>>(512, 1080.0, 700.0) }
@@ -19,7 +19,7 @@ priv fn Rig.play(mut r: Rig, move steps: Vec<ui.Input>) {
 }
 
 priv fn key(k: ui.KeyIn) -> ui.Input { .Key { key: k } }
-priv fn assay(id: str) -> ui.Id { dashboard.space_root("assays").child("page").child("list").child("rows").child(id) }
+priv fn assay(id: str) -> ui.Id { dashboard.space_root("assays").child("page").child("list").child("rows").child(id).child("action") }
 priv fn detail_id() -> ui.Id { dashboard.space_root("assays").child("page").child("detail") }
 
 test "both Spaces say that they show test data" {
@@ -45,7 +45,7 @@ test "selecting an assay shows its detail, and Run again can be undone" {
 test "a filter hides other states and drops a hidden selection" {
     let r = rig()?
     r.play([.Activate { id: assay("T-101") }])
-    r.play([.Activate { id: dashboard.space_root("assays").child("page").child("nav").child("filter-4") }])
+    r.play([.Activate { id: dashboard.space_root("assays").child("page").child("nav").child("filter-4").child("action") }])
     assert r.scene.rect_of(assay("T-104")) is .Some(_)
     assert r.scene.rect_of(assay("T-101")) is .None
     assert r.app.spaces.assays.selected == ""
@@ -83,7 +83,7 @@ test "a removed note goes back to its place" {
     let r = rig()?
     r.play([.Key { key: .Char { ch: '2' }, mods: ui.Mods { cmd: true } }])
     let rows = dashboard.space_root("notes").child("page").child("rows")
-    r.play([.Activate { id: rows.child("note-2").child("remove") }])
+    r.play([.Activate { id: rows.child("note-2").child("remove").child("action") }])
     assert r.app.spaces.notes.rows.len() == 2
     r.play([.Activate { id: ui.key("app").child("toasts").child("toast-1").child("act") }])
     assert r.app.spaces.notes.rows[1].id == 2

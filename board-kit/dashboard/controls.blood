@@ -47,12 +47,41 @@ pub fn button<Msg>(mut v: ui.View<Msg>, key: str, label: str, intent: Intent, t:
     v.button_box(key, label, .Hug, .Fixed { pt: 26.0 }, st, move msg)
 }
 
+/// A control with its own content. The button has `label` as its accessible name; the content over
+/// it is decorative, because a screen reader reads the button.
+///
+/// `b` sizes the control and lays out the content in a row. `look` paints it. `flags` holds
+/// states such as `ui.SELECTED`. The button is the child `action`: see [[action_id]].
+@inline
+pub fn press<Msg>(mut v: ui.View<Msg>, key: str, label: str, b: ui.Box, look: ui.Style, flags: u8, move msg: Msg, body: |mut ui.View<Msg>| -> ()) {
+    v.stack(key, ui.Box { w: b.w, h: b.h }) { mut v =>
+        let id = v.scope_id().child("action")
+        v.button_box("action", label, .Fill, .Fill, v.style(ui.Style { font: ui.Font.sized(0.0, 0), focus_for: id, ..look }), move msg)
+        v.describe(flags, "")
+        v.row("content", ui.Box { w: b.w, h: .Fill, gap: b.gap, align: .Center, justify: b.justify, pad: b.pad }) { mut v =>
+            v.decorative()
+            body(mut v)
+        }
+    }
+}
+
+/// The id of the button in a control that [[press]] made, for a focus effect or a test.
+pub fn action_id(control: ui.Id) -> ui.Id { control.child("action") }
+
+/// The look of a row or tab: a fill under the pointer, and another fill while it is selected.
+pub fn pick_look(t: Tokens, selected: bool) -> ui.Style {
+    ui.Style {
+        radius: t.control_radius
+        bg: .Some(if selected { t.select } else { ui.Color.clear() })
+        hover_bg: .Some(if selected { t.select } else { t.hover })
+        pressed_bg: .Some(t.select)
+    }
+}
+
 /// A square button that shows only an icon. `label` is its accessible name.
 pub fn icon_button<Msg>(mut v: ui.View<Msg>, key: str, label: str, icon: Icon, ink: ui.Color, t: Tokens, move msg: Msg) {
-    let st = v.style(ui.Style { pad: ui.Insets.all(6.0), ..button_style(t, .Quiet, v.scope_id().child(key)) })
-    v.row(key, ui.Box { w: .Fixed { pt: 28.0 }, h: .Fixed { pt: 28.0 }, style: st }) { mut v =>
-        v.on_click(move msg)
-        v.describe(0, label)
+    let side: ui.Sizing = .Fixed { pt: 28.0 }
+    press(mut v, key, label, ui.Box { w: side, h: side, pad: ui.Insets.all(6.0) }, pick_look(t, false), 0, move msg) { mut v =>
         draw_icon(mut v, "icon", icon, 16.0, ink)
     }
 }
@@ -60,19 +89,9 @@ pub fn icon_button<Msg>(mut v: ui.View<Msg>, key: str, label: str, icon: Icon, i
 /// A full-width row that a click, Enter or Space chooses. A fill shows the selected row, never a bar
 /// on one edge.
 @inline
-pub fn row<Msg>(mut v: ui.View<Msg>, key: str, selected: bool, t: Tokens, move msg: Msg, body: |mut ui.View<Msg>| -> ()) {
-    let st = v.style(ui.Style {
-        radius: t.control_radius
-        pad: ui.Insets.xy(8.0, 0.0)
-        bg: .Some(if selected { t.select } else { ui.Color.clear() })
-        hover_bg: .Some(if selected { t.select } else { t.hover })
-        pressed_bg: .Some(t.select)
-    })
-    v.row(key, ui.Box { h: .Fixed { pt: t.row_h }, align: .Center, gap: 8.0, style: st }) { mut v =>
-        v.on_click(move msg)
-        if selected { v.describe(ui.SELECTED, "") }
-        body(mut v)
-    }
+pub fn row<Msg>(mut v: ui.View<Msg>, key: str, label: str, selected: bool, t: Tokens, move msg: Msg, body: |mut ui.View<Msg>| -> ()) {
+    let b = ui.Box { h: .Fixed { pt: t.row_h }, gap: 8.0, pad: ui.Insets.xy(8.0, 0.0) }
+    press(mut v, key, label, b, pick_look(t, selected), if selected { ui.SELECTED } else { 0 }, move msg) { mut v => body(mut v) }
 }
 
 @derive(Eq, Show, Copy)
@@ -81,48 +100,58 @@ pub enum Toggle {
     On
     /// On, and the person cannot change it.
     LockedOn
+    /// Off, and the person cannot change it.
+    LockedOff
+}
+
+pub fn Toggle.new(on: bool, locked: bool) -> Toggle {
+    if on { if locked { .LockedOn } else { .On } } else { if locked { .LockedOff } else { .Off } }
 }
 
 /// An on/off setting with its label. The whole row is the control.
 pub fn toggle_row<Msg>(mut v: ui.View<Msg>, key: str, label: str, state: Toggle, t: Tokens, move msg: Msg) {
-    let on = !(state is .Off)
-    let enabled = !(state is .LockedOn)
-    let st = v.style(ui.Style {
-        radius: t.control_radius, pad: ui.Insets.xy(8.0, 0.0)
-        bg: .Some(ui.Color.clear()), hover_bg: .Some(t.hover), pressed_bg: .Some(t.select)
-        opacity: if enabled { 1.0 } else { 0.5 }
-    })
-    v.row(key, ui.Box { h: .Fixed { pt: t.row_h + 4.0 }, align: .Center, gap: 8.0, style: st }) { mut v =>
-        if enabled { v.on_click(move msg) }
-        let flags = (if on { ui.CHECKED } else { 0u8 }) | (if enabled { 0u8 } else { ui.DISABLED })
-        v.describe(flags, if on { "On" } else { "Off" })
-        body_text(mut v, "label", label, t.fg, t)
-        v.space()
-        let track = v.style(ui.Style {
-            corners: .Capsule, pad: ui.Insets.all(2.0)
-            bg: .Some(if on { t.accent } else { t.line })
-        })
-        v.row("track", ui.Box { w: .Fixed { pt: 32.0 }, h: .Fixed { pt: 18.0 }, justify: if on { .End } else { .Start }, style: track }) { mut v =>
-            let knob = v.style(ui.Style { corners: .Circle, bg: .Some(if on { t.on_accent } else { t.fg_strong }), animate: true })
-            v.rect("knob", ui.Box { w: .Fixed { pt: 14.0 }, h: .Fixed { pt: 14.0 }, style: knob })
+    let on = state is .On | .LockedOn
+    let locked = state is .LockedOn | .LockedOff
+    v.stack(key, ui.Box { h: .Fixed { pt: t.row_h + 4.0 } }) { mut v =>
+        let id = v.scope_id().child("action")
+        let opacity: f32 = if locked { 0.5 } else { 1.0 }
+        let look = ui.Style { font: ui.Font.sized(0.0, 0), focus_for: id, ..pick_look(t, false) }
+        if locked {
+            v.text_box("action", label, .Fill, .Fill, v.style(look))
+            v.describe(ui.DISABLED | (if on { ui.CHECKED } else { 0 }), "")
+        } else {
+            v.button_box("action", label, .Fill, .Fill, v.style(look), move msg)
+            v.describe_switch(on)
+        }
+        v.row("content", ui.Box { h: .Fill, align: .Center, gap: 8.0, pad: ui.Insets.xy(8.0, 0.0), style: v.style(ui.Style { opacity }) }) { mut v =>
+            v.decorative()
+            body_text(mut v, "label", label, t.fg, t)
+            v.space()
+            let track = v.style(ui.Style { corners: .Capsule, pad: ui.Insets.all(2.0), bg: .Some(if on { t.accent } else { t.line }) })
+            v.row("track", ui.Box { w: .Fixed { pt: 32.0 }, h: .Fixed { pt: 18.0 }, justify: if on { .End } else { .Start }, style: track }) { mut v =>
+                let knob = v.style(ui.Style { corners: .Circle, bg: .Some(if on { t.on_accent } else { t.fg_strong }), animate: true })
+                v.rect("knob", ui.Box { w: .Fixed { pt: 14.0 }, h: .Fixed { pt: 14.0 }, style: knob })
+            }
         }
     }
 }
 
-/// One choice among a few. `pick` gets the position of the chosen label.
-pub fn choice<Msg>(mut v: ui.View<Msg>, key: str, labels: [str], chosen: u64, t: Tokens, pick: |u64| -> Msg) {
+/// The chosen position when it is one of `count` choices.
+pub fn selected_index(count: u64, selected: Option<u64>) -> Option<u64> {
+    if selected is .Some(i) && i < count { .Some(i) } else { .None }
+}
+
+/// One choice among a few. `pick` gets the position of the chosen label. `chosen` is `.None` while a
+/// required choice is not made.
+pub fn choice<Msg>(mut v: ui.View<Msg>, key: str, labels: [str], chosen: Option<u64>, t: Tokens, pick: |u64| -> Msg) {
     let frame = v.style(ui.Style { radius: t.control_radius + 2.0, pad: ui.Insets.all(2.0), border_w: 1.0, border: .Some(t.line) })
+    let real = selected_index(labels.len, chosen)
     v.row(key, ui.Box { w: .Hug, gap: 2.0, style: frame }) { mut v =>
         for i in 0..labels.len {
-            let on = i == chosen
-            let id = v.id_at("choice", i)
-            let base = button_style(t, .Quiet, id)
-            let st = v.style(if on { ui.Style { bg: .Some(t.select), color: .Some(t.fg_strong), ..base } } else { ui.Style { color: .Some(t.muted), ..base } })
-            v.row_at("choice", i, ui.Box { w: .Hug, h: .Fixed { pt: 24.0 }, align: .Center, style: st }) { mut v =>
-                v.on_click(pick(i))
-                if on { v.describe(ui.SELECTED, "") }
-                let ink = if on { t.fg_strong } else { t.muted }
-                let text = v.style(ui.Style { color: .Some(ink), font: ui.Font.sized(12.0, ui.FACE_MEDIUM) })
+            let on = real == .Some(i)
+            let b = ui.Box { w: .Hug, h: .Fixed { pt: 24.0 }, pad: ui.Insets.xy(10.0, 0.0) }
+            press(mut v, "choice-$i", labels[i], b, pick_look(t, on), if on { ui.SELECTED } else { 0 }, pick(i)) { mut v =>
+                let text = v.style(ui.Style { color: .Some(if on { t.fg_strong } else { t.muted }), font: ui.Font.sized(12.0, ui.FACE_MEDIUM) })
                 v.text("label", labels[i], text)
             }
         }
@@ -202,7 +231,7 @@ pub fn navigator<Msg>(mut v: ui.View<Msg>, title: str, t: Tokens, body: |mut ui.
 
 /// A navigator row: a label and an optional count.
 pub fn nav_row<Msg>(mut v: ui.View<Msg>, key: str, label: str, tally: str, selected: bool, t: Tokens, move msg: Msg) {
-    row(mut v, key, selected, t, move msg) { mut v =>
+    row(mut v, key, if tally == "" { label.clone() } else { "$label, $tally" }, selected, t, move msg) { mut v =>
         body_text(mut v, "label", label, if selected { t.fg_strong } else { t.fg }, t)
         v.space()
         if tally != "" { key_hint(mut v, "count", tally, t) }

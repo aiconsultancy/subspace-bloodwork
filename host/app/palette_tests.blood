@@ -48,6 +48,22 @@ test "an empty query puts recent commands first without changing search ranking"
     assert labels(toggled)[0].1 == ["Truncate titles"]
 }
 
+priv fn back(label: str) -> dashboard.Command<Msg<()>> { dashboard.Command { recent_key: "Back to issues", ..command(label, "") } }
+
+test "a command with a changing label is recent by its stable key" {
+    assert back("Back to #discovery").recent() == "Back to issues"
+    assert back("Back to PRs").recent() == "Back to issues"
+    assert command("Reload", "").recent() == "Reload"
+    let p = palette(.Commands, [command("Reload", ""), back("Back to #ops")], [])
+    p.search("", ["Back to issues"], [])
+    assert labels(p)[0].1 == ["Back to #ops", "Reload"]
+}
+
+test "an empty palette invites the dashboard search" {
+    assert empty_text("  ", "Search this board") == "Type to search this board"
+    assert empty_text("zz", "Search this board") == "No match"
+}
+
 test "a chosen entry gives its message, and only a command gives a label" {
     let p = palette(.Commands, [command("Reload", "")], sample_docs())
     p.search("", [], ["2"])

@@ -179,7 +179,7 @@ impl dashboard.Space<AssayMsg> for Assays {
 }
 
 priv fn assay_row(a: Assay, selected: bool, t: dashboard.Tokens, mut v: ui.View<AssayMsg>) {
-    dashboard.row(mut v, a.id, selected, t, .Select { id: a.id.clone() }) { mut v =>
+    dashboard.row(mut v, a.id, "${a.id} ${a.name}, ${a.state.title()}", selected, t, .Select { id: a.id.clone() }) { mut v =>
         dashboard.draw_icon(mut v, "mark", .Dot, 12.0, t.tone(a.state.tone()))
         dashboard.key_hint(mut v, "id", a.id, t)
         dashboard.body_text(mut v, "name", a.name, if selected { t.fg_strong } else { t.fg }, t)

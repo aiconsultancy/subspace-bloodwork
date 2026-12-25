@@ -108,13 +108,3 @@ pub fn Tokens.tone(t: Tokens, tone: Tone) -> ui.Color {
         .Blue => t.blue
     }
 }
-
-/// The WCAG contrast ratio of two opaque colours, from 1 to 21.
-pub fn contrast(a: ui.Color, b: ui.Color) -> f32 {
-    let la = luminance(a)
-    let lb = luminance(b)
-    if la >= lb { (la + 0.05) / (lb + 0.05) } else { (lb + 0.05) / (la + 0.05) }
-}
-
-/// `ui.Color` holds linear channels, so no transfer function is needed.
-priv fn luminance(c: ui.Color) -> f32 { 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b }

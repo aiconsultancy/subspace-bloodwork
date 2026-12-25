@@ -8,8 +8,13 @@ pub struct Command<Msg> {
     pub keywords: str = ""
     /// The key that does the same. The palette shows it.
     pub shortcut: str = ""
+    /// What the recent commands store when the label changes with state, such as *Back to #ops*.
+    /// Empty stores the label.
+    pub recent_key: str = ""
     pub msg: Msg
 }
+
+pub fn Command.recent<Msg>(c: Command<Msg>) -> str { if c.recent_key == "" { c.label.clone() } else { c.recent_key.clone() } }
 
 pub struct Offers<Msg> {
     pub commands: Vec<Command<Msg>> = []

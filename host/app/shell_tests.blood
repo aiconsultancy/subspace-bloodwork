@@ -1,9 +1,9 @@
 namespace shell
 
 /// Two Spaces that record what the shell tells them.
-@derive(Copy, Eq, Show) enum LogMsg { Hit, Undo, Jump, Lost, Search, Seen }
+@derive(Copy, Eq, Show) priv enum LogMsg { Hit, Undo, Jump, Lost, Search, Seen }
 
-struct Log { lines: Vec<str> = [], hits: u64 = 0 }
+priv struct Log { lines: Vec<str> = [], hits: u64 = 0 }
 
 priv fn Log.add(mut s: Log, line: str) { s.lines.push(line.clone()) }
 
@@ -28,8 +28,8 @@ priv fn log_signal(mut s: Log, sig: dashboard.Signal) {
     }
 }
 
-struct Left { log: Log = Log {} }
-struct Right { log: Log = Log {} }
+priv struct Left { log: Log = Log {} }
+priv struct Right { log: Log = Log {} }
 
 impl dashboard.Space<LogMsg> for Left {
     fn info() -> dashboard.Info { dashboard.Info { id: "left", title: "Left" } }
@@ -52,8 +52,8 @@ impl dashboard.Space<LogMsg> for Right {
     fn signal(mut s: Self, sig: dashboard.Signal, mut out: dashboard.Outbox<LogMsg>) { log_signal(mut s.log, sig) }
 }
 
-struct Pair { left: Left = Left {}, right: Right = Right {} }
-@derive(Copy, Eq, Show) enum PairMsg { Left(LogMsg), Right(LogMsg) }
+priv struct Pair { left: Left = Left {}, right: Right = Right {} }
+@derive(Copy, Eq, Show) priv enum PairMsg { Left(LogMsg), Right(LogMsg) }
 
 impl dashboard.SpaceSet<PairMsg> for Pair {
     fn infos() -> Vec<dashboard.Info> { [dashboard.Space.info<Left>(), dashboard.Space.info<Right>()] }
@@ -79,7 +79,7 @@ impl dashboard.SpaceSet<PairMsg> for Pair {
 }
 
 /// The app in a window with no GPU.
-struct Rig { app: App<Pair, PairMsg>, scene: ui.Scene<Msg<PairMsg>>, shell: ui.FakeShell = ui.FakeShell {} }
+priv struct Rig { app: App<Pair, PairMsg>, scene: ui.Scene<Msg<PairMsg>>, shell: ui.FakeShell = ui.FakeShell {} }
 
 priv fn test_product(move boards: Vec<product.BoardDescriptor>) -> product.Product fails { product.Error } {
     product.Descriptor {
@@ -91,7 +91,7 @@ priv fn test_product(move boards: Vec<product.BoardDescriptor>) -> product.Produ
 priv fn board(id: str, default_enabled: bool) -> product.BoardDescriptor { product.BoardDescriptor { id: id.clone(), default_enabled } }
 
 priv fn rig() -> Rig fails { product.Error, RegistrationError } {
-    let r = Rig { app: App.new(test_product([board("left", true), board("right", true)])?, Pair {})?, scene: ui.Scene.open<Msg<PairMsg>>(256, 1000.0, 700.0) }
+    let r = Rig { app: App.new(test_product([board("left", true), board("right", true)])?, Pair {}, Choices {})?, scene: ui.Scene.open<Msg<PairMsg>>(256, 1000.0, 700.0) }
     r.play([.Tick { now_ns: 1 }])
     r
 }
@@ -125,15 +125,38 @@ priv fn click(r: Rig, id: ui.Id) -> Vec<ui.Input> fails { std.NotFound } {
 priv fn hit_button() -> ui.Id { dashboard.space_root("left").child("hit") }
 priv fn right_title() -> ui.Id { dashboard.space_root("right").child("title") }
 
-test "the product decides which Spaces start on, and both lists must agree" {
-    let a: App<Pair, PairMsg> = App.new(test_product([board("left", false), board("right", true)])?, Pair {})?
-    assert a.on == [false, true] && a.active == 1
-    let missing: Result<App<Pair, PairMsg>, RegistrationError> = try App.new(test_product([board("left", true), board("right", true), board("up", true)])?, Pair {})
-    assert missing is .Err(.NoSpace { id: "up" })
-    let extra: Result<App<Pair, PairMsg>, RegistrationError> = try App.new(test_product([board("left", true)])?, Pair {})
-    assert extra is .Err(.NotListed { id: "right" })
-    let off: Result<App<Pair, PairMsg>, RegistrationError> = try App.new(test_product([board("left", false), board("right", false)])?, Pair {})
+test "the product decides which Spaces start on, and at least one is on" {
+    let a: App<Pair, PairMsg> = App.new(test_product([board("left", false), board("right", true)])?, Pair {}, Choices {})?
+    assert a.on == [false, true] && a.active == 1 && a.shown() == [1]
+    let off: Result<App<Pair, PairMsg>, RegistrationError> = try App.new(test_product([board("left", false), board("right", false)])?, Pair {}, Choices {})
     assert off is .Err(.AllOff)
+}
+
+test "the switcher follows the saved order" {
+    let r = rig()?
+    r.app = App.new(test_product([board("left", true), board("right", true)])?, Pair {}, Choices { order: ["right"] })?
+    assert r.app.active == 1
+    r.scene.invalidate()
+    r.play([.Key { key: .Char { ch: '2' }, mods: ui.Mods { cmd: true } }])
+    assert r.app.active == 0
+}
+
+test "the window title is board first and adds context" {
+    assert window_title("Subspace", .Some("Board"), .Some("Board — 12")) == "Subspace - Board · Board — 12"
+    assert window_title("Subspace", .Some("Board"), .None) == "Subspace - Board"
+    assert window_title("GitHub", .None, .None) == "GitHub"
+}
+
+test "controls tell a screen reader their name, role and state" {
+    let r = rig()?
+    let top = root_id().child("shell").child("top")
+    assert r.scene.a11y.speak(tab_id(0)) == "Left, button, selected"
+    assert r.scene.a11y.speak(tab_id(1)) == "Right, button"
+    assert r.scene.a11y.speak(top.child("reload").child("action")) == "Reload this Space, button"
+    assert r.scene.a11y.speak(top.child("find").child("action")) == "Open the command palette, button"
+    r.send(.OpenSettings { page: .Spaces })
+    let list = root_id().child("settings").child("place").child("panel").child("page").child("list")
+    assert r.scene.a11y.speak(list.child("left").child("action")) == "Left, switch, checked"
 }
 
 test "the shell draws the active Space at space_root and switches on a click" {
@@ -145,7 +168,48 @@ test "the shell draws the active Space at space_root and switches on a click" {
     assert r.shows(right_title()) && !r.shows(hit_button())
     assert r.app.spaces.left.log.lines == ["deactivate"]
     assert r.app.spaces.right.log.lines == ["activate"]
-    assert r.app.window_title() == "Right · Test"
+    assert r.app.window_title() == "Test - Right"
+}
+
+/// Twelve Spaces that look the same, for the number and function keys.
+priv struct Dozen { one: Right = Right {} }
+
+impl dashboard.SpaceSet<LogMsg> for Dozen {
+    fn infos() -> Vec<dashboard.Info> {
+        let out: Vec<dashboard.Info> = []
+        for i in 0..12u64 { out.push(dashboard.Info { id: "space-$i", title: "Space $i" }) }
+        out
+    }
+    fn view(s: Self, ix: u64, t: dashboard.Tokens, mut v: ui.View<LogMsg>) { dashboard.mount(s.one, t, mut v) { move m => m } }
+    fn on(mut s: Self, move msg: LogMsg, mut out: dashboard.Outbox<LogMsg>) {}
+    fn tell(mut s: Self, ix: u64, sig: dashboard.Signal, mut out: dashboard.Outbox<LogMsg>) {}
+    fn facts(s: Self, ix: u64) -> dashboard.Facts { dashboard.Facts {} }
+    fn offers(s: Self, ix: u64) -> dashboard.Offers<LogMsg> { dashboard.Offers {} }
+}
+
+priv fn on_dozen(mut a: App<Dozen, LogMsg>, move msg: Msg<LogMsg>, move cmds: ui.Cmds<Msg<LogMsg>>) -> ui.Cmds<Msg<LogMsg>> {
+    update(mut a, move msg, mut cmds)
+    move cmds
+}
+
+test "digit and function keys show dashboards in switcher order" {
+    let listed: Vec<product.BoardDescriptor> = []
+    for i in 0..12u64 { listed.push(board("space-$i", true)) }
+    let a: App<Dozen, LogMsg> = App.new(test_product(move listed)?, Dozen {}, Choices {})?
+    let w = ui.Scene.open<Msg<LogMsg>>(256, 1600.0, 700.0)
+    let sh = ui.FakeShell {}
+    let digits: Vec<(u32, u64)> = [('9', 8), ('1', 0)]
+    for d in digits {
+        let tape = ui.Tape { steps: [.Tick { now_ns: 1 }, .Key { key: .Char { ch: d.0 }, mods: ui.Mods { cmd: true } }] }
+        let _ = tape.run_with(mut w, mut a, mut sh, ui.OutlineText {}, draw, on_dozen)
+        assert a.active == d.1
+    }
+    let functions: Vec<(u8, u64)> = [(12, 11), (1, 0)]
+    for f in functions {
+        let tape = ui.Tape { steps: [plain(.F { n: f.0 })] }
+        let _ = tape.run_with(mut w, mut a, mut sh, ui.OutlineText {}, draw, on_dozen)
+        assert a.active == f.1
+    }
 }
 
 test "number keys and function keys switch Spaces, and a missing number does nothing" {
@@ -235,12 +299,12 @@ test "Settings changes the theme and turns Spaces off, but keeps one on" {
     assert r.app.theme is .Plasma
     r.send(.OpenSettings { page: .Spaces })
     let toggles = panel.child("page").child("list")
-    r.play([.Activate { id: toggles.child("left") }])
+    r.play([.Activate { id: toggles.child("left").child("action") }])
     assert r.app.on == [false, true] && r.app.active == 1
     assert !r.shows(tab_id(0))
-    r.play([.Activate { id: toggles.child("right") }])
+    r.play([.Activate { id: toggles.child("right").child("action") }])
     assert r.app.on == [false, true]
-    r.play([.Activate { id: toggles.child("left") }])
+    r.play([.Activate { id: toggles.child("left").child("action") }])
     assert r.app.on == [true, true] && r.app.active == 1
 }
 
@@ -251,15 +315,21 @@ test "reload reaches the active Space and its error shows in a toast" {
     assert r.app.toasts.len() == 1 && r.app.toasts[0].toast.tone is .Error
 }
 
-test "a toast action goes back to its Space, and a toast does not block the window" {
+test "a toasts action runs once and closes the toast" {
     let r = rig()?
     let steps = click(r, hit_button())?
     r.play(move steps)
     assert r.app.spaces.left.log.hits == 1
-    let id = r.app.toasts[0].id
-    let undo = click(r, root_id().child("toasts").child("toast-$id").child("act"))?
+    let action = root_id().child("toasts").child("toast-${r.app.toasts[0].id}").child("act")
+    assert r.scene.a11y.speak(action) == "Undo, button"
+    let undo = click(r, action)?
     r.play(move undo)
-    assert r.app.spaces.left.log.hits == 0 && r.app.toasts.is_empty()
+    assert r.app.spaces.left.log.hits == 0
+    assert r.app.toasts.is_empty()
+}
+
+test "a toast does not block the window below it" {
+    let r = rig()?
     r.play([.Activate { id: hit_button() }])
     assert r.app.toasts.len() == 1
     let tab = click(r, tab_id(1))?

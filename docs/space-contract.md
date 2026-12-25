@@ -49,7 +49,7 @@ Implement `dashboard.Space<Msg>` for the state type.
 | `on(mut s, msg, mut out)` | yes | `cx.listener` callbacks and actions |
 | `reload(mut s, mut out)` | yes | `reload` |
 | `signal(mut s, sig, mut out)` | no | `activate`, `deactivate`, `covered`, `open_search_result` |
-| `facts(s)` | no | `badge`, `status`, `busy` |
+| `facts(s)` | no | `badge`, `status`, `busy`, `window_title` |
 | `offers(s)` | no | `commands`, `search` |
 
 `info` has no `self` parameter, so the shell reads it without a Space value, as
@@ -93,8 +93,11 @@ Blood has no trait objects, so the app matches on the index of the Space. Each
 arm is one call to a helper: `mount`, `forward`, `tell` or `offers`. See
 `apps/demo/main.blood`.
 
-`shell.App.new` checks the registration. It refuses an empty set, an id that is
-not lower-case letters, digits and hyphens, a missing title and a duplicate id.
+`shell.App.new` takes a `product.Product`, the Spaces and the saved choices. The
+product decides which Spaces the app has, their order, and which are on. The
+choices can change the order and turn a Space on or off, but cannot add one.
+`App.new` refuses an id that is not lower-case letters, digits and hyphens, a
+duplicate id, a missing title, and a board of the product that has no Space.
 
 ## The shell
 
@@ -108,10 +111,10 @@ without a window. `shell.run` opens the window.
 | / | / | Search the items of the Space |
 | Ctrl+Shift+R | Cmd+R | Reload the Space |
 | Ctrl+Shift+, | Cmd+, | Open Settings |
-| Ctrl+1 to 9, F1 to F9 | Cmd+1 to 9, F1 to F9 | Show a Space |
+| Ctrl+1 to 9, F1 to F12 | Cmd+1 to 9, F1 to F12 | Show a Space |
 | Esc | Esc | Close the palette or Settings |
 
-Tab and Shift+Tab move the focus. Enter and Space use the focused control. A
+On Linux, F11 is full screen. Tab and Shift+Tab move the focus. Enter and Space use the focused control. A
 key does not reach a Space while an overlay covers it. A plain key, such as
 the slash, does not leave a text field that has the focus.
 
@@ -122,6 +125,10 @@ colours are new for this project. `dashboard.Tokens` has the same roles as the
 source where the shell uses them: background, chrome, surface, line, hover,
 selection, text, accent and four service tones. A test checks that text has a
 contrast of 4.5:1 or more on each surface.
+
+Each control has a button with its name, and its content is decorative. So a
+screen reader reads one name, one role and one state. The id of the button is
+`dashboard.action_id(control)`.
 
 `ui.kit` accepts only its own dark and light palettes, so its controls cannot
 use the product accent. `dashboard` has its own versions of the controls that

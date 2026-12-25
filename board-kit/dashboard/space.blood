@@ -24,6 +24,8 @@ pub struct Info {
 pub struct Facts {
     /// A short mark on the switcher tab, such as a count. Empty shows none.
     pub badge: str = ""
+    /// What the window title adds after the Space's title. Empty adds nothing.
+    pub context: str = ""
     /// Account, connection, counts and sync time for the status bar.
     pub status: str = ""
     /// True while data loads. The reload button shows it.
@@ -106,7 +108,7 @@ pub fn offers<S: Space<Child>, Child, Msg>(s: S, wrap: |move Child| -> Msg) -> O
     let own: Offers<Child> = s.offers()
     let out: Offers<Msg> = Offers { items: move own.items }
     for c in move own.commands {
-        out.commands.push(Command { label: move c.label, keywords: move c.keywords, shortcut: move c.shortcut, msg: wrap(move c.msg) })
+        out.commands.push(Command { label: move c.label, keywords: move c.keywords, shortcut: move c.shortcut, recent_key: move c.recent_key, msg: wrap(move c.msg) })
     }
     out
 }

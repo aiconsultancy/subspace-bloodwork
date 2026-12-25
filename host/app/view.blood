@@ -6,9 +6,9 @@ priv const ROOT: str = "app"
 priv const NARROW: f32 = 640.0
 
 priv fn root_id() -> ui.Id { ui.key(ROOT) }
-priv fn tab_id(ix: u64) -> ui.Id { root_id().child("shell").child("top").child("tabs").child("tab-$ix") }
+priv fn tab_id(ix: u64) -> ui.Id { root_id().child("shell").child("top").child("tabs").child("tab-$ix").child("action") }
 priv fn palette_field() -> ui.Id { root_id().child("palette").child("place").child("panel").child("query") }
-priv fn settings_page(p: Page) -> ui.Id { root_id().child("settings").child("place").child("panel").child("pages").child(page_key(p)) }
+priv fn settings_page(p: Page) -> ui.Id { root_id().child("settings").child("place").child("panel").child("pages").child(page_key(p)).child("action") }
 
 pub fn draw<S: dashboard.SpaceSet<M>, M: std.Clone + std.Storable>(a: App<S, M>, mut v: ui.View<Msg<M>>) {
     let t = a.tokens()
@@ -42,9 +42,7 @@ priv fn top_bar<S: dashboard.SpaceSet<M>, M: std.Clone + std.Storable>(a: App<S,
             v.text("product", a.product, name)
         }
         v.row("tabs", ui.Box { w: .Hug, gap: 2.0, align: .Center }) { mut v =>
-            for i in 0..a.infos.len() {
-                if a.on[i] { tab(a, i, narrow, t, mut v) }
-            }
+            for i in a.shown() { tab(a, i, narrow, t, mut v) }
         }
         v.space()
         if narrow {
@@ -63,15 +61,9 @@ priv fn tab<S: dashboard.SpaceSet<M>, M: std.Clone + std.Storable>(a: App<S, M>,
     let info = a.infos[ix]
     let facts = a.spaces.facts(ix)
     let ink = if chosen { t.fg_strong } else { t.muted }
-    let st = v.style(ui.Style {
-        radius: t.control_radius, pad: ui.Insets.xy(10.0, 0.0)
-        bg: .Some(if chosen { t.select } else { ui.Color.clear() })
-        hover_bg: .Some(if chosen { t.select } else { t.hover })
-        pressed_bg: .Some(t.select)
-    })
-    v.row("tab-$ix", ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, align: .Center, gap: 7.0, style: st }) { mut v =>
-        v.on_click(.Show { ix, item: "" })
-        v.describe(if chosen { ui.SELECTED } else { 0u8 }, if facts.badge == "" { info.title.clone() } else { "${info.title}, ${facts.badge}" })
+    let label = if facts.badge == "" { info.title.clone() } else { "${info.title}, ${facts.badge}" }
+    let b = ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, gap: 7.0, pad: ui.Insets.xy(10.0, 0.0) }
+    dashboard.press(mut v, "tab-$ix", label, b, dashboard.pick_look(t, chosen), if chosen { ui.SELECTED } else { 0 }, .Show { ix, item: "" }) { mut v =>
         dashboard.draw_icon(mut v, "icon", info.icon, 14.0, if chosen { t.accent } else { t.muted })
         if !narrow {
             let label = v.style(ui.Style { color: .Some(ink), font: ui.Font.sized(12.5, ui.FACE_MEDIUM) })
@@ -83,17 +75,13 @@ priv fn tab<S: dashboard.SpaceSet<M>, M: std.Clone + std.Storable>(a: App<S, M>,
 
 /// The control that opens the palette. It looks like a field because it leads to one.
 priv fn find_box<M: std.Clone + std.Storable>(t: dashboard.Tokens, mut v: ui.View<Msg<M>>) {
-    let st = v.style(ui.Style {
-        radius: t.control_radius, pad: ui.Insets.xy(8.0, 0.0), border_w: 1.0, border: .Some(t.line)
-        bg: .Some(t.bg), hover_bg: .Some(t.hover), pressed_bg: .Some(t.select)
-    })
-    v.row("find", ui.Box { w: .Fixed { pt: 232.0 }, h: .Fixed { pt: 28.0 }, align: .Center, gap: 7.0, style: st }) { mut v =>
-        v.on_click(.OpenPalette { mode: .Commands })
-        v.describe(0, "Open the command palette")
+    let look = ui.Style { bg: .Some(t.bg), border_w: 1.0, border: .Some(t.line), ..dashboard.pick_look(t, false) }
+    let b = ui.Box { w: .Fixed { pt: 232.0 }, h: .Fixed { pt: 28.0 }, gap: 7.0, pad: ui.Insets.xy(8.0, 0.0) }
+    dashboard.press(mut v, "find", "Open the command palette", b, look, 0, .OpenPalette { mode: .Commands }) { mut v =>
         dashboard.draw_icon(mut v, "icon", .Search, 13.0, t.muted)
         dashboard.caption(mut v, "label", "Find or run", t.muted, t)
         v.space()
-        dashboard.key_hint(mut v, "key", key_name(.Palette), t)
+        dashboard.key_hint(mut v, "key", palette_key(), t)
     }
 }
 
@@ -103,7 +91,7 @@ priv fn status_bar<S: dashboard.SpaceSet<M>, M: std.Clone + std.Storable>(a: App
     v.row("status", ui.Box { h: .Fixed { pt: t.status_h }, align: .Center, gap: 12.0, style: bar }) { mut v =>
         dashboard.caption(mut v, "text", if facts.status == "" { a.infos[a.active].title.clone() } else { facts.status.clone() }, t.muted, t)
         v.space()
-        dashboard.key_hint(mut v, "keys", "${primary_name()}+1–${a.on_count()} Spaces", t)
+        dashboard.key_hint(mut v, "keys", "${number_key(1)}–${std.num.min(a.shown().len(), 9)} Spaces", t)
     }
 }
 
@@ -166,7 +154,7 @@ priv fn palette_view<M: std.Clone + std.Storable>(p: Palette<M>, t: dashboard.To
         dashboard.hairline(mut v, "line", t)
         v.col("results", ui.Box { pad: ui.Insets.all(6.0) }) { mut v =>
             if p.len() == 0 {
-                let text = if p.query.trim() == "" { "Type to search the items in this Space." } else { "Nothing matches “${p.query}”." }
+                let text = empty_text(p.query, "Search this Space")
                 v.col("empty", ui.Box { pad: ui.Insets.xy(8.0, 10.0) }) { mut v => dashboard.body_text(mut v, "text", text, t.muted, t) }
             }
             if p.command_hits.len() > 0 { section_title(mut v, "commands", "Commands", t) }
@@ -185,7 +173,7 @@ priv fn palette_view<M: std.Clone + std.Storable>(p: Palette<M>, t: dashboard.To
 }
 
 priv fn palette_row<M>(at: u64, selected: bool, label: str, meta: str, shortcut: str, t: dashboard.Tokens, mut v: ui.View<Msg<M>>) {
-    dashboard.row(mut v, "hit-$at", selected, t, .Run { at }) { mut v =>
+    dashboard.row(mut v, "hit-$at", if meta == "" { label.clone() } else { "$label, $meta" }, selected, t, .Run { at }) { mut v =>
         dashboard.body_text(mut v, "label", label, if selected { t.fg_strong } else { t.fg }, t)
         v.space()
         if meta != "" { dashboard.caption(mut v, "meta", meta, t.muted, t) }
@@ -215,13 +203,8 @@ priv fn settings_view<S: dashboard.SpaceSet<M>, M: std.Clone + std.Storable>(a: 
         v.row("pages", ui.Box { gap: 2.0, pad: ui.Insets.xy(t.pad_x - 8.0, 6.0) }) { mut v =>
             for p in PAGES {
                 let on = p == page
-                let st = v.style(ui.Style {
-                    radius: t.control_radius, pad: ui.Insets.xy(8.0, 0.0), bg: .Some(if on { t.select } else { ui.Color.clear() })
-                    hover_bg: .Some(if on { t.select } else { t.hover }), pressed_bg: .Some(t.select)
-                })
-                v.row(page_key(p), ui.Box { w: .Hug, h: .Fixed { pt: 26.0 }, align: .Center, style: st }) { mut v =>
-                    v.on_click(.OpenSettings { page: p })
-                    if on { v.describe(ui.SELECTED, "") }
+                let b = ui.Box { w: .Hug, h: .Fixed { pt: 26.0 }, pad: ui.Insets.xy(8.0, 0.0) }
+                dashboard.press(mut v, page_key(p), page_title(p), b, dashboard.pick_look(t, on), if on { ui.SELECTED } else { 0 }, .OpenSettings { page: p }) { mut v =>
                     dashboard.body_text(mut v, "label", page_title(p), if on { t.fg_strong } else { t.muted }, t)
                 }
             }
@@ -241,14 +224,14 @@ priv fn appearance_page<S, M: std.Clone + std.Storable>(a: App<S, M>, t: dashboa
     v.row("theme", ui.Box { align: .Center }) { mut v =>
         dashboard.body_text(mut v, "label", "Theme", t.fg, t)
         v.space()
-        dashboard.choice(mut v, "choice", ["Serum (dark)", "Plasma (light)"], if a.theme is .Serum { 0 } else { 1 }, t) { i =>
+        dashboard.choice(mut v, "choice", ["Serum (dark)", "Plasma (light)"], .Some(if a.theme is .Serum { 0 } else { 1 }), t) { i =>
             .SetTheme { theme: dashboard.THEMES[i] }
         }
     }
     v.row("density", ui.Box { align: .Center }) { mut v =>
         dashboard.body_text(mut v, "label", "Row spacing", t.fg, t)
         v.space()
-        dashboard.choice(mut v, "choice", ["Compact", "Regular"], if a.density is .Compact { 0 } else { 1 }, t) { i =>
+        dashboard.choice(mut v, "choice", ["Compact", "Regular"], .Some(if a.density is .Compact { 0 } else { 1 }), t) { i =>
             .SetDensity { density: if i == 0 { .Compact } else { .Regular } }
         }
     }
@@ -257,10 +240,10 @@ priv fn appearance_page<S, M: std.Clone + std.Storable>(a: App<S, M>, t: dashboa
 
 priv fn spaces_page<S, M: std.Clone + std.Storable>(a: App<S, M>, t: dashboard.Tokens, mut v: ui.View<Msg<M>>) {
     v.col("list", ui.Box { gap: 2.0 }) { mut v =>
-        for i in 0..a.infos.len() {
+        for i in a.order {
             let info = a.infos[i]
-            let state: dashboard.Toggle = if !a.on[i] { .Off } else if a.on_count() == 1 { .LockedOn } else { .On }
-            dashboard.toggle_row(mut v, info.id, info.title, state, t, .SwitchSpace { ix: i })
+            let last = a.on[i] && a.shown().len() == 1
+            dashboard.toggle_row(mut v, info.id, info.title, .new(a.on[i], last), t, .SwitchSpace { ix: i })
             v.col("about-$i", ui.Box { pad: ui.Insets { left: 8.0, top: 0.0, right: 60.0, bottom: 6.0 } }) { mut v =>
                 dashboard.caption(mut v, "text", info.description, t.muted, t)
             }
