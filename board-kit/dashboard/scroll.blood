@@ -30,6 +30,28 @@ pub fn scroll_page<Msg>(mut w: ui.Scene<Msg>, down: bool) {
     scroll(mut w, range, if down { page } else { 0.0 - page })
 }
 
+/// How far from its end a container still counts as at its end.
+priv const END_SLACK: f32 = 24.0
+
+/// A scroll container that stays at its end while its content grows.
+@derive(Copy, Eq, Show)
+pub struct Follow {
+    pub id: ui.Id
+    /// How far the content could scroll at the last look.
+    pub most: f32 = 0.0
+}
+
+/// Scrolls the container to its end when it was there before the content grew. Gives what to look at
+/// the next time.
+pub fn follow<Msg>(mut w: ui.Scene<Msg>, f: Follow) -> Follow {
+    let .Some(b) = w.rect_of(f.id) else { return f }
+    let .Some(range) = w.scroll_range(b.x + b.w * 0.5, b.y + b.h * 0.5) else { return Follow { id: f.id } }
+    if range.key != f.id.bits { return f }
+    let at = w.scroll_of(f.id)
+    if range.most > at && at >= f.most - END_SLACK { scroll(mut w, range, range.most - at) }
+    Follow { id: f.id, most: range.most }
+}
+
 priv fn scroll<Msg>(mut w: ui.Scene<Msg>, range: ui.engine.ScrollRange, dy: f32) {
     let _ = w.eph.scroll_by(ui.Id { bits: range.key }, dy, range.most, w.now_ns)
     w.invalidate()

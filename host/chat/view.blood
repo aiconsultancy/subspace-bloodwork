@@ -1,0 +1,266 @@
+/// The conversation: the transcript, the requests that wait, what went wrong, and the message field.
+namespace chat
+
+/// The widest a line of text runs.
+priv const COLUMN: f32 = 760.0
+/// The space between two blocks of a message.
+priv const BLOCK_GAP: f32 = 10.0
+/// The tallest an error grows before it scrolls.
+priv const ERROR_H: f32 = 120.0
+/// Wider than the longest line of arguments, which the engine cuts at 120 characters.
+priv const LINE_W: f32 = 1600.0
+/// The tallest an open tool result grows before it scrolls.
+priv const RESULT_H: f32 = 220.0
+
+priv const GUIDANCE: str = "Ask about your work. The agent uses its own sign-in, tools and permission rules; approve its requests here. Never paste saved service tokens into chat."
+
+impl dashboard.Space<Msg> for Panel {
+    fn info() -> dashboard.Info {
+        dashboard.Info { id: "chat", title: "Chat", description: "A conversation with a local agent (experimental).", icon: .Chat }
+    }
+
+    fn on(mut s: Self, move msg: Msg, mut out: dashboard.Outbox<Msg>) {
+        let grows = msg is .Events { .. } | .Delivered { .. }
+        // The button that was used goes away, so the focus goes back to the message.
+        if msg is .Answer { .. } | .Stop | .Reconnect { out.cmds.focus(field_id()) }
+        // The panel's own function, not this one.
+        update(mut s, move msg, mut out)
+        if grows { out.events.push(.Follow { id: rows_id() }) }
+    }
+
+    /// There is nothing to load again: Reconnect starts the engine.
+    fn reload(mut s: Self, mut out: dashboard.Outbox<Msg>) { update(mut s, .Reconnect, mut out) }
+
+    fn signal(mut s: Self, sig: dashboard.Signal, mut out: dashboard.Outbox<Msg>) {
+        if sig is .Activate {
+            s.connect()
+            if s.off is .None { out.cmds.focus(field_id()) }
+        }
+    }
+
+    fn facts(s: Self) -> dashboard.Facts {
+        dashboard.Facts {
+            badge: if !s.cards.is_empty() { "!" } else if s.is_busy() { "…" } else { "" }
+            context: if s.off is .None && s.title != NEW_CHAT { s.title.clone() } else { "" }
+            status: s.status()
+            busy: s.is_busy()
+        }
+    }
+
+    fn view(s: Self, t: dashboard.Tokens, mut v: ui.View<Msg>) {
+        v.col("page", ui.Box { h: .Fill, align: .Center }) { mut v =>
+            if s.off is .Some(why) { draw_off(why, t, mut v) } else {
+                transcript(s, t, mut v)
+                if !s.cards.is_empty() { card_view(s.cards[0], s.cards.len(), t, mut v) }
+                if s.error is .Some(error) { error_view(error, s.can_reconnect(), t, mut v) }
+                composer(s, t, mut v)
+            }
+        }
+    }
+}
+
+priv fn page_id() -> ui.Id { dashboard.space_root("chat").child("page") }
+priv fn rows_id() -> ui.Id { page_id().child("rows") }
+priv fn list_id() -> ui.Id { rows_id().child("middle").child("list") }
+priv fn field_id() -> ui.Id { page_id().child("composer").child("line").child("message") }
+
+/// One line about the agent, for the status bar.
+pub fn Panel.status(p: Panel) -> str {
+    if p.off is .Some(_) { return "Chat is off" }
+    match p.run {
+        .Starting => "${p.engine} is starting"
+        .Idle => "${p.engine} is ready"
+        .Running => if p.cards.is_empty() { "${p.engine} is working" } else { "${p.engine} waits for your answer" }
+        .Disconnected => "${p.engine} is not running"
+    }
+}
+
+priv fn draw_off(why: str, t: dashboard.Tokens, mut v: ui.View<Msg>) {
+    v.col("off", ui.Box { max_w: COLUMN, gap: 10.0, pad: ui.Insets.all(20.0) }) { mut v =>
+        dashboard.heading(mut v, "title", "Chat", t)
+        prose(mut v, "why", why, t.fg, t)
+        dashboard.caption(mut v, "after", "A change of the engine applies after a restart.", t.muted, t)
+    }
+}
+
+priv fn prose_font(t: dashboard.Tokens) -> ui.Font { ui.Font { line_height: 20.0, ..ui.Font.sized(t.body_pt + 0.5, ui.FACE_REGULAR) } }
+priv fn mono_font(t: dashboard.Tokens) -> ui.Font { ui.Font { line_height: 18.0, ..ui.Font.sized(t.body_pt - 1.0, ui.FACE_MONO) } }
+
+priv fn prose(mut v: ui.View<Msg>, key: str, text: str, ink: ui.Color, t: dashboard.Tokens) {
+    v.text(key, text, v.style(ui.Style { color: .Some(ink), font: prose_font(t) }))
+}
+
+/// Text in a fixed-width font on a surface.
+priv fn code_box(mut v: ui.View<Msg>, key: str, text: str, ink: ui.Color, t: dashboard.Tokens) {
+    let look = v.style(ui.Style { bg: .Some(t.surface), radius: t.control_radius, border_w: 1.0, border: .Some(t.line), pad: ui.Insets.xy(10.0, 8.0) })
+    v.col(key, ui.Box { style: look }) { mut v =>
+        v.text("text", text, v.style(ui.Style { color: .Some(ink), font: mono_font(t) }))
+    }
+}
+
+priv fn transcript(p: Panel, t: dashboard.Tokens, mut v: ui.View<Msg>) {
+    v.scroll("rows", ui.Box { h: .Fill }) { mut v =>
+        v.col("middle", ui.Box { align: .Center }) { mut v =>
+            v.col("list", ui.Box { max_w: COLUMN, gap: 16.0, pad: ui.Insets.xy(20.0, 18.0) }) { mut v =>
+                if p.rows.is_empty() { prose(mut v, "guidance", GUIDANCE, t.muted, t) }
+                for i in 0..p.rows.len() { row_view(p, i, t, mut v) }
+                if p.is_busy() { dashboard.caption(mut v, "working", "${p.status()}…", t.accent, t) }
+                if p.notice != "" { dashboard.caption(mut v, "notice", p.notice, t.muted, t) }
+            }
+        }
+    }
+}
+
+priv fn row_view(p: Panel, i: u64, t: dashboard.Tokens, mut v: ui.View<Msg>) {
+    let row = p.rows[i]
+    v.col(row.key, ui.Box { gap: BLOCK_GAP }) { mut v =>
+        for g in 0..row.finished_parts() {
+            part(p, part_key(g), t, mut v) { mut v => for b in g * PART..(g + 1) * PART { indexed(row.text.done[b], b, t.fg, t, mut v) } }
+        }
+        part(p, REST, t, mut v) { mut v => rest_view(p, row, t, mut v) }
+    }
+}
+
+/// Draws a part, or an empty box of its height when it is far from the window.
+@inline
+priv fn part(p: Panel, key: str, t: dashboard.Tokens, mut v: ui.View<Msg>, body: |mut ui.View<Msg>| -> ()) {
+    match p.sight.skipped(v.scope_id().child(key)) {
+        .Some(height) => v.spacer(key, .Fill, .Fixed { pt: height })
+        .None => v.col(key, ui.Box { gap: BLOCK_GAP }) { mut v => body(mut v) }
+    }
+}
+
+priv fn rest_view(p: Panel, row: Row, t: dashboard.Tokens, mut v: ui.View<Msg>) {
+    match row.kind {
+        .User => v.row("said", ui.Box { justify: .End }) { mut v =>
+            let look = v.style(ui.Style { bg: .Some(t.select), radius: t.surface_radius, pad: ui.Insets.xy(12.0, 8.0) })
+            v.col("bubble", ui.Box { w: .Hug, max_w: COLUMN * 0.85, gap: 8.0, style: look }) { mut v => blocks(row, t.fg_strong, t, mut v) }
+        }
+        .Assistant => {
+            blocks(row, t.fg, t, mut v)
+            // The button waits for the end of the reply, so it does not move under the pointer.
+            if !is_streaming(row.id) { dashboard.icon_button(mut v, "copy", "Copy reply", .Copy, t.muted, t, .Copy { id: row.id.clone() }) }
+        }
+        .Info => blocks(row, t.muted, t, mut v)
+        .Thinking => {
+            let open = p.expanded.contains(row.key)
+            let label = if is_streaming(row.id) { "Thinking…" } else { "Thought" }
+            fold(mut v, row.key, label, "", "", t.muted, open, t)
+            if open { note(mut v, row.text.source, t) }
+        }
+        .Tool => if row.call is .Some(call) {
+            let open = p.expanded.contains(row.key)
+            let ink = if call.status is .Failed { t.red } else { t.muted }
+            fold(mut v, row.key, exact(tool_label(call)), exact(call.shown_detail()), tool_state(call.status), ink, open, t)
+            if open {
+                if call.shown_detail() != "" { code_box(mut v, "arguments", exact(call.shown_detail()), t.fg, t) }
+                v.scroll("result", ui.Box { max_h: RESULT_H, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+                    code_box(mut v, "box", if call.result == "" { "No result yet." } else { call.result.clone() }, ink, t)
+                }
+            }
+        }
+    }
+}
+
+/// The head of a row that opens: a mark, what it is, its arguments and its state.
+priv fn fold(mut v: ui.View<Msg>, id: str, label: str, detail: str, state: str, ink: ui.Color, open: bool, t: dashboard.Tokens) {
+    let said = "$label${if detail == "" { "" } else { ", $detail" }}${if state == "" { "" } else { ", $state" }}"
+    let b = ui.Box { h: .Fixed { pt: 28.0 }, gap: 8.0, pad: ui.Insets.xy(6.0, 0.0) }
+    dashboard.press(mut v, "head", said, b, dashboard.pick_look(t, false), if open { ui.SELECTED } else { 0 }, .Toggle { id: id.clone() }) { mut v =>
+        dashboard.draw_icon(mut v, "mark", if open { .ChevronDown } else { .ChevronRight }, 12.0, t.muted)
+        dashboard.body_text(mut v, "label", label, ink, t)
+        v.row("detail", ui.Box { style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+            // `ui` always wraps text, so the line gets more room than it needs, and the row clips it.
+            if detail != "" { v.text_box("text", detail, .Fixed { pt: LINE_W }, .Hug, v.style(ui.Style { color: .Some(t.muted), font: ui.Font.sized(t.caption_pt, ui.FACE_MONO) })) }
+        }
+        if state != "" { dashboard.caption(mut v, "state", state, ink, t) }
+    }
+}
+
+priv fn note(mut v: ui.View<Msg>, text: str, t: dashboard.Tokens) {
+    v.col("note", ui.Box { pad: ui.Insets { left: 26.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v => prose(mut v, "text", text, t.muted, t) }
+}
+
+/// The blocks after the finished parts of the row.
+priv fn blocks(row: Row, ink: ui.Color, t: dashboard.Tokens, mut v: ui.View<Msg>) {
+    let done = row.text.done.len()
+    for i in row.finished_parts() * PART..done { indexed(row.text.done[i], i, ink, t, mut v) }
+    for i in 0..row.text.open.len() { indexed(row.text.open[i], done + i, ink, t, mut v) }
+}
+
+priv fn indexed(b: Block, i: u64, ink: ui.Color, t: dashboard.Tokens, mut v: ui.View<Msg>) {
+    v.col_ix(i, ui.Box {}) { mut v => block(b, ink, t, mut v) }
+}
+
+priv fn block(b: Block, ink: ui.Color, t: dashboard.Tokens, mut v: ui.View<Msg>) {
+    match b {
+        .Paragraph { text } => prose(mut v, "text", text, ink, t)
+        .Heading { level, text } => {
+            let size: f32 = if level == 1 { 19.0 } else if level == 2 { 16.5 } else { 14.5 }
+            v.text("text", text, v.style(ui.Style { color: .Some(t.fg_strong), font: ui.Font.sized(size, ui.FACE_SEMIBOLD) }))
+            v.describe_heading()
+        }
+        .Item { depth, marker, text } => {
+            let left = 4.0 + (depth.to_f32() - 1.0) * 18.0
+            v.row("item", ui.Box { gap: 8.0, pad: ui.Insets { left, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                v.col("marker", ui.Box { w: .Fixed { pt: 18.0 } }) { mut v => prose(mut v, "text", marker, t.muted, t) }
+                v.col("said", ui.Box {}) { mut v => prose(mut v, "text", text, ink, t) }
+            }
+        }
+        .Quote { text } => v.row("quote", ui.Box { gap: 10.0 }) { mut v =>
+            v.rect("rule", ui.Box { w: .Fixed { pt: 2.0 }, h: .Fill, style: v.style(ui.Style { bg: .Some(t.line) }) })
+            v.col("said", ui.Box {}) { mut v => prose(mut v, "text", text, t.muted, t) }
+        }
+        .Code { text, .. } | .Table { text } => code_box(mut v, "code", text, ink, t)
+        .Rule => dashboard.hairline(mut v, "rule", t)
+    }
+}
+
+/// One request of the agent. Refuse comes first, and nothing here has the focus.
+priv fn card_view(card: Card, count: u64, t: dashboard.Tokens, mut v: ui.View<Msg>) {
+    let look = v.style(ui.Style { bg: .Some(t.surface), radius: t.surface_radius, border_w: 1.0, border: .Some(t.yellow), pad: ui.Insets.all(14.0) })
+    v.col("card", ui.Box { max_w: COLUMN, pad: ui.Insets { left: 20.0, top: 0.0, right: 20.0, bottom: 10.0 } }) { mut v =>
+        v.col("frame", ui.Box { gap: 10.0, style: look }) { mut v =>
+            v.row("head", ui.Box { align: .Center }) { mut v =>
+                dashboard.body_text(mut v, "title", "Approve this action?", t.fg_strong, t)
+                v.space()
+                if count > 1 { dashboard.caption(mut v, "count", "1 of $count", t.muted, t) }
+            }
+            v.text("summary", card.summary, v.style(ui.Style { color: .Some(t.fg), font: mono_font(t) }))
+            dashboard.caption(mut v, "about", if card.cut {
+                "The text of this request is cut, so it does not show the whole action. It can only be denied."
+            } else {
+                "This is how the agent describes the action. Arguments that are lists or objects do not show."
+            }, if card.cut { t.yellow } else { t.muted }, t)
+            v.row("answers", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                dashboard.button(mut v, "deny", "Deny", .Neutral, t, .Answer { id: card.id.clone(), allow: false })
+                if !card.cut {
+                    if card.armed { dashboard.button(mut v, "allow", "Allow", .Neutral, t, .Answer { id: card.id.clone(), allow: true }) }
+                    else { dashboard.button_off(mut v, "allow", "Allow", t) }
+                }
+            }
+        }
+    }
+}
+
+priv fn error_view(error: str, reconnect: bool, t: dashboard.Tokens, mut v: ui.View<Msg>) {
+    v.col("error", ui.Box { max_w: COLUMN, gap: 8.0, pad: ui.Insets { left: 20.0, top: 0.0, right: 20.0, bottom: 10.0 } }) { mut v =>
+        // An error can hold all that the agent wrote before it ended.
+        v.scroll("message", ui.Box { max_h: ERROR_H, style: v.style(ui.Style { clip_children: true }) }) { mut v => prose(mut v, "text", error, t.red, t) }
+        if reconnect { dashboard.button(mut v, "reconnect", "Reconnect", .Primary, t, .Reconnect) }
+    }
+}
+
+priv fn composer(p: Panel, t: dashboard.Tokens, mut v: ui.View<Msg>) {
+    dashboard.hairline(mut v, "composer-line", t)
+    v.col("composer", ui.Box { max_w: COLUMN, gap: 6.0, pad: ui.Insets { left: 20.0, top: 12.0, right: 20.0, bottom: 12.0 } }) { mut v =>
+        v.row("line", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            dashboard.field(mut v, "message", "Message ${p.engine}", p.draft, t) { move text => .Typed { text: move text } }
+            v.on_key(.Enter, ui.Mods {}, .Submit)
+            if p.is_busy() || p.queued is .Some(_) { dashboard.button(mut v, "stop", "Stop", .Neutral, t, .Stop) }
+            else if p.can_send() { dashboard.button(mut v, "send", "Send", .Primary, t, .Submit) }
+            else { dashboard.button_off(mut v, "send", "Send", t) }
+        }
+        dashboard.caption(mut v, "hint", "Enter to send", t.muted, t)
+    }
+}

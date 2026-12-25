@@ -5,7 +5,7 @@
 namespace shell
 
 @derive(Eq, Show, Copy)
-pub enum Page { Appearance, Spaces, Keys }
+pub enum Page { Appearance, Spaces, Chat, Experiments, Keys }
 
 @derive(Eq, Show)
 pub struct Edit {
@@ -15,6 +15,7 @@ pub struct Edit {
     pub density_before: dashboard.Density
     /// Whether each Space is on after a save, by position in `App.infos`.
     pub on: Vec<bool>
+    pub chat: ChatChoice
     /// Why the last save was refused.
     pub error: str = ""
     /// Asks what to do with the choices that are not saved.
@@ -24,7 +25,7 @@ pub struct Edit {
 /// Whether Settings holds a choice that is not saved.
 pub fn App.unsaved<S, M>(a: App<S, M>) -> bool {
     let .Settings { edit } = a.overlay else { return false }
-    a.theme != edit.theme_before || a.density != edit.density_before || edit.on != a.on
+    a.theme != edit.theme_before || a.density != edit.density_before || edit.on != a.on || edit.chat != a.chat
 }
 
 priv fn open_settings<S: dashboard.SpaceSet<M>, M: std.Clone + std.Storable>(mut a: App<S, M>, page: Page, mut cmds: ui.Cmds<Msg<M>>) {
@@ -33,7 +34,7 @@ priv fn open_settings<S: dashboard.SpaceSet<M>, M: std.Clone + std.Storable>(mut
         next.page = page
         a.overlay = .Settings { edit: move next }
     } else {
-        let edit = Edit { page, theme_before: a.theme, density_before: a.density, on: a.on.clone() }
+        let edit = Edit { page, theme_before: a.theme, density_before: a.density, on: a.on.clone(), chat: a.chat }
         open(mut a, .Settings { edit: move edit }, mut cmds)
         a.requests.push(.Open)
     }
@@ -78,11 +79,18 @@ priv fn switch_space<S, M>(mut a: App<S, M>, ix: u64) {
 
 priv fn save_settings<S, M>(mut a: App<S, M>) {
     let .Settings { edit } = a.overlay else { return }
+    if chat_refusal(edit.chat, a.chat) is .Some(error) {
+        let next = edit.clone()
+        next.error = error
+        next.asking = false
+        a.overlay = .Settings { edit: move next }
+        return
+    }
     let spaces: Vec<SpaceChoice> = []
     for ix in a.order {
         if edit.on[ix] != a.on[ix] { spaces.push(SpaceChoice { id: a.infos[ix].id.clone(), on: edit.on[ix], default_on: a.default_on[ix] }) }
     }
-    a.requests.push(.Save { theme: a.theme, density: a.density, spaces: move spaces })
+    a.requests.push(.Save { theme: a.theme, density: a.density, spaces: move spaces, chat: if edit.chat == a.chat { .None } else { .Some(edit.chat) } })
 }
 
 priv fn stored<S: dashboard.SpaceSet<M>, M: std.Clone + std.Storable>(mut a: App<S, M>, move reply: Reply, mut cmds: ui.Cmds<Msg<M>>) {
@@ -96,12 +104,17 @@ priv fn stored<S: dashboard.SpaceSet<M>, M: std.Clone + std.Storable>(mut a: App
             add_toast(mut a, dashboard.Toast { text: move error, tone: .Error }, mut cmds)
         }
         .Saved => {
+            let text = "Settings saved."
             if a.overlay is .Settings { edit } {
+                if edit.chat != a.chat {
+                    a.chat = edit.chat
+                    text = "Settings saved. Restart Subspace to apply service changes."
+                }
                 let on = edit.on.clone()
                 show_spaces(mut a, move on, mut cmds)
                 close(mut a, mut cmds)
             }
-            add_toast(mut a, dashboard.Toast { text: "Settings saved." }, mut cmds)
+            add_toast(mut a, dashboard.Toast { text }, mut cmds)
         }
         .Refused { error } => if a.overlay is .Settings { edit } {
             let next = edit.clone()
@@ -123,9 +136,9 @@ priv fn show_spaces<S: dashboard.SpaceSet<M>, M: std.Clone + std.Storable>(mut a
     tell(mut a, a.active, .Activate, mut cmds)
 }
 
-priv const PAGES: [Page; 3] = [.Appearance, .Spaces, .Keys]
-priv fn page_key(p: Page) -> str { match p { .Appearance => "appearance", .Spaces => "spaces", .Keys => "keys" } }
-priv fn page_title(p: Page) -> str { match p { .Appearance => "Appearance", .Spaces => "Spaces", .Keys => "Keyboard" } }
+priv const PAGES: [Page; 5] = [.Appearance, .Spaces, .Chat, .Experiments, .Keys]
+priv fn page_key(p: Page) -> str { match p { .Appearance => "appearance", .Spaces => "spaces", .Chat => "chat", .Experiments => "experiments", .Keys => "keys" } }
+priv fn page_title(p: Page) -> str { match p { .Appearance => "Appearance", .Spaces => "Spaces", .Chat => "Chat", .Experiments => "Experiments", .Keys => "Keyboard" } }
 
 priv fn settings_panel() -> ui.Id { root_id().child("settings").child("place").child("panel") }
 priv fn settings_page(p: Page) -> ui.Id { settings_panel().child("pages").child(page_key(p)).child("action") }
@@ -155,6 +168,8 @@ priv fn settings_view<S: dashboard.SpaceSet<M>, M: std.Clone + std.Storable>(a: 
             match edit.page {
                 .Appearance => appearance_page(a, t, mut v)
                 .Spaces => spaces_page(a, edit, t, mut v)
+                .Chat => chat_page(a, edit, t, mut v)
+                .Experiments => experiments_page(edit, t, mut v)
                 .Keys => keys_page(t, mut v)
             }
         }

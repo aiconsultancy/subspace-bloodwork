@@ -5,7 +5,7 @@
 namespace dashboard
 
 @derive(Eq, Show, Copy)
-pub enum Icon { Grid, List, Flask, Swatch, Search, Reload, Sliders, Check, Cross, Dot, Copy }
+pub enum Icon { Grid, List, Flask, Swatch, Search, Reload, Sliders, Check, Cross, Dot, Copy, Chat, ChevronRight, ChevronDown }
 
 /// Draws `icon` in a square of `size` points. It is decorative: label the control that holds it.
 pub fn draw_icon<Msg>(mut v: ui.View<Msg>, key: str, icon: Icon, size: f32, ink: ui.Color) {
@@ -21,6 +21,23 @@ priv fn paint_icon(icon: Icon, k: f32, ink: ui.Color, mut c: ui.canvas.Ctx) {
             frame(9.0, 2.0, 14.0, 7.0, k, st, mut c)
             frame(2.0, 9.0, 7.0, 14.0, k, st, mut c)
             frame(9.0, 9.0, 14.0, 14.0, k, st, mut c)
+        }
+        .Chat => {
+            seg(2.0, 3.0, 14.0, 3.0, k, st, mut c)
+            seg(14.0, 3.0, 14.0, 11.0, k, st, mut c)
+            seg(14.0, 11.0, 7.5, 11.0, k, st, mut c)
+            seg(7.5, 11.0, 4.5, 14.0, k, st, mut c)
+            seg(4.5, 14.0, 4.5, 11.0, k, st, mut c)
+            seg(4.5, 11.0, 2.0, 11.0, k, st, mut c)
+            seg(2.0, 11.0, 2.0, 3.0, k, st, mut c)
+        }
+        .ChevronRight => {
+            seg(6.0, 3.5, 10.5, 8.0, k, st, mut c)
+            seg(10.5, 8.0, 6.0, 12.5, k, st, mut c)
+        }
+        .ChevronDown => {
+            seg(3.5, 6.0, 8.0, 10.5, k, st, mut c)
+            seg(8.0, 10.5, 12.5, 6.0, k, st, mut c)
         }
         .List => {
             for i in 0..3u64 {

@@ -30,6 +30,9 @@ commands, `contrast`, and parts of `tokens`, `action`, `icon_button`, `fields`,
 - `contrast.parse` reads `#` colours, `black` and `white`, with an opacity in
   percent. It does not read the Tailwind colour names of GPUI Kit.
 - `Density` has two values, not the table of density tokens.
+- `Event.Follow` is new. A Space here cannot hold a scroll handle, so the shell keeps
+  the end of a growing container in view.
+- `button_off` is new: a button that does nothing yet, which `ui` cannot draw.
 - The icons are canvas strokes made for this project. `board-kit/lucide` is not
   ported.
 - The key contexts of GPUI do not exist in `ui`. A focused text field takes a

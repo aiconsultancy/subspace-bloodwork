@@ -6,19 +6,21 @@ pub struct Spaces {
     pub assays: Assays = Assays {}
     pub notes: Notes = Notes {}
     pub gallery: component_gallery_board.Gallery = component_gallery_board.Gallery {}
+    pub chat: chat.Panel
 }
 
-pub enum SpaceMsg { Assays(AssayMsg), Notes(NoteMsg), Gallery(component_gallery_board.Msg) }
+pub enum SpaceMsg { Assays(AssayMsg), Notes(NoteMsg), Gallery(component_gallery_board.Msg), Chat(chat.Msg) }
 
 impl dashboard.SpaceSet<SpaceMsg> for Spaces {
     fn infos() -> Vec<dashboard.Info> {
-        [dashboard.Space.info<Assays>(), dashboard.Space.info<Notes>(), dashboard.Space.info<component_gallery_board.Gallery>()]
+        [dashboard.Space.info<Assays>(), dashboard.Space.info<Notes>(), dashboard.Space.info<component_gallery_board.Gallery>(), dashboard.Space.info<chat.Panel>()]
     }
     fn view(s: Self, ix: u64, t: dashboard.Tokens, mut v: ui.View<SpaceMsg>) {
         match ix {
             0 => dashboard.mount(s.assays, t, mut v) { move m => SpaceMsg.Assays(move m) }
             1 => dashboard.mount(s.notes, t, mut v) { move m => SpaceMsg.Notes(move m) }
-            _ => dashboard.mount(s.gallery, t, mut v) { move m => SpaceMsg.Gallery(move m) }
+            2 => dashboard.mount(s.gallery, t, mut v) { move m => SpaceMsg.Gallery(move m) }
+            _ => dashboard.mount(s.chat, t, mut v) { move m => SpaceMsg.Chat(move m) }
         }
     }
     fn on(mut s: Self, move msg: SpaceMsg, mut out: dashboard.Outbox<SpaceMsg>) {
@@ -26,23 +28,26 @@ impl dashboard.SpaceSet<SpaceMsg> for Spaces {
             .Assays(m) => dashboard.forward(mut s.assays, move m, mut out) { move m => SpaceMsg.Assays(move m) }
             .Notes(m) => dashboard.forward(mut s.notes, move m, mut out) { move m => SpaceMsg.Notes(move m) }
             .Gallery(m) => dashboard.forward(mut s.gallery, move m, mut out) { move m => SpaceMsg.Gallery(move m) }
+            .Chat(m) => dashboard.forward(mut s.chat, move m, mut out) { move m => SpaceMsg.Chat(move m) }
         }
     }
     fn tell(mut s: Self, ix: u64, sig: dashboard.Signal, mut out: dashboard.Outbox<SpaceMsg>) {
         match ix {
             0 => dashboard.tell(mut s.assays, sig, mut out) { move m => SpaceMsg.Assays(move m) }
             1 => dashboard.tell(mut s.notes, sig, mut out) { move m => SpaceMsg.Notes(move m) }
-            _ => dashboard.tell(mut s.gallery, sig, mut out) { move m => SpaceMsg.Gallery(move m) }
+            2 => dashboard.tell(mut s.gallery, sig, mut out) { move m => SpaceMsg.Gallery(move m) }
+            _ => dashboard.tell(mut s.chat, sig, mut out) { move m => SpaceMsg.Chat(move m) }
         }
     }
     fn facts(s: Self, ix: u64) -> dashboard.Facts {
-        match ix { 0 => s.assays.facts(), 1 => s.notes.facts(), _ => s.gallery.facts() }
+        match ix { 0 => s.assays.facts(), 1 => s.notes.facts(), 2 => s.gallery.facts(), _ => s.chat.facts() }
     }
     fn offers(s: Self, ix: u64) -> dashboard.Offers<SpaceMsg> {
         match ix {
             0 => dashboard.offers(s.assays) { move m => SpaceMsg.Assays(move m) }
             1 => dashboard.offers(s.notes) { move m => SpaceMsg.Notes(move m) }
-            _ => dashboard.offers(s.gallery) { move m => SpaceMsg.Gallery(move m) }
+            2 => dashboard.offers(s.gallery) { move m => SpaceMsg.Gallery(move m) }
+            _ => dashboard.offers(s.chat) { move m => SpaceMsg.Chat(move m) }
         }
     }
 }
@@ -58,33 +63,67 @@ pub fn descriptor() -> product.Descriptor {
             product.BoardDescriptor { id: "assays", default_enabled: true }
             product.BoardDescriptor { id: "notes", default_enabled: true }
             product.BoardDescriptor { id: "component-gallery", default_enabled: true }
+            product.BoardDescriptor { id: "chat", default_enabled: true }
         ]
     }
 }
 
-pub fn new_app(choices: shell.Choices = shell.Choices {}) -> shell.App<Spaces, SpaceMsg> fails { Refused } {
+/// The app without files: every choice is the default, and chat is off.
+pub fn new_app() -> shell.App<Spaces, SpaceMsg> fails { Refused } { app_with(shell.Choices {}, core.config.Config.new())? }
+
+priv fn app_with(choices: shell.Choices, config: core.config.Config) -> shell.App<Spaces, SpaceMsg> fails { Refused } {
     let valid = try { descriptor().validate()? } catch { e => fail Refused { text: "$e" } }
-    try { shell.App.new(valid, Spaces {}, choices)? } catch { e => fail Refused { text: "$e" } }
+    try { shell.App.new(valid, Spaces { chat: chat.Panel.new(config) }, choices)? } catch { e => fail Refused { text: "$e" } }
 }
 
-/// The app as its files leave it, and the store that saves later choices.
-priv fn saved_app() -> (shell.App<Spaces, SpaceMsg>, shell.Store)
+/// The app as its files leave it, the store that saves later choices, and the configuration for chat.
+priv fn saved_app() -> (shell.App<Spaces, SpaceMsg>, shell.Store, core.config.Config)
     needs { product.Naming, std.sys.Env, std.sys.Fs, core.former_ids.Installed, core.config.ChatDefault } fails { Refused } {
-    try { product.Naming.configure_data_name(descriptor().id)? } catch { e => fail Refused { text: "$e" } }
-    let .Some(store) = shell.Store.system() else { return (new_app()?, shell.Store.memory()) }
+    let .Some(store) = shell.Store.system() else { return (new_app()?, shell.Store.memory(), core.config.Config.new()) }
     let saved = store.load()
-    let app = new_app(saved.choices)?
+    let config = match core.config.path() { .Some(file) => core.config.load(file).0, .None => core.config.Config.new() }
+    let app = app_with(saved.choices, config)?
     app.restore(saved)
-    (move app, store)
+    (move app, store, config)
 }
+
+/// The app with the scripted agent of this program. No choice is saved.
+priv fn scripted_app() -> (shell.App<Spaces, SpaceMsg>, shell.Store, core.config.Config) needs { std.sys.Process } fails { Refused } {
+    let program: Option<str> = try std.sys.Process.self_path()
+    let .Some(command) = program else { fail Refused { text: "cannot find this program" } }
+    let config = scripted_config(command)
+    (chat_app(config)?, shell.Store.memory(), config)
+}
+
+/// The app without files, and the chat of `config`.
+priv fn chat_app(config: core.config.Config) -> shell.App<Spaces, SpaceMsg> fails { Refused } {
+    let app = app_with(shell.Choices {}, config)?
+    app.chat = .of(config)
+    app
+}
+
+/// A configuration whose agent is `program scripted-agent`.
+priv fn scripted_config(program: str) -> core.config.Config {
+    let config = core.config.Config.new()
+    config.chat.engine = .Acp
+    config.features.insert(core.features.ACP_CHAT.id.clone(), true)
+    config.chat.acp.agent = .Custom
+    config.chat.acp.command = .Some(program.clone())
+    config.chat.acp.args = .Some(["scripted-agent"])
+    config
+}
+
+/// What an agent sees as the version of this app.
+priv const VERSION: str = "0.1.0"
 
 priv const HELP: str = """
     Usage: demo capture [--out DIR] [--scale 1|2] [SCENE...]
-           demo [--space ID] [--item ID] [--theme serum|plasma] [--open palette|settings]
+           demo [--agent scripted] [--space ID] [--item ID] [--theme serum|plasma] [--open palette|settings]
                 [--headless-render FILE --frames N]
 
     Shows the Subspace Bloodwork shell with test data. Settings are saved in the
     bloodwork-demo folder of the user's configuration and state directories.
+    --agent scripted, as the first option, connects the chat to a test agent that runs no command.
     """
 
 /// Applies the command line to `app`.
@@ -131,24 +170,42 @@ pub fn apply_args(mut app: shell.App<Spaces, SpaceMsg>, args: Vec<str>) fails { 
 pub struct Refused { pub text: str }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, ui.WindowHost, product.Naming.Live(.Stable), core.former_ids.Installed.Live, core.config.ChatDefault.Live } {
-        let args = std.os.args()
-        if args.contains("--help") || args.contains("-h") {
-            std.sys.Stdio.write_out(HELP) ?? ()
-            return 0
-        }
-        try {
-            if !args.is_empty() && args[0] == "capture" {
-                capture_command(args[1..].to_vec())?
+    provide {
+        std.sys.Host, ui.WindowHost, product.Naming.Live(.Stable), core.former_ids.Installed.Live, core.config.ChatDefault.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks, std.Log.Null, agent.AgentProcesses.Live, agent.ChatApprovals.Live, agent_tools.ChatToolServer.None,
+    } {
+        // The engine reads the environment on its own task, which needs a copy that does not change.
+        provide { std.sys.Env.Snapshot } {
+            let args = std.os.args()
+            if args.contains("--help") || args.contains("-h") {
+                std.sys.Stdio.write_out(HELP) ?? ()
                 return 0
             }
-            let (app, store) = saved_app()?
-            apply_args(mut app, args)?
-            let code = shell.run(move app, move store)
-            if code == 2 { std.sys.Stdio.eprintln("demo: could not open a window. See docs/ui-setup.md.") }
-            code
-        } catch {
-            Refused { text } => { std.sys.Stdio.eprintln("demo: $text"); 2 }
+            try {
+                if !args.is_empty() && args[0] == "capture" {
+                    capture_command(args[1..].to_vec())?
+                    return 0
+                }
+                if !args.is_empty() && args[0] == "scripted-agent" {
+                    scripted_agent()
+                    return 0
+                }
+                let scripted = args.len() >= 2 && args[0] == "--agent" && args[1] == "scripted"
+                let id = descriptor().id
+                try { product.Naming.configure_data_name(if scripted { "$id-scripted" } else { id })? } catch { e => fail Refused { text: "$e" } }
+                let (app, store, config) = if scripted { scripted_app()? } else { saved_app()? }
+                apply_args(mut app, if scripted { args[2..].to_vec() } else { args })?
+                let code = chat.with_line(agent.AcpSetup { config, version: VERSION }) { line =>
+                    shell.run_attended(move app, move store) { mut spaces, scene =>
+                        let (msgs, again_ms) = line.attend(mut spaces.chat, scene)
+                        shell.Attention { msgs: [SpaceMsg.Chat(m.clone()) for m in msgs], again_ms }
+                    }
+                }
+                if code == 2 { std.sys.Stdio.eprintln("demo: could not open a window. See docs/ui-setup.md.") }
+                code
+            } catch {
+                Refused { text } => { std.sys.Stdio.eprintln("demo: $text"); 2 }
+            }
         }
     }
 }

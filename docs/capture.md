@@ -43,6 +43,9 @@ with `;` between them:
 | `shot`, `shot:NAME` | Writes `SCENE.png` or `SCENE-NAME.png` |
 | `film:on`, `film:off` | Starts or stops writing every frame |
 
+A scene with `agent: true` has a staged agent in the Chat Space. It plays the events
+of the engine by frame number and starts no process.
+
 Points and sizes are in points from the top left. The names come from the capture
 build of the Rust app; `film` is new. Prefer keys to points, because a key still
 works when the layout changes.

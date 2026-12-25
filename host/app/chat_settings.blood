@@ -1,0 +1,72 @@
+/// Settings > Chat and Settings > Experiments: which engine chat uses. Ports the part of
+/// `host/app/src/settings/chat_engine.rs` for a build that has only the ACP engine.
+namespace shell
+
+/// What the config file says about chat.
+@derive(Copy, Eq, Show)
+pub struct ChatChoice {
+    pub engine: core.config.ChatEngine = .Off
+    /// Whether the experiment [[core.features.ACP_CHAT]] is on.
+    pub acp_enabled: bool = false
+    pub agent: core.config.AcpAgent = .OpenCode
+}
+
+pub fn ChatChoice.of(config: core.config.Config) -> ChatChoice {
+    ChatChoice { engine: config.chat.engine, acp_enabled: config.feature_enabled(core.features.ACP_CHAT), agent: config.chat.acp.agent }
+}
+
+/// Whether this build has no such engine. The page then shows Off, and Save keeps the choice for a
+/// build that has it.
+priv fn is_kept(engine: core.config.ChatEngine) -> bool { engine is .Copilot | .Pi }
+
+/// The engine that Save writes when the person picks Off or ACP.
+priv fn picked_engine(acp: bool, saved: core.config.ChatEngine) -> core.config.ChatEngine {
+    if acp { .Acp } else if is_kept(saved) { saved } else { .Off }
+}
+
+/// Why a changed choice cannot be saved. An engine that did not change is not checked again.
+priv fn chat_refusal(next: ChatChoice, saved: ChatChoice) -> Option<str> {
+    if next.engine == saved.engine || !(next.engine is .Acp) || next.acp_enabled { return .None }
+    .Some("ACP agent chat is experimental and disabled. Enable it in Experiments or choose another engine.")
+}
+
+/// Changes the draft in the open dialog.
+priv fn edit_chat<S, M>(mut a: App<S, M>, change: |mut ChatChoice| -> ()) {
+    let .Settings { edit } = a.overlay else { return }
+    let next = edit.clone()
+    change(mut next.chat)
+    a.overlay = .Settings { edit: move next }
+}
+
+priv fn chat_page<S, M: std.Clone + std.Storable>(a: App<S, M>, edit: Edit, t: dashboard.Tokens, mut v: ui.View<Msg<M>>) {
+    v.row("engine", ui.Box { align: .Center }) { mut v =>
+        dashboard.body_text(mut v, "label", "Chat engine", t.fg, t)
+        v.space()
+        dashboard.choice(mut v, "choice", ["Off", "ACP agent (Experimental)"], .Some(if edit.chat.engine is .Acp { 1 } else { 0 }), t) { i => .PickChat { acp: i == 1 } }
+    }
+    dashboard.caption(mut v, "about-engine", "Choose an engine to turn on chat. Each engine uses its own sign-in. Save and restart Subspace to apply the change.", t.muted, t)
+    if is_kept(a.chat.engine) && edit.chat.engine == a.chat.engine {
+        let name = a.chat.engine.label()
+        dashboard.caption(mut v, "kept", "$name chat is not part of this build of Subspace, so chat is off. Save keeps the $name choice in the config file for a build that includes it; choose another engine to chat here.", t.yellow, t)
+    }
+    if edit.chat.engine is .Acp {
+        v.row("agent", ui.Box { align: .Center }) { mut v =>
+            dashboard.body_text(mut v, "label", "Agent", t.fg, t)
+            v.space()
+            let names: Vec<str> = [agent.label() for agent in core.config.ACP_AGENTS]
+            let chosen = core.config.ACP_AGENTS.find_index({ agent => agent == edit.chat.agent })
+            dashboard.choice(mut v, "choice", names.view_of(), chosen, t) { i => .PickAgent { agent: core.config.ACP_AGENTS[i] } }
+        }
+        // The source also says that the agent gets the tools of the boards. This build has none for it yet.
+        dashboard.caption(mut v, "about-agent", "Subspace starts the agent's ACP server. The agent keeps its own sign-in, tools and sandbox; its permission requests appear in chat for approval. Set chat.acp.command in the config file for a custom agent.", t.muted, t)
+    }
+}
+
+priv fn experiments_page<M: std.Clone + std.Storable>(edit: Edit, t: dashboard.Tokens, mut v: ui.View<Msg<M>>) {
+    let spec = core.features.ACP_CHAT
+    dashboard.toggle_row(mut v, "acp-chat", spec.title, .new(edit.chat.acp_enabled, !spec.toggleable), t, .SwitchAcp)
+    v.col("about", ui.Box { pad: ui.Insets { left: 8.0, top: 0.0, right: 60.0, bottom: 0.0 } }) { mut v =>
+        dashboard.caption(mut v, "text", "Local chat with an Agent Client Protocol agent such as OpenCode, Claude Code, Codex or Gemini CLI. The agent keeps its own tools, sandbox and sign-in; Subspace shows its permission requests.", t.muted, t)
+    }
+    dashboard.caption(mut v, "note", "An experiment can change or go away. Save and restart Subspace to apply the change.", t.muted, t)
+}

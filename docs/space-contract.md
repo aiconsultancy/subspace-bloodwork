@@ -9,7 +9,8 @@ why the design is different from the Rust source.
 | --- | --- | --- |
 | `dashboard` | `board-kit/dashboard` | The contract, the product themes and the shared controls |
 | `shell` | `host/app` | The shell |
-| `demo` | `apps/demo` | A small app with two Spaces of test data |
+| `chat` | `host/chat` | A conversation with a local agent, as a Space. See [chat.md](chat.md) |
+| `demo` | `apps/demo` | A small app with Spaces of test data, the component gallery and the chat |
 
 ## The design
 
@@ -81,6 +82,7 @@ A Space asks the shell for something with `out.events`:
 | `Navigate` | shows another Space and opens an item in it |
 | `Copy` | puts the text on the clipboard |
 | `Reveal` | scrolls until a control is in view, then gives it the focus |
+| `Follow` | keeps the end of a scroll container in view while it grows, until the person scrolls up |
 
 `out.cmds` holds `ui` effects, such as a timer or a focus change. The shell
 drops `Quit` and `Fullscreen` from a Space, because the shell owns the window.
@@ -107,7 +109,8 @@ duplicate id, a missing title, and a board of the product that has no Space.
 and `shell.update` are ordinary functions, so a test can run the full app
 without a window. `shell.run` opens the window and serves the files through
 `shell.Store`: `Store.system().load()` gives the saved choices for `App.new` and
-`App.restore`.
+`App.restore`. `shell.run_attended` also calls the app after each frame. The app can then give a
+Space the events of work on another task, as `chat` does.
 
 Settings saves to `config.json` and `state.json` in the folders of the product. When
 `config.json` changed after Settings opened, the save is refused, the dialog shows
@@ -153,7 +156,7 @@ the other controls.
 | Source | What it needs |
 | --- | --- |
 | `Return`, `arrived_from`, `return_to` | A last-view record in the shell |
-| `Chat` requests, `agent_context`, `agent_tools` | `host/chat` and the agent packages |
+| `Chat` requests, `agent_context`, `agent_tools` | A Space that has tools, and `mcp_server.ChatTools` |
 | `ConfigChanged`, a control for the order of the Spaces | A message to each Space, and dragging in the switcher |
 | `contracts` | The broker, on the `contracts` package |
 | `settings`, `settings_editor`, `connection_settings` | Settings pages that a Space supplies |

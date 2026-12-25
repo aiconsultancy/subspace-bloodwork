@@ -156,38 +156,39 @@ priv struct Camera<S, M> {
     written: u64 = 0
 }
 
-/// Runs `app` through `steps` and gives the number of images written.
-pub fn capture<S: dashboard.SpaceSet<M>, M: std.Clone + std.Storable>(move app: App<S, M>, steps: Vec<Step>, film: Film) -> u64
+/// Runs `app` through `steps` and gives the number of images written. `attend` runs after each
+/// frame and gives messages for the Spaces.
+pub fn capture<S: dashboard.SpaceSet<M>, M: std.Clone + std.Storable>(move app: App<S, M>, steps: Vec<Step>, film: Film, attend: |mut S| -> Vec<M> from {}) -> u64
     needs { ui.WindowHost, std.sys.Fs } fails { CaptureError } {
     let window = ui.Window.open(film.width, film.height, app.product, app.theme.kit(), .Headless { scale: film.scale })
     if !window.is_open() { fail .NoSurface }
     let c = Camera { app: move app, scene: ui.Scene.new<Msg<M>>(film.width, film.height), window: move window, film: film.clone() }
     defer c.window.close()
-    c.frame()?
+    c.frame(attend)?
     c.send(.Start)
-    c.frame()?
+    c.frame(attend)?
     let shots: u64 = 0
     for step in steps {
         match step {
-            .Wait { ms } => c.frames((ms * FRAMES_PER_SECOND + 999) / 1000)?
-            .Key { key, mods } => c.input(.Key { key, mods })?
+            .Wait { ms } => c.frames(attend, (ms * FRAMES_PER_SECOND + 999) / 1000)?
+            .Key { key, mods } => c.input(attend, .Key { key, mods })?
             .Type { text } => for ch in text.chars() {
-                c.input(.Commit { text: std.text.from_scalar(ch) })?
-                c.frames(TYPING_FRAMES - 1)?
+                c.input(attend, .Commit { text: std.text.from_scalar(ch) })?
+                c.frames(attend, TYPING_FRAMES - 1)?
             }
-            .Move { x, y } => c.input(.Move { x, y })?
+            .Move { x, y } => c.input(attend, .Move { x, y })?
             .Click { x, y } => {
-                c.input(.Move { x, y })?
-                c.input(.Down { x, y })?
-                c.input(.Up { x, y })?
+                c.input(attend, .Move { x, y })?
+                c.input(attend, .Down { x, y })?
+                c.input(attend, .Up { x, y })?
             }
             .Scroll { x, y, dy } => {
-                c.input(.Move { x, y })?
-                c.input(.Wheel { x, y, dy })?
+                c.input(attend, .Move { x, y })?
+                c.input(attend, .Wheel { x, y, dy })?
             }
             .Resize { width, height } => {
                 c.window.set_logical_size(width.to_u32(), height.to_u32())
-                c.input(.Resize { width, height })?
+                c.input(attend, .Resize { width, height })?
             }
             .Film { on } => c.filming = on
             .Shot { name } => {
@@ -200,21 +201,21 @@ pub fn capture<S: dashboard.SpaceSet<M>, M: std.Clone + std.Storable>(move app: 
     shots + c.written
 }
 
-priv fn Camera.input<S: dashboard.SpaceSet<M>, M: std.Clone + std.Storable>(mut c: Camera<S, M>, ev: ui.Input) needs { ui.WindowHost, std.sys.Fs } fails { CaptureError } {
+priv fn Camera.input<S: dashboard.SpaceSet<M>, M: std.Clone + std.Storable>(mut c: Camera<S, M>, attend: |mut S| -> Vec<M> from {}, ev: ui.Input) needs { ui.WindowHost, std.sys.Fs } fails { CaptureError } {
     c.scene.input_with(mut c.app, ev, draw, on_message)
-    c.frame()?
+    c.frame(attend)?
 }
 
 priv fn Camera.send<S: dashboard.SpaceSet<M>, M: std.Clone + std.Storable>(mut c: Camera<S, M>, move msg: Msg<M>) {
     ui.dispatch_with(mut c.scene, mut c.app, move msg, draw, on_message)
 }
 
-priv fn Camera.frames<S: dashboard.SpaceSet<M>, M: std.Clone + std.Storable>(mut c: Camera<S, M>, count: u64) needs { ui.WindowHost, std.sys.Fs } fails { CaptureError } {
-    for _ in 0..count { c.frame()? }
+priv fn Camera.frames<S: dashboard.SpaceSet<M>, M: std.Clone + std.Storable>(mut c: Camera<S, M>, attend: |mut S| -> Vec<M> from {}, count: u64) needs { ui.WindowHost, std.sys.Fs } fails { CaptureError } {
+    for _ in 0..count { c.frame(attend)? }
 }
 
 /// Moves the clock by one frame and draws.
-priv fn Camera.frame<S: dashboard.SpaceSet<M>, M: std.Clone + std.Storable>(mut c: Camera<S, M>) needs { ui.WindowHost, std.sys.Fs } fails { CaptureError } {
+priv fn Camera.frame<S: dashboard.SpaceSet<M>, M: std.Clone + std.Storable>(mut c: Camera<S, M>, attend: |mut S| -> Vec<M> from {}) needs { ui.WindowHost, std.sys.Fs } fails { CaptureError } {
     c.now_ns += 1_000_000_000 / FRAMES_PER_SECOND
     c.scene.input_with(mut c.app, .Tick { now_ns: c.now_ns }, draw, on_message)
     let kind = c.scene.step_host_with(c.app, mut c.window, draw)
@@ -226,6 +227,7 @@ priv fn Camera.frame<S: dashboard.SpaceSet<M>, M: std.Clone + std.Storable>(mut 
     for request in std.mem.take(mut c.app.requests) {
         if unsaved_reply(request) is .Some(reply) { c.send(.Stored { reply: reply.clone() }) }
     }
+    for msg in move attend(mut c.app.spaces) { c.send(.Space { msg: move msg }) }
     if c.filming {
         c.written += 1
         let name = ""
