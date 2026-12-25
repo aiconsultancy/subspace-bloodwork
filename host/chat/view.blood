@@ -3,6 +3,8 @@ namespace chat
 
 /// The widest a line of text runs.
 priv const COLUMN: f32 = 760.0
+/// The space between two blocks of a message.
+priv const BLOCK_GAP: f32 = 10.0
 /// The tallest an open tool result grows before it scrolls.
 priv const RESULT_H: f32 = 220.0
 
@@ -53,6 +55,7 @@ impl dashboard.Space<Msg> for Panel {
 
 priv fn page_id() -> ui.Id { dashboard.space_root("chat").child("page") }
 priv fn rows_id() -> ui.Id { page_id().child("rows") }
+priv fn list_id() -> ui.Id { rows_id().child("middle").child("list") }
 priv fn field_id() -> ui.Id { page_id().child("composer").child("line").child("message") }
 
 /// One line about the agent, for the status bar.
@@ -90,47 +93,63 @@ priv fn code_box(mut v: ui.View<Msg>, key: str, text: str, ink: ui.Color, t: das
 }
 
 priv fn transcript(p: Panel, t: dashboard.Tokens, mut v: ui.View<Msg>) {
-    v.scroll("rows", ui.Box { h: .Fill, align: .Center }) { mut v =>
-        v.col("list", ui.Box { max_w: COLUMN, gap: 16.0, pad: ui.Insets.xy(20.0, 18.0) }) { mut v =>
-            if p.rows.is_empty() { prose(mut v, "guidance", GUIDANCE, t.muted, t) }
-            for i in 0..p.rows.len() { row_view(p, i, t, mut v) }
-            if p.is_busy() { dashboard.caption(mut v, "working", "${p.status()}…", t.accent, t) }
-            if p.notice != "" { dashboard.caption(mut v, "notice", p.notice, t.muted, t) }
+    v.scroll("rows", ui.Box { h: .Fill }) { mut v =>
+        v.col("middle", ui.Box { align: .Center }) { mut v =>
+            v.col("list", ui.Box { max_w: COLUMN, gap: 16.0, pad: ui.Insets.xy(20.0, 18.0) }) { mut v =>
+                if p.rows.is_empty() { prose(mut v, "guidance", GUIDANCE, t.muted, t) }
+                for i in 0..p.rows.len() { row_view(p, i, t, mut v) }
+                if p.is_busy() { dashboard.caption(mut v, "working", "${p.status()}…", t.accent, t) }
+                if p.notice != "" { dashboard.caption(mut v, "notice", p.notice, t.muted, t) }
+            }
         }
     }
 }
 
 priv fn row_view(p: Panel, i: u64, t: dashboard.Tokens, mut v: ui.View<Msg>) {
     let row = p.rows[i]
-    match row.kind {
-        .User => v.row(row.id, ui.Box { justify: .End }) { mut v =>
-            let look = v.style(ui.Style { bg: .Some(t.select), radius: t.surface_radius, pad: ui.Insets.xy(12.0, 8.0) })
-            v.col("bubble", ui.Box { w: .Hug, max_w: COLUMN * 0.85, gap: 8.0, style: look }) { mut v => blocks(row.text, t.fg_strong, t, mut v) }
+    v.col(row.key, ui.Box { gap: BLOCK_GAP }) { mut v =>
+        for g in 0..row.finished_parts() {
+            part(p, part_key(g), t, mut v) { mut v => for b in g * PART..(g + 1) * PART { indexed(row.text.done[b], b, t.fg, t, mut v) } }
         }
-        .Assistant => v.col(row.id, ui.Box { gap: 10.0 }) { mut v =>
-            blocks(row.text, t.fg, t, mut v)
+        part(p, REST, t, mut v) { mut v => rest_view(p, row, t, mut v) }
+    }
+}
+
+/// Draws a part, or an empty box of its height when it is far from the window.
+@inline
+priv fn part(p: Panel, key: str, t: dashboard.Tokens, mut v: ui.View<Msg>, body: |mut ui.View<Msg>| -> ()) {
+    match p.sight.skipped(v.scope_id().child(key)) {
+        .Some(height) => v.spacer(key, .Fill, .Fixed { pt: height })
+        .None => v.col(key, ui.Box { gap: BLOCK_GAP }) { mut v => body(mut v) }
+    }
+}
+
+priv fn rest_view(p: Panel, row: Row, t: dashboard.Tokens, mut v: ui.View<Msg>) {
+    match row.kind {
+        .User => v.row("said", ui.Box { justify: .End }) { mut v =>
+            let look = v.style(ui.Style { bg: .Some(t.select), radius: t.surface_radius, pad: ui.Insets.xy(12.0, 8.0) })
+            v.col("bubble", ui.Box { w: .Hug, max_w: COLUMN * 0.85, gap: 8.0, style: look }) { mut v => blocks(row, t.fg_strong, t, mut v) }
+        }
+        .Assistant => {
+            blocks(row, t.fg, t, mut v)
             // The button waits for the end of the reply, so it does not move under the pointer.
             if !is_streaming(row.id) { dashboard.icon_button(mut v, "copy", "Copy reply", .Copy, t.muted, t, .Copy { id: row.id.clone() }) }
         }
-        .Info => v.col(row.id, ui.Box { gap: 8.0 }) { mut v => blocks(row.text, t.muted, t, mut v) }
+        .Info => blocks(row, t.muted, t, mut v)
         .Thinking => {
-            let open = p.expanded.contains(row.id)
-            v.col(row.id, ui.Box { gap: 6.0 }) { mut v =>
-                let label = if is_streaming(row.id) { "Thinking…" } else { "Thought" }
-                fold(mut v, row.id, label, "", "", t.muted, open, t)
-                if open { note(mut v, row.text.source, t) }
-            }
+            let open = p.expanded.contains(row.key)
+            let label = if is_streaming(row.id) { "Thinking…" } else { "Thought" }
+            fold(mut v, row.key, label, "", "", t.muted, open, t)
+            if open { note(mut v, row.text.source, t) }
         }
         .Tool => if row.call is .Some(call) {
-            let open = p.expanded.contains(row.id)
-            v.col(row.id, ui.Box { gap: 6.0 }) { mut v =>
-                let ink = if call.status is .Failed { t.red } else { t.muted }
-                fold(mut v, row.id, tool_label(call), call.shown_detail(), tool_state(call.status), ink, open, t)
-                if open {
-                    let limit = v.style(ui.Style { clip_children: true })
-                    v.scroll("result", ui.Box { max_h: RESULT_H, style: limit }) { mut v =>
-                        code_box(mut v, "box", if call.result == "" { "No result yet." } else { call.result.clone() }, ink, t)
-                    }
+            let open = p.expanded.contains(row.key)
+            let ink = if call.status is .Failed { t.red } else { t.muted }
+            fold(mut v, row.key, tool_label(call), call.shown_detail(), tool_state(call.status), ink, open, t)
+            if open {
+                let limit = v.style(ui.Style { clip_children: true })
+                v.scroll("result", ui.Box { max_h: RESULT_H, style: limit }) { mut v =>
+                    code_box(mut v, "box", if call.result == "" { "No result yet." } else { call.result.clone() }, ink, t)
                 }
             }
         }
@@ -155,9 +174,15 @@ priv fn note(mut v: ui.View<Msg>, text: str, t: dashboard.Tokens) {
     v.col("note", ui.Box { pad: ui.Insets { left: 26.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v => prose(mut v, "text", text, t.muted, t) }
 }
 
-priv fn blocks(text: Reply, ink: ui.Color, t: dashboard.Tokens, mut v: ui.View<Msg>) {
-    for i in 0..text.done.len() { v.col_ix(i, ui.Box {}) { mut v => block(text.done[i], ink, t, mut v) } }
-    for i in 0..text.open.len() { v.col_ix(text.done.len() + i, ui.Box {}) { mut v => block(text.open[i], ink, t, mut v) } }
+/// The blocks after the finished parts of the row.
+priv fn blocks(row: Row, ink: ui.Color, t: dashboard.Tokens, mut v: ui.View<Msg>) {
+    let done = row.text.done.len()
+    for i in row.finished_parts() * PART..done { indexed(row.text.done[i], i, ink, t, mut v) }
+    for i in 0..row.text.open.len() { indexed(row.text.open[i], done + i, ink, t, mut v) }
+}
+
+priv fn indexed(b: Block, i: u64, ink: ui.Color, t: dashboard.Tokens, mut v: ui.View<Msg>) {
+    v.col_ix(i, ui.Box {}) { mut v => block(b, ink, t, mut v) }
 }
 
 priv fn block(b: Block, ink: ui.Color, t: dashboard.Tokens, mut v: ui.View<Msg>) {
@@ -203,7 +228,7 @@ priv fn card_view(card: Card, count: u64, t: dashboard.Tokens, mut v: ui.View<Ms
             v.row("answers", ui.Box { gap: 8.0, align: .Center }) { mut v =>
                 dashboard.button(mut v, "deny", "Deny", .Neutral, t, .Answer { id: card.id.clone(), allow: false })
                 if !card.cut {
-                    dashboard.button(mut v, "allow", "Allow once", .Neutral, t, .Answer { id: card.id.clone(), allow: true })
+                    dashboard.button(mut v, "allow", "Allow", .Neutral, t, .Answer { id: card.id.clone(), allow: true })
                     if !card.armed { v.describe(ui.DISABLED, "") }
                 }
             }

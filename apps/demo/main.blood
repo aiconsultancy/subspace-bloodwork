@@ -183,8 +183,8 @@ pub fn main() -> u8 {
                 let (app, store, config) = if scripted { scripted_app()? } else { saved_app()? }
                 apply_args(mut app, if scripted { args[2..].to_vec() } else { args })?
                 let code = chat.with_line(agent.AcpSetup { config, version: VERSION }) { line =>
-                    shell.run_attended(move app, move store) { mut spaces =>
-                        let (msgs, again_ms) = line.attend(mut spaces.chat)
+                    shell.run_attended(move app, move store) { mut spaces, scene =>
+                        let (msgs, again_ms) = line.attend(mut spaces.chat, scene)
                         shell.Attention { msgs: [SpaceMsg.Chat(m.clone()) for m in msgs], again_ms }
                     }
                 }

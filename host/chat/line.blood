@@ -79,9 +79,11 @@ priv fn Line.hang_up(line: Line) {
     close_handle(move handle)
 }
 
-/// Gives the engine what `p` asked for, and gives back what the engine did.
-pub fn Line.attend(line: Line, mut p: Panel) -> (Vec<Msg>, u64) {
+/// Gives the engine what `p` asked for, and gives back what the engine did and how soon to call this
+/// again. `scene` is the last frame.
+pub fn Line.attend<M>(line: Line, mut p: Panel, scene: ui.Scene<M>) -> (Vec<Msg>, u64) {
     let out: Vec<Msg> = []
+    if p.look(scene) { out.push(.Looked) }
     for request in std.mem.take(mut p.requests) {
         match request {
             .Connect => {

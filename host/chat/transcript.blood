@@ -11,6 +11,8 @@ pub fn is_streaming(id: str) -> bool { id.starts_with(STREAM) }
 @derive(Eq)
 pub struct Row {
     pub id: str
+    /// Names the row in the view. It stays when a complete row takes the place of a streamed one.
+    pub key: str
     pub kind: agent.EntryKind
     pub text: Reply
     /// The call, when `kind` is `Tool`.
@@ -18,7 +20,7 @@ pub struct Row {
 }
 
 pub fn Row.new(id: str, entry: agent.Entry) -> Row {
-    let row = Row { id: id.clone(), kind: entry.kind(), text: Reply.new() }
+    let row = Row { id: id.clone(), key: id.clone(), kind: entry.kind(), text: Reply.new() }
     match entry {
         .Tool { call } => row.call = .Some(call.clone())
         _ => row.push(entry.text())
@@ -34,6 +36,13 @@ priv fn Row.push(mut row: Row, more: str) {
 /// A complete row takes the place of the streamed row of its kind, and then of the row that it
 /// updates: a tool call by its `call_id`, another row by its id.
 pub fn upsert(mut rows: Vec<Row>, row: agent.TranscriptEntry) {
+    let kind = row.entry.kind()
+    if !(row.entry is .Tool { .. }) && rows.find_index({ known => is_streaming(known.id) && known.kind == kind }) is .Some(at)
+        && rows[at].text.source == row.entry.text() {
+        // Every piece arrived, so the blocks are read already.
+        rows[at].id = row.id.clone()
+        return
+    }
     let next = Row.new(row.id, row.entry)
     rows.retain { known => !(is_streaming(known.id) && known.kind == next.kind) }
     let at = match next.call {
@@ -55,10 +64,17 @@ pub fn append(mut rows: Vec<Row>, kind: agent.EntryKind, text: str) {
             return
         }
     }
-    let row = Row { id: "$STREAM${rows.len()}", kind, text: Reply.new() }
+    let id = "$STREAM${rows.len()}"
+    let row = Row { id: id.clone(), key: id, kind, text: Reply.new() }
     row.push(text)
     rows.push(row)
 }
+
+/// How many finished blocks draw as one part.
+pub const PART: u64 = 16
+
+/// How many parts of the row never change again.
+pub fn Row.finished_parts(row: Row) -> u64 { if row.kind is .Assistant { row.text.done.len() / PART } else { 0 } }
 
 /// What the head of a tool row says.
 pub fn tool_label(call: agent.ToolCall) -> str {

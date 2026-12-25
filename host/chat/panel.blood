@@ -66,6 +66,8 @@ pub enum Msg {
     Events { events: Vec<agent.Event> }
     /// The engine stopped.
     Stopped
+    /// The window shows other parts of the transcript. Only the drawing changes.
+    Looked
 }
 
 pub struct Panel {
@@ -87,6 +89,8 @@ pub struct Panel {
     pub notice: str = ""
     /// The rows whose details show.
     pub expanded: Vec<str> = []
+    /// The parts of the transcript to draw. See [[Panel.look]].
+    pub sight: Sight = Sight {}
     /// What the host has to do. It takes them after each turn.
     pub requests: Vec<Request> = []
     /// Whether the panel asked for an engine.
@@ -144,6 +148,7 @@ pub fn update(mut p: Panel, move msg: Msg, mut out: dashboard.Outbox<Msg>) {
         .Delivered { command, error } => p.delivered(command, error)
         .Events { events } => for event in events { p.receive(event, mut out) }
         .Stopped => p.disconnect()
+        .Looked => {}
     }
 }
 
