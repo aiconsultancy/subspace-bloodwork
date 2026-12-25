@@ -12,7 +12,7 @@ pub struct Scene {
 }
 
 /// Every scene, by name. scripts/capture.sh draws all of them.
-pub const SCENES: [Scene; 19] = [
+pub const SCENES: [Scene; 20] = [
     Scene { name: "assays", steps: "key:down down;wait:300;shot" }
     Scene { name: "assays-light", theme: .Plasma, steps: "key:down down;wait:300;shot" }
     Scene { name: "palette", steps: "key:app-k;type:note;wait:300;shot" }

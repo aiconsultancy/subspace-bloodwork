@@ -33,12 +33,14 @@ watches it. One `agent.Bell` serves the window for its whole life, also after Re
 ## Approvals
 
 The card shows all that the engine passes on: the title, file changes line by line, each argument with nested lists and
-objects, other text, and paths. The engine leaves out the name and the kind of the call. A read, a write and a delete of
-one file can then have the same text. So the card also shows the first title of the call, which is the name of the tool
-in OpenCode. When the agent did not announce the call, the card says that the tool is not known.
+objects, other text, and paths. A read, a write and a delete of one file can have the same text. So the card also shows
+the first title of the call, which is the name of the tool in OpenCode, and the name and the kind of the tool that the
+agent sent with the request. All three are claims of the agent. They never make a request possible that is not complete.
+When there is none of them, the card says that the tool is not known.
 
 The row of the call keeps the request and the answer. The engine cuts the arguments of a row at 120 characters, so only
-the kept request shows later what ran. A request without a call gets a row of its own.
+the kept request shows later what ran. A request without a call gets a row of its own, and so does a request that comes
+after the turn for a call of that turn.
 
 What the person can trust:
 
