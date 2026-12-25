@@ -37,6 +37,33 @@ interface Declaration {
   readonly file: string | undefined;
 }
 
+/** A path in code, such as `super::pi::run`, or one name. */
+interface Reference {
+  readonly path: ReadonlyArray<string>;
+  readonly line: number;
+}
+
+/** Each item, also a private one, with the paths in its code. */
+export interface Definition {
+  readonly scope: Scope;
+  readonly kind: string;
+  readonly name: string;
+  readonly line: number;
+  readonly uses: ReadonlyArray<Reference>;
+}
+
+/** One name that `use` brings into a module. A glob has the name `*`. */
+export interface Import extends Reference {
+  readonly scope: Scope;
+  readonly name: string;
+}
+
+/** An `impl` block, with the path of its type. */
+export interface Implementation extends Reference {
+  readonly scope: Scope;
+  readonly uses: ReadonlyArray<Reference>;
+}
+
 /** `mod name { .. }`. */
 interface InlineModule {
   readonly scope: Scope;
@@ -48,6 +75,9 @@ export interface RustFile {
   readonly tests: ReadonlyArray<Test>;
   readonly inline: ReadonlyArray<InlineModule>;
   readonly declared: ReadonlyArray<Declaration>;
+  readonly definitions: ReadonlyArray<Definition>;
+  readonly imports: ReadonlyArray<Import>;
+  readonly implementations: ReadonlyArray<Implementation>;
 }
 
 interface Attributes {
@@ -147,6 +177,77 @@ const write = (tokens: ReadonlyArray<Token>): string =>
 const isForTests = (cfg: string): boolean =>
   /^(?:test$|all\((?:.*, )?test[,)])/u.test(cfg);
 
+/** An attribute can name a function in a string: `#[serde(with = "a::b")]`. */
+const PATH_IN_TEXT = /^"((?:\w+::)+\w+)"$/u;
+
+/** The paths in code. A field or a method, after a dot, is not one. */
+const pathsIn = (tokens: ReadonlyArray<Token>): ReadonlyArray<Reference> => {
+  const found: Array<Reference> = [];
+  for (let at = 0; at < tokens.length; at += 1) {
+    const { value = "", line = 0 } = tokens[at] ?? {};
+    const inText = PATH_IN_TEXT.exec(value)?.[1];
+    if (inText !== undefined) {
+      found.push({ path: inText.split("::"), line });
+    } else if (WORD.test(value) && tokens[at - 1]?.value !== ".") {
+      const path = [plainName(value)];
+      while (
+        tokens[at + 1]?.value === "::" &&
+        WORD.test(tokens[at + 2]?.value ?? "")
+      ) {
+        path.push(plainName(tokens[at + 2]?.value ?? ""));
+        at += 2;
+      }
+      found.push({ path, line });
+    }
+  }
+  return found;
+};
+
+/** The names that the tree of one `use` brings, each with its full path. */
+const importsIn = (
+  tokens: ReadonlyArray<Token>,
+): ReadonlyArray<Reference & { readonly name: string }> => {
+  const found: Array<Reference & { readonly name: string }> = [];
+  let at = 0;
+  const readTree = (before: ReadonlyArray<string>): void => {
+    const path = [...before];
+    const { line = 0 } = tokens[at] ?? {};
+    while (at < tokens.length) {
+      const value = tokens[at]?.value ?? "";
+      at += 1;
+      if (value === "{") {
+        while (at < tokens.length && tokens[at]?.value !== "}") {
+          readTree(path);
+          at += tokens[at]?.value === "," ? 1 : 0;
+        }
+        at += 1;
+        return;
+      }
+      if (value === "*") {
+        found.push({ path, name: "*", line });
+        return;
+      }
+      if (value !== "::") {
+        path.push(plainName(value));
+      }
+      const next = tokens[at]?.value;
+      if (next === "as") {
+        found.push({ path, name: tokens[at + 1]?.value ?? "", line });
+        at += 2;
+        return;
+      }
+      if (next === undefined || next === "," || next === "}") {
+        // `use a::{self}` brings `a`.
+        const full = path.at(-1) === "self" ? path.slice(0, -1) : path;
+        found.push({ path: full, name: full.at(-1) ?? "", line });
+        return;
+      }
+    }
+  };
+  readTree([]);
+  return found;
+};
+
 const plainName = (name: string): string => name.replace(/^r#/u, "");
 
 /**
@@ -159,6 +260,9 @@ export const readRust = (text: string, root: Scope): RustFile => {
   const tests: Array<Test> = [];
   const inline: Array<InlineModule> = [];
   const declared: Array<Declaration> = [];
+  const definitions: Array<Definition> = [];
+  const imports: Array<Import> = [];
+  const implementations: Array<Implementation> = [];
   let at = 0;
 
   const peek = (ahead = 0): string => tokens[at + ahead]?.value ?? "";
@@ -247,10 +351,10 @@ export const readRust = (text: string, root: Scope): RustFile => {
     }
   };
 
-  /** Get the name of the type in `impl Type {`, or nothing for a trait. */
-  const readImplHeader = (): string | undefined => {
+  /** Read `impl Trait for path::Type {` up to the brace. */
+  const readImplHeader = () => {
     let depth = 0;
-    let owner: string | undefined;
+    let path: Array<string> = [];
     let isTrait = false;
     let isBound = false;
     for (at += 1; at < tokens.length && peek() !== "{"; at += 1) {
@@ -260,10 +364,13 @@ export const readRust = (text: string, root: Scope): RustFile => {
       if (depth === 0 && !isBound) {
         isBound = value === "where";
         isTrait ||= value === "for";
-        owner = WORD.test(value) && !isBound ? value : owner;
+        if (WORD.test(value) && !isBound) {
+          const isNext = peek(-1) === "::";
+          path = [...(isNext ? path : []), plainName(value)];
+        }
       }
     }
-    return isTrait ? undefined : owner;
+    return { path, isTrait };
   };
 
   const readModule = (
@@ -295,13 +402,20 @@ export const readRust = (text: string, root: Scope): RustFile => {
   };
 
   const readImpl = (scope: Scope): void => {
-    const owner = readImplHeader();
+    const from = at;
+    const { path, isTrait } = readImplHeader();
     const start = at + 1;
     skipGroup();
     const end = at;
-    if (owner !== undefined) {
+    implementations.push({
+      scope,
+      path,
+      line: tokens[from]?.line ?? 0,
+      uses: pathsIn(tokens.slice(from, end)),
+    });
+    if (!isTrait) {
       at = start;
-      walk(end - 1, scope, owner);
+      walk(end - 1, scope, path.at(-1) ?? "");
       at = end;
     }
   };
@@ -309,6 +423,7 @@ export const readRust = (text: string, root: Scope): RustFile => {
   /** Read the items up to `end`, in a module or in the `impl` of `owner`. */
   function walk(end: number, around: Scope, owner: string | undefined): void {
     while (at < end) {
+      const from = at;
       const attributes = readAttributes();
       const isPublic = readVisibility();
       skipQualifiers();
@@ -329,35 +444,55 @@ export const readRust = (text: string, root: Scope): RustFile => {
         }
       };
 
+      /** Keep the item that ends here. A method is a part of its `impl`. */
+      const define = (kind: string, name: string): void => {
+        if (owner === undefined) {
+          const uses = pathsIn(tokens.slice(from, at));
+          definitions.push({ scope, kind, name, line, uses });
+        }
+      };
+
       if (keyword === "fn") {
         const name = plainName(peek(1));
-        if (attributes.names.has("test")) {
+        const isTest = attributes.names.has("test");
+        if (isTest) {
           const ignored = attributes.names.has("ignore");
           tests.push({ scope, name, line, ignored });
         } else {
           add(owner === undefined ? "fn" : "method", name);
         }
         skipItem(true);
+        define(isTest ? "test" : "fn", name);
       } else if (WITH_BODY.has(keyword) && WORD.test(peek(1))) {
-        add(keyword, plainName(peek(1)));
+        const name = plainName(peek(1));
+        add(keyword, name);
         skipItem(true);
+        define(keyword, name);
       } else if (UNTIL_SEMICOLON.has(keyword)) {
-        add(keyword, plainName(peek(peek(1) === "mut" ? 2 : 1)));
+        const name = plainName(peek(peek(1) === "mut" ? 2 : 1));
+        add(keyword, name);
         skipItem(false);
+        define(keyword, name);
       } else if (keyword === "use") {
-        add("use", write(skipItem(false).slice(1, -1)));
+        const tree = skipItem(false).slice(1, -1);
+        add("use", write(tree));
+        imports.push(...importsIn(tree).map((one) => ({ ...one, scope })));
       } else if (keyword === "mod" && WORD.test(peek(1))) {
         readModule(scope, isPublic, attributes);
       } else if (keyword === "impl") {
         readImpl(scope);
       } else if (keyword === "macro_rules" && peek(1) === "!") {
+        const name = peek(2);
         if (attributes.names.has("macro_export") && !scope.testOnly) {
-          items.push({ scope, kind: "macro", name: peek(2), line });
+          items.push({ scope, kind: "macro", name, line });
         }
         at += 3;
         skipGroup();
+        define("macro", name);
       } else if (OPEN.has(keyword)) {
+        // What a macro gets, such as `thread_local! { .. }`.
         skipGroup();
+        define("call", "");
       } else {
         at += 1;
       }
@@ -365,5 +500,13 @@ export const readRust = (text: string, root: Scope): RustFile => {
   }
 
   walk(tokens.length, root, undefined);
-  return { items, tests, inline, declared };
+  return {
+    items,
+    tests,
+    inline,
+    declared,
+    definitions,
+    imports,
+    implementations,
+  };
 };

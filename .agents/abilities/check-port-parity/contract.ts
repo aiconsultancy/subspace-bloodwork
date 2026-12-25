@@ -3,11 +3,10 @@ import { Ability } from "suco";
 import {
   CrateNotFound,
   ManifestInvalid,
-  MapRustCrate,
-  RelativePath,
-  RustTest,
   SourceUnreadable,
-} from "../map-rust-crate/contract.ts";
+} from "../_rust/errors.ts";
+import { ModulePath, RelativePath } from "../_shell/paths.ts";
+import { MapRustCrate, RustTest } from "../map-rust-crate/contract.ts";
 
 export const BloodTest = Schema.Struct({
   title: Schema.String,
@@ -23,13 +22,6 @@ export const MissingTest = Schema.Struct({
   title: Schema.String,
 });
 
-/** The path of a Rust module, such as `crate::search` or `tests/engine`. */
-export const ModulePath = Schema.String.check(
-  Schema.isPattern(/^[\w./-]+(?:::\w+)*$/u, {
-    expected: "a module, such as `crate::search`",
-  }),
-);
-
 export class PackageNotFound extends Schema.TaggedError<PackageNotFound>()(
   "PackageNotFound",
   { path: Schema.String },
@@ -38,6 +30,12 @@ export class PackageNotFound extends Schema.TaggedError<PackageNotFound>()(
 export class ModuleNotFound extends Schema.TaggedError<ModuleNotFound>()(
   "ModuleNotFound",
   { crate: Schema.String, module: Schema.String },
+) {}
+
+/** `parity.json` of the port says that this crate is not ported now. */
+export class CrateDeferred extends Schema.TaggedError<CrateDeferred>()(
+  "CrateDeferred",
+  { crate: Schema.String, note: Schema.String },
 ) {}
 
 export class CheckPortParity extends Ability("check-port-parity", {
@@ -85,6 +83,7 @@ export class CheckPortParity extends Ability("check-port-parity", {
     CrateNotFound,
     ManifestInvalid,
     SourceUnreadable,
+    CrateDeferred,
     PackageNotFound,
     ModuleNotFound,
   ],

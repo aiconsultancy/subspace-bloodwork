@@ -1,6 +1,12 @@
 import { Schema } from "effect";
 import { Ability } from "suco";
 import {
+  CrateNotFound,
+  ManifestInvalid,
+  SourceUnreadable,
+} from "../_rust/errors.ts";
+import { ModulePath, RelativePath } from "../_shell/paths.ts";
+import {
   BloodGate,
   BloodStopped,
   BloodUnavailable,
@@ -11,18 +17,11 @@ import {
 import {
   CheckPortParity,
   ModuleNotFound,
-  ModulePath,
 } from "../check-port-parity/contract.ts";
-import {
-  CrateNotFound,
-  ManifestInvalid,
-  MapRustCrate,
-  RelativePath,
-  RustNeighbour,
-  SourceUnreadable,
-} from "../map-rust-crate/contract.ts";
+import { MapRustCrate, RustNeighbour } from "../map-rust-crate/contract.ts";
 
 /**
+ * - `deferred`: `parity.json` says that it is not ported now, by choice.
  * - `not-started`: the port has no package for the crate.
  * - `failing`: the gate ran, and did not pass.
  * - `partial`: a Rust test is missing in the port, or skipped there.
@@ -33,6 +32,7 @@ import {
  *   those modules.
  */
 export const PortState = Schema.Literals([
+  "deferred",
   "not-started",
   "failing",
   "partial",
@@ -43,7 +43,7 @@ export const PortState = Schema.Literals([
 
 export class PortStatus extends Ability("port-status", {
   description:
-    "Show how far the Blood port of one Rust crate is: its size, which crates it needs that have a package, its test parity, and the result of blood check, lint and test.",
+    "Show how far the Blood port of one Rust crate is: its size, which crates it needs that have a package, its test parity, and the result of blood check, lint, test and port-check.",
   effect: "writes",
   input: {
     source: Schema.NonEmptyString.annotate({
@@ -74,6 +74,8 @@ export class PortStatus extends Ability("port-status", {
   },
   output: {
     state: PortState,
+    /** Why it is deferred. */
+    note: Schema.optionalKey(Schema.String),
     crate: RelativePath,
     package: RelativePath,
     rust: Schema.Struct({
