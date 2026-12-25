@@ -192,6 +192,34 @@ priv fn js_number(x: f64) -> str {
     }
 }
 
+/// JavaScript `x.toFixed(1)`, which rounds the exact binary value and takes
+/// the upper of two that are as near.
+priv fn js_fixed_1(x: f64) -> str {
+    if !x.is_finite() || x.abs() >= 1e21 { return js_number(x) }
+    let sign = if x < 0.0 { "-" } else { "" }
+    let bits = std.f64.to_bits(x.abs())
+    let biased = bits >> 52
+    let fraction = bits & 0x000f_ffff_ffff_ffff
+    let mantissa = if biased == 0 { fraction } else { fraction | 0x0010_0000_0000_0000 }
+    // x = mantissa * 2^(power - 1075)
+    let power = if biased == 0 { 1 } else { biased }
+    if power >= 1075 { return "$sign${shifted(mantissa, power - 1075)}.0" }
+    let shift = 1075 - power
+    // Below 2^-60 of a tenth the value rounds to nothing.
+    let tenths: u64 = if shift >= 60 { 0 } else { (mantissa * 10 + (1 << (shift - 1))) >> shift }
+    "$sign${tenths / 10}.${tenths % 10}"
+}
+
+/// The digits of `mantissa * 2^shift`, for a product below 10^21.
+priv fn shifted(mantissa: u64, shift: u64) -> str {
+    let billion: u64 = 1_000_000_000
+    let low = (mantissa % billion) << shift
+    let high = ((mantissa / billion) << shift) + low / billion
+    if high == 0 { return "${low % billion}" }
+    let tail = "${low % billion + billion}"
+    "$high${tail[1..tail.len()]}"
+}
+
 /// Distinct texts in the order they first appear.
 priv struct Keys {
     list: Vec<str>

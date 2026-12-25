@@ -28,12 +28,15 @@ reduces that configuration to a `ChartModel`. Blood has no JavaScript engine, an
 a C engine needs an FFI boundary that this package must not have.
 
 `charts.flint.compile` compiles the Flint input natively, straight to a
-`ChartModel`, for the eight chart types that the guide lists. Most of the bundle
-(themes, tooltips, tick formats, recommendations) never reaches a `ChartModel`.
+`ChartModel`. It draws the eight chart types that the guide lists, and Histogram,
+Lollipop, Bump, Slope, Combo, Connected Scatter, ECDF, Strip and Waterfall. Most of
+the bundle (themes, tooltips, tick formats, recommendations) never reaches a
+`ChartModel`.
 
 The compiler was compared with the bundle. An oracle ran the bundle under Node 26
-and reduced its answer as `to_model` does. The 31 cases in
-`flint_parity_tests.blood` come from that oracle.
+and reduced its answer as `to_model` does. The 58 cases in
+`flint_parity_tests.blood` come from that oracle. The Rust app ran the bundle in
+QuickJS, which can read unusual date text and sort names differently.
 
 ## Flint: differences from Rust
 
@@ -41,10 +44,17 @@ and reduced its answer as `to_model` does. The 31 cases in
   `options`, the saved views `chartType`, `arrange` and `pivot` in
   `chartProperties`, and sorting of categories with non-ASCII names when there are
   too many to draw.
-- Any chart type outside the eight fails, and the error lists the eight. The guide
-  says the same, but the Rust app draws eleven more: Histogram, Lollipop, Bump,
-  Slope, Combo, Range Area, Connected Scatter, ECDF, Strip, Gantt and Waterfall.
-  These are not ported yet. Bubble, Radar and Rose fail in Rust too.
+- The guide tells an agent that Subspace draws eight types only. As in Rust, the
+  others work too.
+- Range Area and Gantt fail. They need the channels `y2` or `x2`, which the app does
+  not send. Bubble, Radar and Rose fail in Rust too.
+- These also fail as `Unsupported`: the properties `binCount`, `lineField` and
+  `totals`, the `order` channel, and a Combo Chart over listed or aggregated fields.
+  The app does not send them.
+- A Bump Chart leaves out dates that do not parse and sorts the other points. In Flint
+  their order depends on the sort of the script engine.
+- As in Rust, a Waterfall Chart has only gaps for values, and a Lollipop Chart has a
+  series named `__stem__`.
 - The compiler is stricter than Flint. An unknown column, a missing field, a cell
   that is not a scalar, a row that is not an object and a member of the wrong type
   are errors. Flint draws an empty chart for an unknown column.

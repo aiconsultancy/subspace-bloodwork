@@ -9,7 +9,7 @@ namespace charts.flint
 /// The Flint version whose answers this compiler gives.
 pub const COMPATIBLE_WITH: str = "flint-chart@0.5.1"
 
-priv const CHART_TYPES: str = "Bar Chart, Stacked Bar Chart, Grouped Bar Chart, Line Chart, Area Chart, Pie Chart, Doughnut Chart, Scatter Plot"
+priv const CHART_TYPES: str = "Bar Chart, Stacked Bar Chart, Grouped Bar Chart, Line Chart, Area Chart, Pie Chart, Doughnut Chart, Scatter Plot, Histogram, Lollipop Chart, Bump Chart, Slope Chart, Combo Chart, Connected Scatter Plot, ECDF Plot, Strip Plot, Waterfall Chart"
 
 /// Why an input has no chart.
 @derive(Eq)
@@ -25,6 +25,8 @@ pub enum Error {
     TooManyValues { count: u64 }
     /// A Flint feature that is not ported, refused rather than drawn wrong.
     Unsupported { what: str }
+    /// The rows give a chart type nothing it can draw.
+    CannotDraw { why: str }
 }
 
 impl std.Show for Error {
@@ -38,6 +40,7 @@ impl std.Show for Error {
             .TooManySeries { count } => "the chart has $count series; at most ${charts.chartjs.MAX_SERIES} are supported",
             .TooManyValues { count } => "the chart has $count values; at most ${charts.chartjs.MAX_VALUES} are supported",
             .Unsupported { what } => "not supported: $what",
+            .CannotDraw { why } => "the chart cannot be drawn: $why",
         }
         out.push(text)
     }
@@ -82,6 +85,12 @@ pub fn compile(input: std.json.Value) -> charts.ChartModel fails { Error } {
         bad => fail .InvalidInput { why: "$bad" },
     }
     let .Some(kind) = kind_of(parsed.chart_spec.chart_type) else {
+        match parsed.chart_spec.chart_type {
+            "Bubble Chart" | "Radar Chart" | "Rose Chart" => fail .Unsupported {
+                what: "the chart type ${parsed.chart_spec.chart_type}. Subspace draws: $CHART_TYPES",
+            },
+            _ => {},
+        }
         fail .UnknownChartType { name: parsed.chart_spec.chart_type.clone() }
     }
     if parsed.options is .Object { keys, .. } {
@@ -91,7 +100,12 @@ pub fn compile(input: std.json.Value) -> charts.ChartModel fails { Error } {
     check_display_names(parsed.field_display_names)?
     let properties = normalized(kind, parsed.chart_spec.chart_properties)?
     let encodings = read_encodings(parsed.chart_spec.encodings)?
-    let table = read_table(encodings, parsed.data.values)?
+    // A combo chart also reads a column that no channel names.
+    if kind == .Combo && (!encodings.fold.is_empty() || encodings.list.any({ e => !e.aggregate.is_empty() })) {
+        fail .Unsupported { what: "a Combo Chart over listed or aggregated fields" }
+    }
+    let others: Vec<str> = if kind == .Combo { all_keys(parsed.data.values) } else { [] }
+    let table = read_table(encodings, parsed.data.values, others)?
     if !encodings.fold.is_empty() {
         check_fold_columns(encodings.fold, parsed.data.values)?
         fold_encodings(mut encodings, table, parsed.semantic_types)?
@@ -107,7 +121,7 @@ pub fn compile(input: std.json.Value) -> charts.ChartModel fails { Error } {
     if is_bar(kind) && properties.get_view("sort") is .Some(sort) { apply_sort(mut list, sort) }
     table = aggregate(move table, list)
     let semantics = resolve_all(list, table, parsed.semantic_types)
-    convert_temporal(mut table, parsed.semantic_types)
+    let converted = convert_temporal(mut table, parsed.semantic_types)
 
     let base = parsed.chart_spec.base_size ?? Size { width: 400.0, height: 320.0 }
     let width = base.width
@@ -121,6 +135,7 @@ pub fn compile(input: std.json.Value) -> charts.ChartModel fails { Error } {
         stretch_y = std.num.max(1.0, ceiling.height / height)
     }
     let chart = Chart {
+        first_keys: [],
         kind,
         encodings: list,
         semantics,
@@ -132,6 +147,9 @@ pub fn compile(input: std.json.Value) -> charts.ChartModel fails { Error } {
         stretch_y,
     }
     let fitting = overflow(chart, table)?
+    if kind == .Combo && !fitting.rows.is_empty() {
+        chart.first_keys = keys_of_row(parsed.data.values, fitting.rows[0], converted)
+    }
     let drawing = draw(chart, table, fitting.rows)?
     if drawing.takes_notes {
         for note in fitting.notes { drawing.labels.push(note.clone()) }
@@ -146,7 +164,7 @@ priv fn check_display_names(names: std.json.Value) fails { Error } {
 }
 
 /// Read the columns that the encodings name, and check that each is there.
-priv fn read_table(encodings: Encodings, rows: [std.json.Value]) -> Table fails { Error } {
+priv fn read_table(encodings: Encodings, rows: [std.json.Value], others: [str]) -> Table fails { Error } {
     for i in 0..rows.len() {
         if !(rows[i] is .Object { .. }) { fail .InvalidInput { why: "data.values[$i] is not an object" } }
     }
@@ -166,6 +184,7 @@ priv fn read_table(encodings: Encodings, rows: [std.json.Value]) -> Table fails 
     let wanted = keys_new()
     for name in names.list { let _ = keys_add(mut wanted, name) }
     for name in counts.list { let _ = keys_add(mut wanted, name) }
+    for name in others { let _ = keys_add(mut wanted, name) }
     let table = load(rows, wanted)?
     if !rows.is_empty() {
         for name in names.list {
@@ -187,14 +206,49 @@ priv fn check_fold_columns(fold: [Encoding], rows: [std.json.Value]) fails { Err
     }
 }
 
-priv fn column_names(rows: [std.json.Value]) -> str {
+priv fn all_keys(rows: [std.json.Value]) -> Vec<str> {
     let names = keys_new()
     for row in rows {
         if row is .Object { keys, .. } {
             for k in 0..keys.len() { let _ = keys_add(mut names, keys[k]) }
         }
     }
-    std.text.join(names.list, ", ")
+    names.list.clone()
+}
+
+priv fn column_names(rows: [std.json.Value]) -> str { std.text.join(all_keys(rows), ", ") }
+
+/// Whether JavaScript takes the key for an array index, and so lists it first.
+priv fn index_key(key: str) -> Option<u64> {
+    let parsed: Option<u64> = try std.num.parse_u64(key)
+    let .Some(n) = parsed else { return .None }
+    if n < 4_294_967_295 && "$n" == key { .Some(n) } else { .None }
+}
+
+/// The keys of one row in the order of `Object.keys`.
+priv fn ordered_keys(row: std.json.Value) -> Vec<str> {
+    let seen = keys_new()
+    if row is .Object { keys, .. } {
+        for k in 0..keys.len() { let _ = keys_add(mut seen, keys[k]) }
+    }
+    let numbered: Vec<str> = []
+    let named: Vec<str> = []
+    for key in seen.list {
+        if index_key(key).is_some() { numbered.push(key.clone()) } else { named.push(key.clone()) }
+    }
+    numbered.sort_by { a, b => (index_key(a) ?? 0).cmp(index_key(b) ?? 0) }
+    for key in named { numbered.push(key.clone()) }
+    numbered
+}
+
+/// The keys a row has after temporal conversion, which adds each converted
+/// column of the first row to every row.
+priv fn keys_of_row(rows: [std.json.Value], row: u64, converted: [str]) -> Vec<str> {
+    let out = ordered_keys(rows[row])
+    for key in ordered_keys(rows[0]) {
+        if converted.any({ name => name == key }) && !out.any({ name => name == key }) { out.push(key.clone()) }
+    }
+    out
 }
 
 priv fn type_name(typ: VisType) -> str {
@@ -254,9 +308,10 @@ priv fn normalized(kind: Kind, properties: std.json.Value) -> std.json.Value fai
 }
 
 /// Give the temporal columns the text Flint's templates read: an ISO time for
-/// a timestamp, and words for `null`.
-priv fn convert_temporal(mut table: Table, semantic_types: std.json.Value) {
-    if table.rows == 0 { return }
+/// a timestamp, and words for `null`. Returns the columns it converted.
+priv fn convert_temporal(mut table: Table, semantic_types: std.json.Value) -> Vec<str> {
+    let converted: Vec<str> = []
+    if table.rows == 0 { return converted }
     for i in 0..table.columns.len() {
         if !table.columns[i].in_first { continue }
         let name: str = table.columns[i].name.clone()
@@ -267,11 +322,13 @@ priv fn convert_temporal(mut table: Table, semantic_types: std.json.Value) {
         let temporal = family == .Some(.Temporal) || family == .Some(.TemporalOrdinal) && !is_granule(semantic)
             || semantic == "Decade" || infer_category(table.columns[i].cells) == .Temporal
         if !temporal { continue }
+        converted.push(name.clone())
         for row in 0..table.columns[i].cells.len() {
             let cell = table.columns[i].cells[row].clone()
             table.columns[i].cells[row] = .Str(temporal_text(cell, year))
         }
     }
+    converted
 }
 
 priv fn is_granule(semantic: str) -> bool { semantic == "Decade" }

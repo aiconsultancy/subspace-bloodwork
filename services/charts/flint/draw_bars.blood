@@ -1,0 +1,192 @@
+/// The bar templates beyond the first three: Histogram, Lollipop, Combo and
+/// Waterfall charts.
+namespace charts.flint
+
+/// The bins of a histogram. Flint takes `binCount`, which is refused here.
+priv const BINS: u64 = 10
+
+priv fn bin_counts(numbers: [f64], picked: [u64], lo: f64, width: f64) -> Vec<Option<f64>> {
+    let counts: Vec<u64> = Vec.filled(BINS, 0)
+    for i in picked {
+        let at = ((numbers[i] - lo) / width).floor()
+        if at.is_nan() { continue }
+        counts[std.num.min(at.to_u64(), BINS - 1)] += 1
+    }
+    [.Some(n.to_f64()) for n in counts]
+}
+
+priv fn draw_histogram(chart: Chart, table: Table, rows: [u64]) -> Drawing fails { Error } {
+    refuse_property(chart, "binCount")?
+    let x = channel(chart, "x")?
+    let cells = cells_at(table, x.field, rows)
+    let numbers: Vec<f64> = []
+    let counted: Vec<u64> = []
+    let lo = std.f64.INFINITY
+    let hi = std.f64.NEG_INFINITY
+    for i in 0..cells.len() {
+        let n = cell_number(cells[i])
+        numbers.push(n)
+        if !n.is_finite() { continue }
+        counted.push(i)
+        if n < lo { lo = n }
+        if n > hi { hi = n }
+    }
+    if counted.is_empty() { fail .CannotDraw { why: "`${x.field}` holds no numbers for a Histogram" } }
+    let range = hi - lo
+    let width = if range > 0.0 { range / BINS.to_f64() } else { 1.0 }
+    let labels: Vec<str> = []
+    for i in 0..BINS {
+        let from = js_fixed_1(lo + i.to_f64() * width)
+        let to = js_fixed_1(lo + (i + 1).to_f64() * width)
+        labels.push("$from–$to")
+    }
+    let colors = palette(chart, table, rows)
+    let color = sem_of(chart.semantics, "color")
+    let drawing = Drawing {
+        kind: .Bar,
+        labels,
+        category_title: shown_name(chart, x.field),
+        value_title: shown_name(chart, "Count"),
+        stacked: color.is_some(),
+        legend: color.is_some(),
+    }
+    let .Some(by) = color else {
+        push_series(mut drawing, chart, "Count", bin_counts(numbers, counted, lo, width), [], color_at(colors, 0))
+        return drawing
+    }
+    let members = cells_at(table, by.field, rows)
+    let names = keys_new()
+    let places: Vec<Vec<u64>> = []
+    for i in counted {
+        let at = keys_add(mut names, cell_or_empty(members[i]))
+        if at == places.len() { places.push([]) }
+        places[at].push(i)
+    }
+    check_series(places.len())?
+    for g in 0..places.len() {
+        push_series(mut drawing, chart, names.list[g], bin_counts(numbers, places[g], lo, width), [], color_at(colors, g))
+    }
+    drawing
+}
+
+priv fn draw_lollipop(chart: Chart, table: Table, rows: [u64]) -> Drawing fails { Error } {
+    let (x, y) = positions(chart)?
+    some_rows(chart, rows)?
+    let horizontal = !is_discrete(x.typ) && is_discrete(y.typ)
+    let category = if horizontal { y.clone() } else { x.clone() }
+    let value = if horizontal { x.clone() } else { y.clone() }
+    let names = cells_at(table, category.field, rows)
+    let sizes = cells_at(table, value.field, rows)
+    let categories = categories_of(names, category.order)
+    let colors = palette(chart, table, rows)
+    let color = sem_of(chart.semantics, "color")
+    let drawing = Drawing {
+        kind: .Bar,
+        horizontal,
+        labels: categories,
+        category_title: shown_name(chart, category.field),
+        value_title: shown_name(chart, value.field),
+        legend: color.is_some(),
+    }
+    let stems = aligned(names, sizes, row_numbers(rows.len()), drawing.labels)
+    // The sticks are a dataset of their own, in black.
+    push_series(mut drawing, chart, "__stem__", stems.clone(), [], .Some(0))
+    let .Some(by) = color else {
+        push_series(mut drawing, chart, value.field, stems, [], color_at(colors, 0))
+        return drawing
+    }
+    let groups = grouped(cells_at(table, by.field, rows))
+    check_series(groups.places.len() + 1)?
+    for g in 0..groups.places.len() {
+        let values = aligned(names, sizes, groups.places[g], drawing.labels)
+        push_series(mut drawing, chart, groups.names.list[g], values, [], color_at(colors, g))
+    }
+    drawing
+}
+
+/// Whether nine in ten of the values that are there are numbers.
+priv fn is_numeric_column(cells: [Cell]) -> bool {
+    let total: u64 = 0
+    let numeric: u64 = 0
+    for cell in cells {
+        if cell_nullish(cell) || cell == .Str("") { continue }
+        total += 1
+        if !cell_number(cell).is_nan() { numeric += 1 }
+    }
+    total > 0 && numeric.to_f64() / total.to_f64() >= 0.9
+}
+
+/// Bars for `y`, and a line for the first other column of numbers.
+priv fn draw_combo(chart: Chart, table: Table, rows: [u64]) -> Drawing fails { Error } {
+    refuse_property(chart, "lineField")?
+    let (x, y) = positions(chart)?
+    some_rows(chart, rows)?
+    let names = cells_at(table, x.field, rows)
+    let categories = categories_of(names, x.order)
+    let colors = palette(chart, table, rows)
+    let drawing = Drawing {
+        kind: .Bar,
+        labels: categories,
+        category_title: shown_name(chart, x.field),
+        value_title: shown_name(chart, y.field),
+        legend: true,
+    }
+    let all = row_numbers(rows.len())
+    let bars = aligned(names, cells_at(table, y.field, rows), all, drawing.labels)
+    push_series(mut drawing, chart, y.field, bars, [], color_at(colors, 0))
+    for name in chart.first_keys {
+        if name == x.field || name == y.field { continue }
+        let cells = cells_at(table, name, rows)
+        if !is_numeric_column(cells) { continue }
+        let line = aligned(names, cells, all, drawing.labels)
+        push_series(mut drawing, chart, name, line, [], color_at(colors, 1))
+        break
+    }
+    drawing
+}
+
+priv const WATERFALL_TOTAL: u32 = 0x5470c6
+priv const WATERFALL_RISE: u32 = 0x91cc75
+priv const WATERFALL_FALL: u32 = 0xee6666
+
+/// A waterfall's bars run from one total to the next, which the model has no
+/// values for: each is a gap. The colour is that of the first bar.
+priv fn draw_waterfall(chart: Chart, table: Table, rows: [u64]) -> Drawing fails { Error } {
+    refuse_property(chart, "totals")?
+    let (x, y) = positions(chart)?
+    some_rows(chart, rows)?
+    let names = cells_at(table, x.field, rows)
+    let sizes = cells_at(table, y.field, rows)
+    let categories = categories_of(names, x.order)
+    let color: Option<u32> = .None
+    if first_row(names, categories) is .Some(first) {
+        let size = amount(sizes[first])
+        let step = if size - size == 0.0 && size >= 0.0 { WATERFALL_RISE } else { WATERFALL_FALL }
+        // Without a colour column, the first bar is the starting total.
+        color = .Some(WATERFALL_TOTAL)
+        if sem_of(chart.semantics, "color") is .Some(by) {
+            let kind = cells_at(table, by.field, rows)[first].clone()
+            let text = if cell_nullish(kind) { "delta" } else { cell_text(kind) }
+            if text != "start" && text != "end" { color = .Some(step) }
+        }
+    }
+    let gaps: Vec<Option<f64>> = [.None for _ in 0..categories.len()]
+    let drawing = Drawing {
+        kind: .Bar,
+        labels: categories,
+        category_title: shown_name(chart, x.field),
+        value_title: shown_name(chart, y.field),
+        legend: true,
+    }
+    push_series(mut drawing, chart, y.field, gaps, [], color)
+    drawing
+}
+
+/// The row of the first category.
+priv fn first_row(names: [Cell], categories: [str]) -> Option<u64> {
+    if categories.is_empty() { return .None }
+    for i in 0..names.len() {
+        if cell_text(names[i]) == categories[0] { return .Some(i) }
+    }
+    .None
+}
