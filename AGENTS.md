@@ -103,11 +103,12 @@ three.
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
 blood test services/product   # inner loop
-blood check                   # this and the next four are what CI runs
+blood check                   # this and the next five are what CI runs
 blood lint
 blood test
 blood run port_check.main -- parity
 blood run port_check.main -- architecture
+blood run port_check.main -- evaluation
 ```
 
 `blood lint` exits 1 on a warning. Fix the code; do not add an `allow` entry.

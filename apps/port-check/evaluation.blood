@@ -1,0 +1,206 @@
+/// The claims in `docs/evaluation/evaluation.json`, and the checks that refuse one without evidence.
+namespace port_check
+
+/// What this port shows about a claim.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "kebab-case")
+pub enum Verdict { Held, Partly, Failed, NotTested }
+
+/// Whether a tool is ready for one kind of use today.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "kebab-case")
+pub enum Answer { Yes, WithLimits, No, NotTested }
+
+/// How the facts in a column of the comparison were found.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "kebab-case")
+pub enum Basis {
+    /// Used in this port or measured for it.
+    Used
+    /// Read in public documents only.
+    Documents
+}
+
+/// Where a reader can check a statement.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Evidence {
+    pub label: str
+    /// An `https` address, or a path from the root of this repository, with or without `#section`.
+    pub url: str
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Claim {
+    pub id: str
+    pub claim: str
+    /// Where the tool makes the claim.
+    pub source: Evidence
+    pub verdict: Verdict
+    pub finding: str
+    pub evidence: Vec<Evidence>
+}
+
+/// An advantage or a disadvantage that this port saw.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Point {
+    pub text: str
+    pub evidence: Vec<Evidence>
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Adoption {
+    pub id: str
+    /// What would be built.
+    pub use_case: str
+    pub answer: Answer
+    pub reason: str
+    /// What would change the answer.
+    pub changes: str
+    pub evidence: Vec<Evidence>
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Tool {
+    pub id: str
+    pub name: str
+    pub version: str
+    /// The full text, as a path in this repository.
+    pub document: str
+    pub summary: str
+    pub claims: Vec<Claim>
+    pub pros: Vec<Point>
+    pub cons: Vec<Point>
+    pub adoption: Vec<Adoption>
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Column {
+    pub id: str
+    pub name: str
+    pub basis: Basis
+    pub sources: Vec<Evidence>
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Criterion {
+    pub criterion: str
+    /// One text for each column, by the id of the column.
+    pub cells: Map<str, str>
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Comparison {
+    pub title: str
+    pub summary: str
+    pub columns: Vec<Column>
+    pub rows: Vec<Criterion>
+}
+
+/// Something that this port does not know yet.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Question {
+    pub id: str
+    pub question: str
+    /// The work that would answer it.
+    pub settled_by: str
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Evaluation {
+    /// The date of the last change, as `YYYY-MM-DD`.
+    pub updated: str
+    /// The commit of this repository that the facts describe.
+    pub commit: str
+    pub tools: Vec<Tool>
+    pub comparison: Comparison
+    pub questions: Vec<Question>
+}
+
+/// Each statement in `evaluation` that lacks evidence, repeats an id or leaves a cell out.
+pub fn Evaluation.problems(evaluation: Evaluation) -> Vec<str> {
+    let problems: Vec<str> = []
+    let ids = Set.new<str>()
+    for tool in evaluation.tools {
+        check_id(mut ids, tool.id, mut problems)
+        for claim in tool.claims {
+            check_id(mut ids, claim.id, mut problems)
+            check_support(claim.id, claim.verdict == .NotTested, claim.evidence, mut problems)
+            if claim.finding.trim().is_empty() { problems.push("${claim.id}: needs a finding") }
+        }
+        for point in tool.pros { check_support("${tool.id}: ${point.text}", false, point.evidence, mut problems) }
+        for point in tool.cons { check_support("${tool.id}: ${point.text}", false, point.evidence, mut problems) }
+        for item in tool.adoption {
+            check_id(mut ids, item.id, mut problems)
+            check_support(item.id, item.answer == .NotTested, item.evidence, mut problems)
+        }
+    }
+    let columns = Set.new<str>()
+    for column in evaluation.comparison.columns {
+        if !columns.insert(column.id.clone()) { problems.push("${column.id}: two columns have this id") }
+        if column.basis == .Documents { check_support("column ${column.id}", false, column.sources, mut problems) }
+    }
+    for row in evaluation.comparison.rows {
+        for column in evaluation.comparison.columns {
+            if !row.cells.contains(column.id) { problems.push("${row.criterion}: no text for ${column.id}") }
+        }
+        if row.cells.len() > columns.len() { problems.push("${row.criterion}: has a text for an unknown column") }
+    }
+    for question in evaluation.questions { check_id(mut ids, question.id, mut problems) }
+    problems
+}
+
+priv fn check_id(mut ids: Set<str>, id: str, mut out: Vec<str>) {
+    if !ids.insert(id.clone()) { out.push("$id: listed twice") }
+}
+
+/// A result needs evidence; only something that nobody tested can do without.
+priv fn check_support(name: str, untested: bool, evidence: [Evidence], mut out: Vec<str>) {
+    if !untested && evidence.is_empty() { out.push("$name: needs evidence") }
+}
+
+/// Every address in `evaluation`, in order.
+priv fn Evaluation.addresses(evaluation: Evaluation) -> Vec<str> {
+    let out: Vec<str> = []
+    for tool in evaluation.tools {
+        out.push(tool.document.clone())
+        for claim in tool.claims {
+            out.push(claim.source.url.clone())
+            add_addresses(claim.evidence, mut out)
+        }
+        for point in tool.pros { add_addresses(point.evidence, mut out) }
+        for point in tool.cons { add_addresses(point.evidence, mut out) }
+        for item in tool.adoption { add_addresses(item.evidence, mut out) }
+    }
+    for column in evaluation.comparison.columns { add_addresses(column.sources, mut out) }
+    out
+}
+
+priv fn add_addresses(evidence: [Evidence], mut out: Vec<str>) {
+    for item in evidence { out.push(item.url.clone()) }
+}
+
+/// Each address that is not `https` and is no file of the repository at `root`.
+pub fn Evaluation.link_problems(evaluation: Evaluation, root: str) -> Vec<str>
+    needs { std.sys.Fs }
+    fails { std.sys.IoError }
+{
+    let problems: Vec<str> = []
+    for address in evaluation.addresses() {
+        if address.starts_with("https://") { continue }
+        let path = address[0..address.find("#") ?? address.len()].clone()
+        if path.is_empty() || path.starts_with("/") || path.contains("..") || !std.sys.Fs.exists(std.path.join(root, path))? {
+            problems.push("$address: no such file in this repository")
+        }
+    }
+    problems
+}

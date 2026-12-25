@@ -1,0 +1,439 @@
+{
+  "updated": "2026-12-25",
+  "commit": "4d377ae",
+  "tools": [
+    {
+      "id": "blood",
+      "name": "Blood",
+      "version": "0.0.23",
+      "document": "docs/evaluation/blood.md",
+      "summary": "First version. The claims about speed and memory are not measured yet.",
+      "claims": [
+        {
+          "id": "blood-incremental",
+          "claim": "Checks are incremental, and tests whose results cannot have changed are skipped.",
+          "source": {
+            "label": "Blood README",
+            "url": "https://github.com/anomalyco/blood/blob/v0.0.23/README.md"
+          },
+          "verdict": "not-tested",
+          "finding": "Not measured yet.",
+          "evidence": []
+        },
+        {
+          "id": "blood-testing",
+          "claim": "Functions list the services they use, so tests can replace them.",
+          "source": {
+            "label": "Blood README",
+            "url": "https://github.com/anomalyco/blood/blob/v0.0.23/README.md"
+          },
+          "verdict": "held",
+          "finding": "Tests replace DNS, the network, files, the clock and the port's own services without global state. A test cannot reach the network by mistake.",
+          "evidence": [
+            {
+              "label": "#10: in-memory DNS and network",
+              "url": "https://github.com/aiconsultancy/subspace-bloodwork/pull/10"
+            },
+            {
+              "label": "#20: HTTP answers without a socket",
+              "url": "https://github.com/aiconsultancy/subspace-bloodwork/pull/20"
+            },
+            {
+              "label": "#19: a keychain that fails at a given step",
+              "url": "https://github.com/aiconsultancy/subspace-bloodwork/pull/19"
+            }
+          ]
+        },
+        {
+          "id": "blood-memory",
+          "claim": "Ownership is checked at compile time, with no garbage collector and no lifetime parameters.",
+          "source": {
+            "label": "Blood README",
+            "url": "https://github.com/anomalyco/blood/blob/v0.0.23/README.md"
+          },
+          "verdict": "not-tested",
+          "finding": "Not examined yet.",
+          "evidence": []
+        },
+        {
+          "id": "blood-concurrency",
+          "claim": "Tasks can race, run in parallel or have a time limit, and a scope waits for all of its tasks.",
+          "source": {
+            "label": "Blood README",
+            "url": "https://github.com/anomalyco/blood/blob/v0.0.23/README.md"
+          },
+          "verdict": "not-tested",
+          "finding": "Not examined yet.",
+          "evidence": []
+        },
+        {
+          "id": "blood-derive",
+          "claim": "`@derive` generates JSON, command-line and HTTP code.",
+          "source": {
+            "label": "Blood README",
+            "url": "https://github.com/anomalyco/blood/blob/v0.0.23/README.md"
+          },
+          "verdict": "partly",
+          "finding": "The derives for JSON and the command line do most of the work of `serde` and `clap`. There is no way to include a file, read a build variable or detect a debug build.",
+          "evidence": [
+            {
+              "label": "AGENTS.md: from Rust to Blood",
+              "url": "AGENTS.md#from-rust-to-blood"
+            },
+            {
+              "label": "#2: no `include_str!`",
+              "url": "https://github.com/aiconsultancy/subspace-bloodwork/pull/2"
+            },
+            {
+              "label": "#35: no debug-only code",
+              "url": "https://github.com/aiconsultancy/subspace-bloodwork/pull/35"
+            }
+          ]
+        },
+        {
+          "id": "blood-libraries",
+          "claim": "The repository includes libraries for native UI, SQL, HTTP and more.",
+          "source": {
+            "label": "Blood README",
+            "url": "https://github.com/anomalyco/blood/blob/v0.0.23/README.md"
+          },
+          "verdict": "partly",
+          "finding": "`http`, `regex`, `bsqlite` and `ui` replace Rust crates. The port had to work around missing parts of full-text search, private files on Windows and every platform keychain.",
+          "evidence": [
+            {
+              "label": "#23: search without FTS5",
+              "url": "https://github.com/aiconsultancy/subspace-bloodwork/pull/23"
+            },
+            {
+              "label": "#19: no production credential store",
+              "url": "https://github.com/aiconsultancy/subspace-bloodwork/pull/19"
+            },
+            {
+              "label": "#26: log redaction with `regex`",
+              "url": "https://github.com/aiconsultancy/subspace-bloodwork/pull/26"
+            }
+          ]
+        },
+        {
+          "id": "blood-ui",
+          "claim": "The `ui` library draws native windows on the GPU and includes controls, layout, text and animation.",
+          "source": {
+            "label": "Blood README",
+            "url": "https://github.com/anomalyco/blood/blob/v0.0.23/README.md"
+          },
+          "verdict": "partly",
+          "finding": "The demo works in a live Wayland window from the keyboard. Linux needs a compiler wrapper to build it, and 18 of 210 source components are blocked by missing features.",
+          "evidence": [
+            {
+              "label": "#1: the compiler wrapper",
+              "url": "https://github.com/aiconsultancy/subspace-bloodwork/pull/1"
+            },
+            {
+              "label": "#24: the component gallery",
+              "url": "https://github.com/aiconsultancy/subspace-bloodwork/pull/24"
+            },
+            {
+              "label": "#31: the live window check",
+              "url": "https://github.com/aiconsultancy/subspace-bloodwork/pull/31"
+            }
+          ]
+        }
+      ],
+      "pros": [
+        {
+          "text": "A caller cannot use the file system, the network or the clock without saying so in its signature.",
+          "evidence": [
+            {
+              "label": "#5: environment reads are declared",
+              "url": "https://github.com/aiconsultancy/subspace-bloodwork/pull/5"
+            },
+            {
+              "label": "#10",
+              "url": "https://github.com/aiconsultancy/subspace-bloodwork/pull/10"
+            }
+          ]
+        }
+      ],
+      "cons": [
+        {
+          "text": "No binding for the macOS Keychain, Windows Credential Manager or the Linux Secret Service. A release build of the port cannot save a secret.",
+          "evidence": [
+            {
+              "label": "#19",
+              "url": "https://github.com/aiconsultancy/subspace-bloodwork/pull/19"
+            }
+          ]
+        },
+        {
+          "text": "The cryptography and TLS are unaudited, and TLS does not check revocation.",
+          "evidence": [
+            {
+              "label": "Blood security policy",
+              "url": "https://github.com/anomalyco/blood/blob/v0.0.23/.github/SECURITY.md"
+            },
+            {
+              "label": "#10",
+              "url": "https://github.com/aiconsultancy/subspace-bloodwork/pull/10"
+            }
+          ]
+        }
+      ],
+      "adoption": [
+        {
+          "id": "blood-internal-tool",
+          "use_case": "A small internal tool",
+          "answer": "not-tested",
+          "reason": "Not judged yet.",
+          "changes": "The measurements and the friction log.",
+          "evidence": []
+        },
+        {
+          "id": "blood-service",
+          "use_case": "A service",
+          "answer": "not-tested",
+          "reason": "Not judged yet. The port has no server.",
+          "changes": "`host/mcp`, which has an HTTP server.",
+          "evidence": []
+        },
+        {
+          "id": "blood-desktop",
+          "use_case": "A desktop app",
+          "answer": "not-tested",
+          "reason": "Not judged yet.",
+          "changes": "The chat panel, and a run on macOS.",
+          "evidence": []
+        },
+        {
+          "id": "blood-production",
+          "use_case": "A production app with user data",
+          "answer": "no",
+          "reason": "Blood's authors say not to use its cryptography and TLS in production, it gives no backward compatibility before 1.0, and it has no store for secrets.",
+          "changes": "An audit of TLS, a stable release and a keychain binding.",
+          "evidence": [
+            {
+              "label": "Blood README",
+              "url": "https://github.com/anomalyco/blood/blob/v0.0.23/README.md"
+            },
+            {
+              "label": "Blood security policy",
+              "url": "https://github.com/anomalyco/blood/blob/v0.0.23/.github/SECURITY.md"
+            },
+            {
+              "label": "#19",
+              "url": "https://github.com/aiconsultancy/subspace-bloodwork/pull/19"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "suco",
+      "name": "suco",
+      "version": "1de2fb1",
+      "document": "docs/evaluation/suco.md",
+      "summary": "First version. The test against plain skills is not done yet.",
+      "claims": [
+        {
+          "id": "suco-contract",
+          "claim": "Each ability has a Schema for its input, output and errors.",
+          "source": {
+            "label": "suco README",
+            "url": "https://github.com/aiconsultancy/suco/blob/1de2fb1/README.md"
+          },
+          "verdict": "partly",
+          "finding": "Bad paths are refused before any code runs. A misspelt field name is accepted without a message.",
+          "evidence": [
+            {
+              "label": "docs/suco.md: what got in the way",
+              "url": "docs/suco.md#what-got-in-the-way"
+            }
+          ]
+        },
+        {
+          "id": "suco-composition",
+          "claim": "An ability can be a workflow made of other abilities.",
+          "source": {
+            "label": "suco README",
+            "url": "https://github.com/aiconsultancy/suco/blob/1de2fb1/README.md"
+          },
+          "verdict": "held",
+          "finding": "`port-status` calls three other abilities and has no code of its own for processes.",
+          "evidence": [
+            {
+              "label": "#11",
+              "url": "https://github.com/aiconsultancy/subspace-bloodwork/pull/11"
+            },
+            {
+              "label": "docs/suco.md: port-status",
+              "url": "docs/suco.md#port-status"
+            }
+          ]
+        },
+        {
+          "id": "suco-history",
+          "claim": "Suco keeps the name, start time and result of each run.",
+          "source": {
+            "label": "suco README",
+            "url": "https://github.com/aiconsultancy/suco/blob/1de2fb1/README.md"
+          },
+          "verdict": "held",
+          "finding": "`inspect-runs` shows the last five runs with every step. It does not keep input or output, so a run cannot be repeated from its history.",
+          "evidence": [
+            {
+              "label": "docs/suco.md: what suco made easier",
+              "url": "docs/suco.md#what-suco-made-easier"
+            }
+          ]
+        },
+        {
+          "id": "suco-agents",
+          "claim": "Suco is a plugin for Claude Code, Codex and OpenCode.",
+          "source": {
+            "label": "suco README",
+            "url": "https://github.com/aiconsultancy/suco/blob/1de2fb1/README.md"
+          },
+          "verdict": "not-tested",
+          "finding": "The plugin was not installed for the first part of the port. The abilities ran from the command line.",
+          "evidence": []
+        },
+        {
+          "id": "suco-better-than-skills",
+          "claim": "An ability gives better results than a skill.",
+          "source": {
+            "label": "The question for this evaluation",
+            "url": "docs/evaluation/suco.md"
+          },
+          "verdict": "not-tested",
+          "finding": "Suco does not claim this. The test with one small model and three set-ups is not done yet.",
+          "evidence": []
+        }
+      ],
+      "pros": [
+        {
+          "text": "Checked output: suco reported a form of Blood's output that the ability did not expect, and did not give a wrong count.",
+          "evidence": [
+            {
+              "label": "docs/suco.md: what suco made easier",
+              "url": "docs/suco.md#what-suco-made-easier"
+            }
+          ]
+        }
+      ],
+      "cons": [
+        {
+          "text": "No published types and no check command for abilities in another repository. Its CI cannot test them without a checkout of suco.",
+          "evidence": [
+            {
+              "label": "docs/suco.md: what got in the way",
+              "url": "docs/suco.md#what-got-in-the-way"
+            },
+            {
+              "label": "#11",
+              "url": "https://github.com/aiconsultancy/subspace-bloodwork/pull/11"
+            }
+          ]
+        }
+      ],
+      "adoption": []
+    }
+  ],
+  "comparison": {
+    "title": "Suco and the alternatives",
+    "summary": "First version, with one row. Alchemy and Swamp are compared from their public documents only, read on 25 December 2026.",
+    "columns": [
+      {
+        "id": "prose-skill",
+        "name": "Skill, prose only",
+        "basis": "used",
+        "sources": []
+      },
+      {
+        "id": "script-skill",
+        "name": "Skill with a script",
+        "basis": "used",
+        "sources": []
+      },
+      {
+        "id": "scripts",
+        "name": "Scripts or a task runner",
+        "basis": "used",
+        "sources": []
+      },
+      {
+        "id": "alchemy",
+        "name": "Alchemy",
+        "basis": "documents",
+        "sources": [
+          {
+            "label": "What is Alchemy?",
+            "url": "https://alchemy.run/what-is-alchemy"
+          },
+          {
+            "label": "Licence",
+            "url": "https://github.com/alchemy-run/alchemy/blob/main/LICENSE"
+          }
+        ]
+      },
+      {
+        "id": "swamp",
+        "name": "Swamp",
+        "basis": "documents",
+        "sources": [
+          {
+            "label": "Pricing",
+            "url": "https://swamp-club.com/pricing"
+          },
+          {
+            "label": "Account requirement",
+            "url": "https://swamp-club.com/manual/reference/swamp-account-requirement"
+          },
+          {
+            "label": "Open source FAQ",
+            "url": "https://github.com/swamp-club/swamp/blob/main/OSS-FAQ.md"
+          }
+        ]
+      },
+      {
+        "id": "suco",
+        "name": "suco",
+        "basis": "used",
+        "sources": []
+      }
+    ],
+    "rows": [
+      {
+        "criterion": "Cost and licence",
+        "cells": {
+          "prose-skill": "Free. Your own text.",
+          "script-skill": "Free. Your own code.",
+          "scripts": "Free. Your own code.",
+          "alchemy": "Free. Apache-2.0.",
+          "swamp": "The source is AGPL-3.0. The official program needs an account. Its licence is free for personal projects and paid for teams: 9 USD for each user and month on a yearly plan, or 15 USD for 11 to 30 users.",
+          "suco": "Free. Apache-2.0 since 0.2.0. The version used here, 1de2fb1, says MIT in `package.json` and has no licence file."
+        }
+      }
+    ]
+  },
+  "questions": [
+    {
+      "id": "q-loop",
+      "question": "How fast is the edit, check and test loop, and how much of the time that agents waited was Blood?",
+      "settled_by": "The measurements in this evaluation."
+    },
+    {
+      "id": "q-skill",
+      "question": "Is a skill with a script enough?",
+      "settled_by": "The small test with one model and three set-ups."
+    },
+    {
+      "id": "q-server",
+      "question": "Is Blood's HTTP server fit for a service?",
+      "settled_by": "Port the HTTP server of `host/mcp`."
+    },
+    {
+      "id": "q-streaming",
+      "question": "Does the interface stay responsive while an agent streams text?",
+      "settled_by": "Port the ACP engine in `runtimes/agent` and the chat panel in `host/chat`."
+    }
+  ]
+}
