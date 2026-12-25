@@ -8,7 +8,10 @@ build with either tool. It is a living document: a result that nobody checked sa
 | --- | --- |
 | [blood.md](blood.md) | Blood's claims, each with a verdict, and when to use it |
 | [suco.md](suco.md) | The same for suco, and a comparison with its alternatives |
+| [friction.md](friction.md) | Each problem with Blood, its workaround and its upstream issue |
 | [evaluation.json](evaluation.json) | The facts for the site's Evaluation page |
+| [measurements.jsonl](measurements.jsonl), [measure.py](measure.py) | Each measured run, and the script |
+| [skill-test.json](skill-test.json), [skill-test](skill-test) | Each run of the skills test, and its prompts, skills and scripts |
 
 `blood run port_check.main -- evaluation` checks `evaluation.json`. It fails for a
 result without evidence, an id that is used twice, a gap in the comparison and a link to
