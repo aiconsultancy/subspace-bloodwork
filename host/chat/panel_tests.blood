@@ -79,6 +79,7 @@ test "resolving one callback preserves other pending requests" {
 
 test "nothing but the answer of the person allows an action" {
     let p = ready_panel()
+    p.hear(.Delta { kind: .Assistant, text: "Hello " })
     p.hear(approval("write:1"))
     let _ = p.accept()
     // Every other message, and a second event with the same id.
