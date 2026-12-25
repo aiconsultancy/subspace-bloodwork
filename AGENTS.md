@@ -212,6 +212,8 @@ Before you write a helper, look for it: `blood guide std`,
   argument.
 - A `let` step in a `layer` refuses a struct literal inside its call
   (`layer_step`). Build the state in a helper function.
+- `@target(os: "linux")` skips a test on macOS without a failure. To leave out only
+  Windows, write `@target(os: "linux", os: "macos")`.
 - An uncaught failure in `main` prints only the type name. Catch it and print
   `$e` in a program people run.
 - An enum variant's default is `@std.Default(default)`.

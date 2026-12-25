@@ -2,7 +2,7 @@
 
 The interface uses Blood's `ui` package. On Linux, `ui` draws with
 wgpu-native v29 on Vulkan and compiles C sources against the desktop headers.
-macOS needs only the Xcode Command Line Tools.
+macOS needs only the Xcode Command Line Tools; see [macos.md](macos.md).
 
 You do not need root access if the packages in [Requirements](#requirements)
 are installed.

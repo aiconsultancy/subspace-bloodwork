@@ -1,0 +1,238 @@
+/// Reads GitHub with the ported client and prints the answers as JSON. It never writes to GitHub.
+///
+/// `read` takes the credential as the app does and sends it to api.github.com and github.com only.
+/// `probe` takes any address, and so it has a made-up token and never the real one.
+namespace github_read
+
+priv const HELP: str = """
+    Usage: github-read read --repo OWNER/NAME --pull N --run ID --commit SHA --folder PATH --destination DIR
+                            [--pages N] [--per-page N] [--login LOGIN]
+           github-read probe --api-url URL [--ca FILE] [--private true]
+
+    read   Reads the repository, pages of pull requests, the checks of one pull request, the jobs of
+           one workflow run, and one folder at a commit into DIR. The token comes from GH_TOKEN,
+           GITHUB_TOKEN or gh.
+    probe  Asks another server one question, with a made-up token. --ca trusts only the certificates
+           in FILE, and --private true allows an address of this computer.
+
+    The answers go to stdout as JSON, and one record for each request to stderr. The exit status is 1
+    if a read failed, and 2 for a wrong option.
+    """
+
+/// One answer, or why there is none.
+@derive(std.Json)
+pub struct Outcome<T> {
+    pub ok: Option<T> = .None
+    pub error: Option<str> = .None
+    pub status: Option<u16> = .None
+    pub ms: u64
+}
+
+@derive(std.Json)
+pub struct RepositoryAnswer {
+    pub full_name: str
+    pub branch: str
+    pub commit: str
+}
+
+@derive(std.Json)
+pub struct Head { pub sha: str }
+
+@derive(std.Json)
+pub struct PullRow {
+    pub number: u64
+    pub title: str
+    pub state: str
+    pub merged_at: Option<str> = .None
+    pub head: Head
+}
+
+@derive(std.Json)
+pub struct PullsAnswer {
+    pub rows: Vec<PullRow>
+    pub truncated: bool
+}
+
+@derive(std.Json)
+pub struct ItemAnswer {
+    pub title: str
+    pub state: client_github.PrState
+    pub checks: Vec<client_github.Check>
+}
+
+@derive(std.Json)
+pub struct ReadReport {
+    /// Where the token came from. Never the token.
+    pub source: str
+    pub repository: Outcome<RepositoryAnswer>
+    pub pulls: Outcome<PullsAnswer>
+    pub item: Outcome<ItemAnswer>
+    pub jobs: Outcome<Vec<client_github.actions.Job>>
+    /// `Ready` or `NoGit`. The files are in the destination.
+    pub folder: Outcome<str>
+}
+
+@derive(std.Json)
+pub struct ProbeReport {
+    /// What the client says to a person.
+    pub client: Outcome<str>
+    /// The answer of the layer below, which names the cause. The client hides it.
+    pub cause: str
+}
+
+/// Runs one read and takes its time.
+priv fn timed<T>(read: () -> Result<T, core.http.Error>) -> Outcome<T> needs { std.sys.Clock } {
+    let started = std.sys.Clock.now()
+    let result = read()
+    let ms = (std.sys.Clock.now() - started) / 1_000_000
+    match move result {
+        .Ok(answer) => Outcome<T> { ok: .Some(answer), ms },
+        .Err(error) => Outcome<T> { error: .Some("$error"), status: client_github.error_status(error), ms },
+    }
+}
+
+priv fn read_repository(client: client_github.Client, login: str, options: ReadOptions) -> RepositoryAnswer
+    needs { client_github.Online }
+    fails { core.http.Error } {
+    let found = client_github.packages.resolve(client.bind_read(login)?, options.repo, .DefaultBranch)?
+    RepositoryAnswer { full_name: found.repository, branch: client.default_branch(login, options.repo)?, commit: found.commit }
+}
+
+priv fn read_pulls(client: client_github.Client, login: str, options: ReadOptions) -> PullsAnswer
+    needs { client_github.Online }
+    fails { core.http.Error } {
+    // Parsed here, so that the text of an option cannot change the path.
+    let repo = client_github.Repo.parse(options.repo)?
+    let path = "/repos/$repo/pulls?state=all&sort=created&direction=asc&per_page=${options.per_page}"
+    let page = client.rest_pages(login, path, options.pages)?
+    let rows: Vec<PullRow> = []
+    for item in page.items {
+        rows.push(std.json.decode<PullRow>(item.encode()) ?? fail .Network("A pull request has an unexpected form."))
+    }
+    PullsAnswer { rows, truncated: page.truncated }
+}
+
+priv fn read_item(client: client_github.Client, login: str, options: ReadOptions) -> ItemAnswer
+    needs { client_github.Online }
+    fails { core.http.Error } {
+    let detail = client.item(login, "${options.repo}#${options.pull}")?
+    ItemAnswer { title: detail.item.title, state: detail.item.state, checks: detail.check_runs }
+}
+
+priv fn read_folder(client: client_github.Client, login: str, options: ReadOptions) -> str
+    needs { client_github.Online, std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { core.http.Error } {
+    let at = client_github.packages.FolderAt { repository: options.repo.clone(), commit: options.commit.clone(), folder: options.folder.clone() }
+    let bound = client.bind_read(login)?
+    "${client_github.packages.checkout_folder(bound, core.path.Finder.new(), at, options.destination)?}"
+}
+
+priv fn active_login(client: client_github.Client) -> str needs { client_github.Online } fails { core.http.Error } {
+    let accounts = client.accounts()?
+    accounts.active ?? accounts.logins.get_cloned(0) ?? fail .Network("There is no GitHub account.")
+}
+
+priv fn read_all(options: ReadOptions) -> ReadReport
+    needs { client_github.Online, client_github.Cache, std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { core.http.Error } {
+    let client = client_github.Client.new()
+    let login = options.login.clone() ?? active_login(client)?
+    let credential = client_github.Credentials.github(.Some(login.clone())) catch { error => fail .Credential(error) }
+    ReadReport {
+        source: match credential.source {
+            .Environment(name) => "the variable $name",
+            .ConfigFile(key) => "the config file, $key",
+            .SignedIn { .. } => "a sign-in through the app",
+            .GhCli { .. } => "gh",
+        }
+        repository: timed({ => try read_repository(client, login, options) })
+        pulls: timed({ => try read_pulls(client, login, options) })
+        item: timed({ => try read_item(client, login, options) })
+        jobs: timed({ => try { client_github.actions.action_jobs(client.pin_account(login)?, options.repo, options.run)?.items } })
+        folder: timed({ => try read_folder(client, login, options) })
+    }
+}
+
+priv fn is_complete(report: ReadReport) -> bool {
+    report.repository.ok.is_some() && report.pulls.ok.is_some() && report.item.ok.is_some() && report.jobs.ok.is_some()
+        && report.folder.ok.is_some()
+}
+
+/// What the live HTTP client and the credentials need from this computer.
+priv bundle Machine = {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio,
+    std.sys.TlsRoots, std.tasks.Tasks, http.HostLookup, std.Log,
+}
+
+priv fn hold(move credentials: core.credentials.Credentials) -> Shared<Mutex<core.credentials.Credentials>> {
+    Shared.new_mutex(credentials)
+}
+
+priv fn run_read(options: ReadOptions) -> u8 needs { Machine } {
+    provide {
+        http.Client.Live, log.Stderr(log.Stderr.Config { format: .Json, min_level: .Debug }), client_github.RequestLog
+        product.Naming.Live(.Stable), core.Keychain.Unavailable, core.credentials.Runner.System(core.path.Finder.new())
+        client_github.Cache.Memory
+    } {
+        // Without the settings and the keychain of the user, so the token comes from a variable or gh.
+        let held = hold(core.credentials.Credentials.new(core.config.Config.new()))
+        defer Shared.release_mutex(move held)
+        provide { client_github.Credentials.Live(held) } {
+            match try read_all(options) {
+                .Ok(report) => {
+                    std.sys.Stdio.write_out("${std.json.encode(report)}\n") ?? ()
+                    if is_complete(report) { 0 } else { 1 }
+                },
+                .Err(error) => {
+                    std.sys.Stdio.eprintln("github-read: $error")
+                    1
+                },
+            }
+        }
+    }
+}
+
+/// The certificates of `file` in place of those of the computer.
+priv layer Roots(file: Option<str>): std.sys.TlsRoots needs { std.sys.TlsRoots, std.sys.Fs } {
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } {
+        let .Some(path) = file else { return std.sys.TlsRoots.system_roots()? }
+        let pem = std.bytes.Bytes.new()
+        std.sys.Fs.read_into(path, mut pem)?
+        .Pem { bytes: pem }
+    }
+}
+
+priv fn run_probe(options: ProbeOptions) -> u8 needs { Machine } {
+    let config = http.ClientReactorConfig.default().with_allow_private_ips(options.private)
+    provide {
+        Roots(options.ca), http.Client.Reactor(config)
+        client_github.fixture.Signed(.Environment, "made-up", "made-up-token")
+    } {
+        let client = client_github.Client.new().with_api_url(options.api_url)
+        let answer = timed({ => try client.default_branch("made-up", "example-org/example-app") })
+        let cause = match try http.Client.execute(http.ClientRequest.new(.Get, options.api_url)) {
+            .Ok(response) => "HTTP ${response.status}",
+            .Err(error) => "$error",
+        }
+        let code: u8 = if answer.ok.is_some() { 0 } else { 1 }
+        std.sys.Stdio.write_out("${std.json.encode(ProbeReport { client: answer, cause })}\n") ?? ()
+        code
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, std.Log.Null } {
+        match try parse(std.os.args()) {
+            .Ok(.Help) => {
+                std.sys.Stdio.write_out(HELP) ?? ()
+                0
+            },
+            .Ok(.Read(options)) => run_read(options),
+            .Ok(.Probe(options)) => run_probe(options),
+            .Err(error) => {
+                std.sys.Stdio.eprintln("github-read: ${error.text}")
+                2
+            },
+        }
+    }
+}

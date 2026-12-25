@@ -90,7 +90,7 @@ test "write atomic replaces the file" {
 }
 
 // The real disk: an in-memory file system has no permissions.
-@target(os: "linux")
+@target(os: "linux", os: "macos")
 test "atomic cache replaces permissive files with private files" {
     provide { std.sys.Host } {
         let dir = std.test.TempDir.new()?
@@ -314,7 +314,7 @@ test "successive copies never replace an earlier copy" {
 }
 
 // The real disk: an in-memory file system has no permissions.
-@target(os: "linux")
+@target(os: "linux", os: "macos")
 test "a copy is private" {
     provide { std.sys.Host } {
         let dir = std.test.TempDir.new()?
@@ -341,7 +341,7 @@ test "a file that cannot be inspected is not treated as missing" {
 }
 
 // The real disk: an in-memory file system has no permissions.
-@target(os: "linux")
+@target(os: "linux", os: "macos")
 test "a failed copy fails the save and keeps the file" {
     provide { std.sys.Host } {
         let dir = std.test.TempDir.new()?
@@ -364,15 +364,18 @@ test "a failed copy fails the save and keeps the file" {
     }
 }
 
-@target(os: "linux")
+@target(os: "linux", os: "macos")
 test "the state file and its siblings follow the platform state directory" {
     provide { product.Naming.Live(.Stable), std.sys.Env.Test } {
+        let is_macos = std.os.target() is .MacOs
+        let folder = if is_macos { "/home/me/Library/Application Support/subspace" } else { "/home/me/.local/state/subspace" }
         std.sys.Env.TestControl.set("HOME", "/home/me")
-        assert path() == .Some("/home/me/.local/state/subspace/state.json")
+        assert path() == .Some("$folder/state.json")
         std.sys.Env.TestControl.set("XDG_STATE_HOME", "relative")
-        assert path() == .Some("/home/me/.local/state/subspace/state.json")
+        assert path() == .Some("$folder/state.json")
         std.sys.Env.TestControl.set("XDG_STATE_HOME", "/state")
-        assert sibling("github-cache.json") == .Some("/state/subspace/github-cache.json")
+        // macOS does not use the variable.
+        assert sibling("github-cache.json") == .Some(if is_macos { "$folder/github-cache.json" } else { "/state/subspace/github-cache.json" })
     }
 }
 

@@ -44,7 +44,7 @@
       "rust_tests": 224,
       "ported_tests": 162,
       "status": "partial",
-      "note": "Dropped: 4 tests of a Windows job object, which std.sys.spawn_io replaces. Deferred, and still counted here: the Copilot agent modules (38 tests), which only the Copilot Agents Space and the Copilot engine use. Issue reports (20 tests) serve only the deferred host/report-issue. clients/github/README.md lists the modules."
+      "note": "Dropped: 4 tests of a Windows job object, which std.sys.spawn_io replaces. Deferred, and still counted here: the Copilot agent modules (38 tests), which only the Copilot Agents Space and the Copilot engine use. Issue reports (20 tests) serve only the deferred host/report-issue. Reads were compared with gh on 25 December 2026: apps/github-read/README.md. clients/github/README.md lists the modules."
     },
     {
       "name": "subspace-client-test-support",

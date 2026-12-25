@@ -2,7 +2,7 @@
 namespace mcp_server
 
 /// How many connections can wait until the server takes them. The system drops one that does not fit, and its client
-/// tries again after a second.
+/// tries again after a second. macOS lets 128 wait, unless its setting `kern.ipc.somaxconn` is changed.
 priv const LISTEN_QUEUE: i32 = 1024
 
 /// Why the server cannot listen. It never chooses another port.

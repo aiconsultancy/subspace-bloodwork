@@ -7,7 +7,7 @@ priv fn has_known_secret(text: str) -> bool { agent_tools.secrets.looks_like_cre
 
 priv bundle Disk = { std.sys.Fs, std.sys.Process, std.sys.Env }
 
-@target(os: "linux")
+@target(os: "linux", os: "macos")
 test "handle drains events and copies files without starting sdk" {
     provide { std.sys.Host } {
         let dir = std.test.TempDir.new()?
@@ -29,7 +29,7 @@ test "handle drains events and copies files without starting sdk" {
     }
 }
 
-@target(os: "linux")
+@target(os: "linux", os: "macos")
 test "attachments are private copies not parent directory grants" {
     provide { std.sys.Host } {
         let dir = std.test.TempDir.new()?
@@ -47,7 +47,7 @@ test "attachments are private copies not parent directory grants" {
     }
 }
 
-@target(os: "linux")
+@target(os: "linux", os: "macos")
 test "credential files and content are rejected" {
     provide { std.sys.Host } {
         let dir = std.test.TempDir.new()?
@@ -65,7 +65,7 @@ test "credential files and content are rejected" {
     }
 }
 
-@target(os: "linux")
+@target(os: "linux", os: "macos")
 test "symlink attachments are rejected" {
     provide { std.sys.Host } {
         let dir = std.test.TempDir.new()?
@@ -78,7 +78,7 @@ test "symlink attachments are rejected" {
     }
 }
 
-@target(os: "linux")
+@target(os: "linux", os: "macos")
 test "a workspace that is a link is refused" {
     provide { std.sys.Host } {
         let dir = std.test.TempDir.new()?
@@ -89,7 +89,7 @@ test "a workspace that is a link is refused" {
     }
 }
 
-@target(os: "linux")
+@target(os: "linux", os: "macos")
 test "image reads reject directories sensitive paths and oversize files" {
     provide { std.sys.Host } {
         let dir = std.test.TempDir.new()?
@@ -108,7 +108,7 @@ test "image reads reject directories sensitive paths and oversize files" {
     }
 }
 
-@target(os: "linux")
+@target(os: "linux", os: "macos")
 test "image reads reject symlinks" {
     provide { std.sys.Host } {
         let dir = std.test.TempDir.new()?
@@ -121,7 +121,7 @@ test "image reads reject symlinks" {
     }
 }
 
-@target(os: "linux")
+@target(os: "linux", os: "macos")
 test "actual read stops if a file grows after inspection" {
     provide { std.sys.Host } {
         let dir = std.test.TempDir.new()?

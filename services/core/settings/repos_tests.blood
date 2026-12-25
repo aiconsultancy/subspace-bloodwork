@@ -32,7 +32,7 @@ test "favourites save alone and keep every other value" {
 }
 
 // The real disk: an in-memory file system has no permissions.
-@target(os: "linux")
+@target(os: "linux", os: "macos")
 test "a new or shared file becomes owner only" {
     provide { std.sys.Host, core.former_ids.Installed.Live, core.config.ChatDefault.Live } {
         let dir = std.test.TempDir.new()?

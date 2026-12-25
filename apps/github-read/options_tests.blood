@@ -1,0 +1,22 @@
+namespace github_read
+
+test "read takes its options and has defaults for the pages" {
+    let command = parse(["read", "--repo", "example-org/example-app", "--pull", "7", "--destination", "out"])?
+    assert command == .Read(ReadOptions { repo: "example-org/example-app", pull: 7, destination: "out" })
+}
+
+test "read refuses another address so the real token stays with github" {
+    assert (try parse(["read", "--repo", "example-org/example-app", "--destination", "out", "--api-url", "https://example.test"])) is .Err(error)
+        && error.text.contains("use probe")
+}
+
+test "a wrong or incomplete option is refused" {
+    let refused: Vec<Vec<str>> = [
+        ["write"], ["read"], ["read", "--repo"], ["read", "--repo", "a/b"], ["read", "--pull", "x"], ["read", "--what", "x"], ["probe"],
+        ["probe", "--repo", "a/b"],
+    ]
+    for args in refused {
+        std.test.assert_eq(std.text.join(args, " "), (try parse(args)) is .Err(_), true)
+    }
+    assert parse([])? == .Help
+}
