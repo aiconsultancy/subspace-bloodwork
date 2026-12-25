@@ -133,6 +133,8 @@ test "closing a chat ends its call at once and starts no other operation" {
                     asked.join_ok()
                 }
                 Gate.open()
+                // Time for the write to go on, if closing did not cancel it.
+                for _ in 0..50 { nap() }
                 [cut, chat_ask(two, 2, "tools/call", "notes_write", "${meta()},$TWO_NOTES")]
             })
             assert got[0].status == 200

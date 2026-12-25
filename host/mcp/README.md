@@ -7,8 +7,9 @@ protocol library.
 > **Warning.** `web_read` uses TLS from Blood's `pkg/tls`, which is early pre-alpha and unaudited. Do not rely
 > on it in production.
 
-This package has the catalog and MCP over standard input and output. The HTTP server, the tools for chat agents
-and the options of the command `mcp` are not here yet.
+This package has the catalog, MCP over standard input and output, and the endpoint that gives chat agents the
+tools of the app. The HTTP server of Settings, the options of the command `mcp` and the relay `mcp --attach` are
+not here yet.
 
 ## Use
 
@@ -36,13 +37,53 @@ provide {
 
 `apps/mcp-fixture` is a small program with made-up tools, to try the server with a real client.
 
+## Tools for chat agents
+
+An ACP agent gets the tools of the app from an HTTP endpoint on this computer. The app runs the endpoint on a task
+of its own, beside the chat engine:
+
+```blood
+let catalog = mcp_server.GroupedCatalog.build(boards, [], config.mcp)?.served_catalog()
+let server = mcp_server.ToolServer.new(catalog, identity)
+defer server.close()
+provide {
+    std.sys.Env.Snapshot,                             // `std.sys.Env` of the system cannot go into a task
+    mcp_server.ChatLeases.Live, mcp_server.ChatTools(catalog.instructions(identity.title)),
+} {
+    scope {
+        let tools = fork { mcp_server.serve_chat_tools(server) }
+        let engine = fork { agent.run(link, setup, finder) }
+        ..                                            // the panel
+        handle.close()
+        engine.join_ok()
+        mcp_server.ChatLeases.stop()
+        tools.join_ok()
+    }
+}
+```
+
+- Provide `agent.CardApproval` as `agent_tools.Approval` below the tools of the boards. A write then asks on the card
+  of the chat whose agent calls it.
+- Each chat session gets a random token of 256 bits. The token names the chat. When the chat closes, its token
+  opens nothing, its open requests end, and its write starts no other operation.
+- A chat that asks for the endpoint before it listens waits for at most 5 seconds.
+
+## HTTP
+
+Each request stands alone, as in Rust: there are no sessions. An answer is a stream of events. The checks come in
+this order, before the body is read: the path, the limit of 60 requests each minute, the token, `Host`, `Origin`,
+the method, `Accept` and `Content-Type`. Then the headers must agree with the message.
+
+One task runs all connections and answers what needs no tool. A second task starts the tools, on at most 64
+workers, and writes their events. A client that ends its request cancels its call. Every 15 seconds without
+an end, a client gets a comment, so that it does not give up while a person reads a card.
+
 ## Calls
 
 - Each call runs on a task of its own, at most 64 for each client. The server reads while tools run, so a client
   can cancel a call. A cancelled write finishes the operation that runs and starts no other.
 - When the input ends or the client is gone, all its calls are cancelled in the same way.
-- A client outside the app asks its own user before a write. Give the server `Caller.Chat { chat }`, and
-  `agent_tools.Approval` asks on the card of that chat.
+- A client outside the app asks its own user before a write.
 
 ## Differences from Rust
 
@@ -56,6 +97,15 @@ provide {
 - `ServedCatalog.of` replaces the conversion from `Catalog`. `SearchTools` replaces the optional search service of
   `ToolEnvironment`.
 - `agent_prompt` takes one struct with all fields.
+- All chats use one endpoint, and the token names the chat. In Rust each chat session has an endpoint and a port of
+  its own. The limit of 60 requests is for each token. Requests without a valid token have a limit of their own.
+- A `Host` or `Origin` with a user name, a path or a wrong port is refused. Each `Origin` header is checked, and one
+  that is not text is refused. Rust reads only the first.
+- A whole request must arrive in 60 seconds, the headers have a limit of 8 KiB and 32 lines, and a server has at most
+  1024 connections. Rust has none of these limits.
+- A stream of events closes its connection at the end, because `pkg/http` does so. In Rust the connection stays open
+  for the next request. An answer that needs no tool keeps it open here too.
+- `Mcp-Param-*` headers are not checked. No tool asks for one.
 
 As in Rust, the template `subspace://cache/{board}/{account}/{id}` is listed, but a read of such an address is
 refused as unknown.
@@ -68,6 +118,13 @@ refused as unknown.
 | "host cancellation reaches the inflight write monitor" | Ends the input while a write runs. In Rust it reads a flag |
 | "unmonitored resource calls forward arguments and result" | Calls through the catalog |
 
+Four tests of `src/http.rs` check the functions that decide, as in Rust. The tests in `tests/http.rs` use a plain
+client on a real socket, as in Rust.
+
 Dropped: `the_official_client_works_in_both_lifecycles`. It uses the client of the Rust SDK, and Blood has no
 official one. The TypeScript clients `@modelcontextprotocol/sdk` 1.32.3 and `@modelcontextprotocol/client` 2.6.0
 were run by hand against `apps/mcp-fixture`, in both lifecycles.
+
+The chain from the chat engine to a tool was run once by hand: `agent.run` started a scripted ACP agent, which got
+the endpoint in `session/new`, connected with `@modelcontextprotocol/client` 2.6.0, and called a write that a card
+allowed and one that a card refused.
