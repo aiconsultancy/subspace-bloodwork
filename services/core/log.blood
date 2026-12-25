@@ -1,0 +1,132 @@
+/// Levels and records of the structured log that [[Sink]] keeps for `std.Log`.
+///
+/// Code logs with `std.Log.log(level, target, message, fields)`; a board uses its
+/// id as the target.
+namespace core.log
+
+/// The environment variable that overrides the stored level at startup.
+pub const LEVEL_ENV: str = "SUBSPACE_LOG"
+
+/// Most important first.
+pub const LEVELS: [std.log.Level; 5] = [.Error, .Warn, .Info, .Debug, .Trace]
+
+/// The level named `text`, in any case; `warning` reads as `warn`.
+pub fn parse_level(text: str) -> Option<std.log.Level> {
+    let name = std.text.ascii_lower_str(core.text.trim(text))
+    if name == "warning" { return .Some(.Warn) }
+    for level in LEVELS {
+        if level.as_str() == name { return .Some(level) }
+    }
+    .None
+}
+
+/// Whether a record at `level` passes a filter set to `threshold`.
+pub fn passes(level: std.log.Level, threshold: std.log.Level) -> bool {
+    level.severity() >= threshold.severity()
+}
+
+/// One log line.
+@derive(Eq, Show)
+pub struct Record {
+    /// Position in this process's log, from 1.
+    pub seq: u64
+    pub at: std.time.Timestamp
+    pub level: std.log.Level
+    pub target: str
+    pub message: str
+    pub fields: Vec<(str, str)> = []
+}
+
+@derive(std.Json)
+priv struct Wire {
+    seq: u64
+    at: str
+    level: str
+    target: str
+    message: str
+    @std.Json(omit_empty)
+    fields: Vec<Vec<str>>
+}
+
+/// `12:34:56.789 WARN  http  GET host /path 429 12ms  status=429`, in UTC.
+pub fn Record.line(r: Record) -> str {
+    let at = std.time.utc(r.at)
+    let clock = std.time.format_civil(at, "%H:%M:%S")
+    let millis = padded(at.time.nano.to_u64() / 1_000_000, 3)
+    let level = std.text.ascii_upper_str(r.level.as_str())
+    let gap = if level.len() < 5 { " " } else { "" }
+    let line = "$clock.$millis $level$gap ${r.target}  ${r.message}"
+    for (key, value) in r.fields {
+        line.push("  $key=$value")
+    }
+    line
+}
+
+pub fn Record.to_json(r: Record) -> str {
+    let fields: Vec<Vec<str>> = []
+    for (key, value) in r.fields {
+        let pair: Vec<str> = [key.clone(), value.clone()]
+        fields.push(move pair)
+    }
+    std.json.encode(Wire {
+        seq: r.seq,
+        at: rfc3339(r.at),
+        level: r.level.as_str().clone(),
+        target: r.target.clone(),
+        message: r.message.clone(),
+        fields,
+    })
+}
+
+/// The text is not a log record.
+@derive(Copy, Eq, Show)
+pub struct BadRecord {}
+
+pub fn Record.from_json(text: str) -> Record fails { BadRecord } {
+    let .Ok(wire) = try std.json.decode<Wire>(text) else { fail BadRecord {} }
+    let .Ok(at) = try std.time.parse_rfc3339(wire.at) else { fail BadRecord {} }
+    let .Some(level) = parse_level(wire.level) else { fail BadRecord {} }
+    if level.as_str() != wire.level { fail BadRecord {} }
+    let fields: Vec<(str, str)> = []
+    for pair in wire.fields {
+        if pair.len() != 2 { fail BadRecord {} }
+        fields.push((pair[0].clone(), pair[1].clone()))
+    }
+    Record {
+        seq: wire.seq,
+        at,
+        level,
+        target: wire.target.clone(),
+        message: wire.message.clone(),
+        fields,
+    }
+}
+
+priv fn padded(value: u64, width: u64) -> str {
+    let text = "$value"
+    while text.len() < width { text = "0$text" }
+    text
+}
+
+/// With no fraction, or 3, 6 or 9 digits of one, as the Rust app writes it.
+priv fn rfc3339(t: std.time.Timestamp) -> str {
+    let at = std.time.utc(t)
+    let whole = std.time.format_civil(at, "%Y-%m-%dT%H:%M:%S")
+    let nanos = at.time.nano.to_u64()
+    let fraction = if nanos == 0 {
+        ""
+    } else if nanos % 1_000_000 == 0 {
+        ".${padded(nanos / 1_000_000, 3)}"
+    } else if nanos % 1_000 == 0 {
+        ".${padded(nanos / 1_000, 6)}"
+    } else {
+        ".${padded(nanos, 9)}"
+    }
+    "$whole${fraction}Z"
+}
+
+/// `logs` in the app's data directory, beside the state file: the default log
+/// directory.
+pub fn default_directory() -> Option<str> needs { product.Naming, std.sys.Env } {
+    core.state.sibling("logs")
+}

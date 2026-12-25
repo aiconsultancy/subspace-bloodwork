@@ -1,0 +1,279 @@
+namespace core.run_day_log
+
+priv const LIVE: str = "/log/app.log"
+
+priv fn set_day(day: str) needs { std.sys.Clock.TestControl } fails { std.Malformed } {
+    std.sys.Clock.Test.reset()
+    let noon = std.time.days_from_civil(std.time.parse_date(day)?) * 86_400 + 43_200
+    std.sys.Clock.Test.advance(std.time.seconds(noon))
+}
+
+/// The log folder exists and the clock is at 2026-01-01.
+priv fn fixture() needs { std.sys.Fs, std.sys.Clock.TestControl } fails { std.Malformed, std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/log")?
+    set_day("2026-01-01")?
+}
+
+priv fn open(bytes: u64, days: u64) -> Writer
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, std.sys.IoError } {
+    Writer.open(LIVE, Limits { max_bytes: bytes, max_dates: days })?
+}
+
+priv fn put(mut w: Writer, line: str)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, std.sys.IoError } {
+    w.append(line)?
+}
+
+priv fn append_fails(mut w: Writer, line: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    !w.try_append(line)
+}
+
+priv fn refused_as_line(mut w: Writer, line: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    try {
+        put(mut w, line)?
+        false
+    } catch {
+        Error.Line => true,
+        Error.Setup | Error.Directory | Error.NotRegular { .. } | Error.Marker => false,
+        Error.Unbounded | Error.TooLarge | Error.LockChanged => false,
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn dated(day: str) -> str { "$LIVE.$day" }
+
+priv fn days() -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    dates(LIVE)?.map({ d => d.date.clone() })
+}
+
+priv fn text(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(path)?
+}
+
+priv fn there(path: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.lstat(path)) is .Ok
+}
+
+test "sparse run dates survive restarts and the sixth evicts only the oldest" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        fixture()?
+        for day in ["2026-01-01", "2026-02-08", "2026-04-03", "2026-07-12", "2026-09-10"] {
+            set_day(day)?
+            let w = open(100, 5)?
+            put(mut w, "{\"run\":1}\n")?
+        }
+        assert days()?.len() == 5
+        assert there(dated("2026-01-01"))
+        set_day("2026-11-09")?
+        let w = open(100, 5)?
+        put(mut w, "{\"run\":2}\n")?
+        let want: Vec<str> = ["2026-02-08", "2026-04-03", "2026-07-12", "2026-09-10", "2026-11-09"]
+        assert days()? == want
+        assert text(LIVE)? == "{\"run\":2}\n"
+    }
+}
+
+test "opening creates no run day and same day reopen appends" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        fixture()?
+        let writer = open(100, 5)?
+        assert days()?.is_empty()
+        assert writer.live_path() == LIVE
+        put(mut writer, "{\"run\":1}\n")?
+        let again = open(100, 5)?
+        put(mut again, "{\"run\":2}\n")?
+        assert text(dated("2026-01-01"))? == "{\"run\":1}\n{\"run\":2}\n"
+        let want: Vec<str> = ["2026-01-01"]
+        assert days()? == want
+    }
+}
+
+test "first write after midnight selects a date and advances generation" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        fixture()?
+        let writer = open(100, 5)?
+        put(mut writer, "{\"old\":1}\n")?
+        let before = generation(LIVE)?
+        set_day("2026-01-07")?
+        put(mut writer, "{\"new\":2}\n")?
+        assert text(dated("2026-01-01"))? == "{\"old\":1}\n"
+        assert text(LIVE)? == "{\"new\":2}\n"
+        assert generation(LIVE)? != before
+        let want: Vec<str> = ["2026-01-01", "2026-01-07"]
+        assert days()? == want
+    }
+}
+
+test "rollover discards the previous chunk and rejects oversized input first" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        fixture()?
+        let writer = open(20, 1)?
+        put(mut writer, "{\"old\":1}\n")?
+        put(mut writer, "{\"fit\":2}\n")?
+        let before = generation(LIVE)?
+        put(mut writer, "{\"new\":3}\n")?
+        assert text(LIVE)? == "{\"new\":3}\n"
+        assert text(dated("2026-01-01"))? == "{\"new\":3}\n"
+        assert generation(LIVE)? != before
+        let before_rejection = generation(LIVE)?
+        set_day("2026-02-01")?
+        assert refused_as_line(mut writer, "{\"oversized\":\"test-only\"}\n")
+        let want: Vec<str> = ["2026-01-01"]
+        assert days()? == want
+        assert generation(LIVE)? == before_rejection
+        assert text(LIVE)? == "{\"new\":3}\n"
+    }
+}
+
+test "an active date is protected when the clock moves backwards" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        fixture()?
+        let writer = open(100, 2)?
+        for day in ["2026-05-01", "2026-06-01", "2026-01-01"] {
+            set_day(day)?
+            put(mut writer, "{}\n")?
+        }
+        let want: Vec<str> = ["2026-01-01", "2026-06-01"]
+        assert days()? == want
+        put(mut writer, "{\"active\":true}\n")?
+        assert text(dated("2026-01-01"))? == "{}\n{\"active\":true}\n"
+    }
+}
+
+test "clear removes history and an existing writer resumes at visible paths" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        fixture()?
+        let writer = open(100, 5)?
+        put(mut writer, "{\"old\":1}\n")?
+        set_day("2026-01-02")?
+        put(mut writer, "{\"old\":2}\n")?
+        let before = generation(LIVE)?
+        clear(LIVE)?
+        assert days()?.is_empty()
+        assert std.sys.Fs.stat(LIVE)?.len == 0
+        assert generation(LIVE)? != before
+        put(mut writer, "{\"new\":3}\n")?
+        assert text(LIVE)? == "{\"new\":3}\n"
+        assert text(dated("2026-01-02"))? == "{\"new\":3}\n"
+        let want: Vec<str> = ["2026-01-02"]
+        assert days()? == want
+    }
+}
+
+test "foreign names invalid dates and directories are not managed" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        fixture()?
+        let writer = open(100, 1)?
+        for name in ["app.log.2026-02-30", "app.log.2026-1-01", "other.log.2020-01-01", "app.log.01", "app.log.6"] {
+            std.sys.write_text("/log/$name", "foreign")?
+        }
+        std.sys.Fs.create_dir(dated("2025-01-01"))?
+        put(mut writer, "{}\n")?
+        clear(LIVE)?
+        assert text("/log/app.log.6")? == "foreign"
+        assert text("/log/app.log.2026-02-30")? == "foreign"
+        assert std.sys.Fs.stat(dated("2025-01-01"))?.kind is .Dir
+        assert std.sys.Fs.list("/log")?.len() == 9
+    }
+}
+
+test "an unwritable marker blocks resets without unbounded appends" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        fixture()?
+        let writer = open(20, 5)?
+        put(mut writer, "{}\n")?
+        let marker = "$LIVE.run-day-v1"
+        std.sys.Fs.remove(marker)?
+        std.sys.Fs.create_dir(marker)?
+        set_day("2026-01-02")?
+        for _ in 0..10 {
+            assert append_fails(mut writer, "{\"new\":1}\n")
+        }
+        assert text(LIVE)? == "{}\n"
+        assert !there(dated("2026-01-02"))
+        assert std.sys.Fs.stat(marker)?.kind is .Dir
+        std.sys.Fs.remove(marker)?
+        put(mut writer, "{\"new\":1}\n")?
+        assert text(LIVE)? == "{\"new\":1}\n"
+    }
+}
+
+test "malformed or empty records do not create dates or change generation" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        fixture()?
+        let writer = open(100, 5)?
+        let before = generation(LIVE)?
+        for line in ["", "{}", "{}\n{}\n"] {
+            assert refused_as_line(mut writer, line)
+        }
+        assert days()?.is_empty()
+        assert generation(LIVE)? == before
+    }
+}
+
+test "owned symlinks are neither followed nor deleted" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        fixture()?
+        let writer = open(100, 1)?
+        std.sys.write_text("/log/foreign", "untouched")?
+        std.sys.Fs.symlink("/log/foreign", dated("2025-01-01"))?
+        std.sys.Fs.symlink("/log/foreign", dated("2026-01-01"))?
+        assert append_fails(mut writer, "{}\n")
+        clear(LIVE)?
+        assert std.sys.Fs.lstat(dated("2025-01-01"))?.kind is .Symlink
+        assert text("/log/foreign")? == "untouched"
+    }
+}
+
+// Permissions and inode identity exist on a real disk only.
+
+priv fn mode_of(path: str) -> u32 needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.stat(path)?.mode.to_u32() & 0o777
+}
+
+priv fn chmod(path: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, mode)?
+}
+
+test "failed pruning blocks new allocation without growing live" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Test, std.sys.Random.Live } {
+            let dir = std.test.TempDir.new()?
+            defer std.test.TempDir.close_quiet(move dir)
+            let parent = dir.path()
+            let live = dir.join("app.log")?
+            set_day("2026-01-01")?
+            let writer = Writer.open(live, Limits { max_bytes: 100, max_dates: 1 })?
+            put(mut writer, "{}\n")?
+            chmod(parent, 0o500)?
+            set_day("2026-01-02")?
+            let failed = append_fails(mut writer, "{\"new\":1}\n")
+            chmod(parent, 0o700)?
+            assert failed
+            let want: Vec<str> = ["2026-01-01"]
+            assert dates(live)?.map({ d => d.date.clone() }) == want
+            assert text(live)? == "{}\n"
+        }
+    }
+}
+
+test "created and reopened files are owner only and live inode is stable" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Test, std.sys.Random.Live } {
+            let dir = std.test.TempDir.new()?
+            defer std.test.TempDir.close_quiet(move dir)
+            let live = dir.join("app.log")?
+            set_day("2026-01-01")?
+            let writer = Writer.open(live, Limits { max_bytes: 10, max_dates: 5 })?
+            let inode = std.sys.Fs.stat(live)?.inode
+            put(mut writer, "{}\n")?
+            put(mut writer, "{\"x\":1}\n")?
+            assert std.sys.Fs.stat(live)?.inode == inode
+            for name in ["app.log", "app.log.2026-01-01", "app.log.run-day-v1"] {
+                assert mode_of(dir.join(name)?)? == 0o600
+            }
+        }
+    }
+}

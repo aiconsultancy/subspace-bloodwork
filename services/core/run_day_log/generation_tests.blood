@@ -1,0 +1,53 @@
+namespace core.run_day_log
+
+test "reset publishes a different token after a reader observes old and partial bytes" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        fixture()?
+        let writer = open(100, 5)?
+        put(mut writer, "{\"old\":1}\n")?
+        let before = generation(LIVE)?
+        let during: Option<str> = .None
+        let after = reset(LIVE, { =>
+            during = generation(LIVE)?
+            assert during != before
+            assert text(LIVE)? == "{\"old\":1}\n"
+            truncate(LIVE)?
+            replace(LIVE, "{\"new\":")?
+            assert generation(LIVE)? == during
+            assert text(LIVE)? == "{\"new\":"
+            replace(LIVE, "{\"new\":2}\n")?
+        })?
+        assert Option<str>.Some(after.clone()) != during
+        assert generation(LIVE)? == .Some(after)
+        assert text(LIVE)? == "{\"new\":2}\n"
+    }
+}
+
+test "failed post reset publication does not allow a writer to append" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        fixture()?
+        let writer = open(100, 5)?
+        put(mut writer, "{\"old\":1}\n")?
+        let marker = "$LIVE.run-day-v1"
+        let refused = try {
+            let _ = reset(LIVE, { =>
+                truncate(LIVE)?
+                std.sys.Fs.remove(marker)?
+                std.sys.Fs.create_dir(marker)?
+            })?
+            false
+        } catch {
+            Error.NotRegular { .. } => true,
+            Error.Line | Error.Setup | Error.Directory | Error.Marker => false,
+            Error.Unbounded | Error.TooLarge | Error.LockChanged => false,
+            std.sys.IoError { .. } => false,
+        }
+        assert refused
+        assert append_fails(mut writer, "{\"new\":2}\n")
+        assert std.sys.Fs.stat(LIVE)?.len == 0
+        assert text(dated("2026-01-01"))? == "{\"old\":1}\n"
+        std.sys.Fs.remove(marker)?
+        put(mut writer, "{\"new\":2}\n")?
+        assert text(LIVE)? == "{\"old\":1}\n{\"new\":2}\n"
+    }
+}

@@ -204,7 +204,7 @@
       "package": "core",
       "rust_lines": 21779,
       "rust_tests": 392,
-      "ported_tests": 205,
+      "ported_tests": 244,
       "status": "partial",
       "note": "Module by module. services/core/README.md lists the ported modules."
     },

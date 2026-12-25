@@ -1,0 +1,134 @@
+/// Locks between threads exist on a real disk only.
+namespace core.run_day_log
+
+/// 2026-01-01, without state so that other threads may read it.
+priv layer NewYear: std.sys.Clock {
+    fn now() -> u64 { 0 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 1_767_268_800_000_000_000 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) {}
+}
+
+priv struct Job {
+    writer: Writer
+    worker: u64
+    records: u64
+}
+
+priv fn run_job(move job: Job) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let writer = job.writer.clone()
+    for record in 0..job.records {
+        if append_fails(mut writer, "{\"worker\":${job.worker},\"record\":$record}\n") { return false }
+    }
+    true
+}
+
+priv fn job(live: str, worker: u64, records: u64) -> Job
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, std.sys.IoError } {
+    Job { writer: Writer.open(live, Limits { max_bytes: 64, max_dates: 5 })?, worker, records }
+}
+
+priv fn spawn(move work: Job) -> Option<std.sys.Thread<bool>>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Threads } {
+    match std.sys.Thread.spawn(move work, { move owned => run_job(move owned) }) {
+        .Ok(thread) => .Some(move thread),
+        .Err(_) => .None,
+    }
+}
+
+/// Whether both threads started and appended all their records.
+priv fn run_both(move one: Job, move two: Job) -> bool
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Threads } {
+    match spawn(move one) {
+        .None => false,
+        .Some(first) => match spawn(move two) {
+            .None => {
+                let _ = std.sys.Thread.join(move first)
+                false
+            },
+            .Some(second) => {
+                let first_ok = std.sys.Thread.join(move first)
+                let second_ok = std.sys.Thread.join(move second)
+                first_ok && second_ok
+            },
+        },
+    }
+}
+
+@derive(Copy)
+priv struct Blocked {
+    waited: bool
+    untouched: bool
+    appended: bool
+}
+
+/// What a writer did while `held` kept the lock, and after it was released.
+priv fn append_under_lock(move held: std.os.Fd, move work: Job, live: str) -> Blocked
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Threads } {
+    match spawn(move work) {
+        .None => {
+            std.sys.Fs.close_quiet(move held)
+            Blocked { waited: false, untouched: false, appended: false }
+        },
+        .Some(thread) => {
+            // Gives the writer time to reach the lock; nothing signals that it has.
+            let never = std.sync.WaitFlag.new()
+            let _ = never.wait_timeout(100_000_000)
+            std.sync.WaitFlag.close(move never)
+            let waited = !thread.is_finished()
+            let untouched = if (try std.sys.Fs.stat(live)) is .Ok(stat) { stat.len == 0 } else { false }
+            std.sys.Fs.close_quiet(move held)
+            let appended = std.sys.Thread.join(move thread)
+            Blocked { waited, untouched, appended }
+        },
+    }
+}
+
+test "separately opened writers serialize rollover and keep the same live chunk" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        provide { NewYear, std.sys.Random.Live } {
+            let dir = std.test.TempDir.new()?
+            defer std.test.TempDir.close_quiet(move dir)
+            let live = dir.join("app.log")?
+            let one = job(live, 0, 100)?
+            let two = job(live, 1, 100)?
+            assert run_both(move one, move two)
+            let held = text(live)?
+            assert held == text("$live.2026-01-01")?
+            assert held.len() <= 64
+            assert !held.is_empty()
+            for line in held.lines() {
+                assert std.json.decode<std.json.Value>(line)? is .Object { .. }
+            }
+        }
+    }
+}
+
+test "a separate handle cannot append while an os lock is held" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        provide { NewYear, std.sys.Random.Live } {
+            let dir = std.test.TempDir.new()?
+            defer std.test.TempDir.close_quiet(move dir)
+            let live = dir.join("app.log")?
+            let work = job(live, 0, 1)?
+            let held = lock(live)?
+            assert second_lock_refused(live)
+            let blocked = append_under_lock(move held, move work, live)
+            assert blocked.appended
+            assert blocked.waited
+            assert blocked.untouched
+            assert text(live)? == "{\"worker\":0,\"record\":0}\n"
+        }
+    }
+}
+
+priv fn second_lock_refused(live: str) -> bool needs { std.sys.Fs } {
+    try {
+        let separate = open_private("$live.run-day-v1.lock")?
+        defer std.sys.Fs.close_quiet(move separate)
+        (try std.sys.Fs.lock(separate, .ExclusiveNonBlocking)) is .Err(_)
+    } catch {
+        Error.Line | Error.Setup | Error.Directory | Error.NotRegular { .. } | Error.Marker
+            | Error.Unbounded | Error.TooLarge | Error.LockChanged | std.sys.IoError { .. } => false,
+    }
+}

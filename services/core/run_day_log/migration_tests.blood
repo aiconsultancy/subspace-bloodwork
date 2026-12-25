@@ -1,0 +1,94 @@
+namespace core.run_day_log
+
+priv fn legacy(path: str, time: str, body: str)
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.write_text(path, body)?
+    std.sys.Fs.set_times(path, .Omit, .At(std.time.parse_rfc3339(time)?))?
+}
+
+test "legacy numbered and live logs migrate once by modification date" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        fixture()?
+        legacy("$LIVE.1", "2026-01-01T12:00:00Z", "{}\n{\"old\":1}\nnot-json\n{\"partial\":")?
+        legacy(LIVE, "2026-02-01T12:00:00Z", "{\"live\":1}\n")?
+        let writer = open(20, 5)?
+        assert text(dated("2026-01-01"))? == "{}\n{\"old\":1}\n"
+        assert text(dated("2026-02-01"))? == "{\"live\":1}\n"
+        assert !there("$LIVE.1")
+        set_day("2026-03-01")?
+        put(mut writer, "{}\n")?
+        legacy("$LIVE.1", "2026-04-01T12:00:00Z", "{\"later\":1}\n")?
+        let _ = open(20, 5)?
+        assert !there(dated("2026-04-01"))
+        assert there("$LIVE.1")
+    }
+}
+
+test "migration selects five dates before import and bounds legacy chunks" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        fixture()?
+        for (index, time) in [
+            (5u64, "2026-01-01T12:00:00Z"),
+            (4u64, "2026-02-01T12:00:00Z"),
+            (3u64, "2026-03-01T12:00:00Z"),
+            (2u64, "2026-04-01T12:00:00Z"),
+            (1u64, "2026-05-01T12:00:00Z"),
+        ] {
+            legacy("$LIVE.$index", time, "{}\n{}\n{}\n{}\n{\"oversized\":\"test-only\"}\n{\"z\":1}\n")?
+        }
+        legacy(LIVE, "2026-06-01T12:00:00Z", "{}\n")?
+        let _ = open(10, 5)?
+        let want: Vec<str> = ["2026-02-01", "2026-03-01", "2026-04-01", "2026-05-01", "2026-06-01"]
+        assert days()? == want
+        assert text(dated("2026-05-01"))? == "{\"z\":1}\n"
+        let total: u64 = std.sys.Fs.stat(LIVE)?.len
+        for d in dates(LIVE)? { total += std.sys.Fs.stat(d.path)?.len }
+        assert total <= 60
+        assert !there("$LIVE.5")
+    }
+}
+
+test "missing markers retry without duplicating existing canonical records" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        fixture()?
+        let source = "$LIVE.1"
+        legacy(source, "2026-01-01T12:00:00Z", "{\"imported\":1}\n")?
+        let _ = open(100, 5)?
+        assert text(dated("2026-01-01"))? == "{\"imported\":1}\n"
+        std.sys.Fs.remove("$LIVE.run-day-v1")?
+        legacy(source, "2026-01-01T12:00:00Z", "{\"imported\":1}\n")?
+        let _ = open(100, 5)?
+        assert text(dated("2026-01-01"))? == "{\"imported\":1}\n"
+        // Unimported duplicate legacy data stays separate.
+        assert there(source)
+    }
+}
+
+test "corrupt regular metadata is repaired without remigrating legacy" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        fixture()?
+        let writer = open(100, 5)?
+        put(mut writer, "{}\n")?
+        std.sys.write_text("$LIVE.run-day-v1", "partial marker")?
+        let source = "$LIVE.1"
+        legacy(source, "2026-02-01T12:00:00Z", "{\"legacy\":1}\n")?
+        assert marker_state(LIVE) is .Unreadable
+        let _ = open(100, 5)?
+        assert generation(LIVE)?.is_some()
+        assert !there(dated("2026-02-01"))
+        assert there(source)
+    }
+}
+
+test "legacy sources without complete records do not evict real run dates" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        fixture()?
+        std.sys.write_text(dated("2026-01-01"), "{\"old\":1}\n")?
+        std.sys.write_text(dated("2026-02-01"), "{\"old\":2}\n")?
+        legacy("$LIVE.1", "2026-03-01T12:00:00Z", "not-json\n{\"partial\":")?
+        let _ = open(100, 2)?
+        let want: Vec<str> = ["2026-01-01", "2026-02-01"]
+        assert days()? == want
+        assert there("$LIVE.1")
+    }
+}

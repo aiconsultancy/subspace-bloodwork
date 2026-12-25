@@ -1,0 +1,64 @@
+/// The migration version and the opaque token of the live chunk.
+namespace core.run_day_log
+
+priv const VERSION: str = "run-day-v1\n"
+priv const MAX_MARKER_BYTES: u64 = 129
+priv const TOKEN_HEX_LEN: u64 = 32
+
+priv fn marker_path(live: str) -> str { "$live.run-day-v1" }
+
+/// The token of the live chunk, or `.None` before a marker exists. A reader
+/// treats a new token as a reset even when the live file has grown again.
+pub fn generation(live: str) -> Option<str> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let path = marker_path(live)
+    if regular(path)?.is_none() { return .None }
+    let bytes = try {
+        read_chunk(path, MAX_MARKER_BYTES)?
+    } catch {
+        Error.TooLarge => fail Error.Marker,
+        e => fail e,
+    }
+    .Some(parse_generation(bytes)?)
+}
+
+priv fn parse_generation(bytes: [u8]) -> str fails { Error } {
+    let text = try { std.text.from_utf8_slice(bytes)? } catch { std.Malformed { .. } => fail Error.Marker }
+    let rest = text.strip_prefix(VERSION) ?? ""
+    let token = rest.strip_suffix("\n") ?? ""
+    let raw: [u8] = token
+    if token.len() != TOKEN_HEX_LEN || !raw.all({ c => std.text.is_ascii_hexdigit(c) }) { fail Error.Marker }
+    token.clone()
+}
+
+/// Changes the live contents between two new tokens, so a reader that took the
+/// first one together with old or partial contents sees another one afterwards.
+priv fn reset(live: str, contents: () -> () from { contents } fails E) -> str
+    needs { std.sys.Fs, std.sys.Random } fails { Error, std.sys.IoError, E } {
+    let _ = advance(live)?
+    contents()?
+    advance(live)?
+}
+
+/// Publishes a new token by atomic replace.
+priv fn advance(live: str) -> str needs { std.sys.Fs, std.sys.Random } fails { Error, std.sys.IoError } {
+    let path = marker_path(live)
+    let _ = regular(path)?
+    let random = try {
+        std.sys.Random.bytes(16)?
+    } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, path)
+    }
+    let token = ""
+    for byte in random { token.push_hex_u64(byte.to_u64(), 2) }
+    let staged = std.sys.AtomicFile.create(path, core.private_file.MODE)?
+    try {
+        staged.write_all("$VERSION$token\n")?
+    } catch {
+        std.sys.IoError { kind, path: at } => {
+            staged.abort()
+            fail std.sys.io(kind, at)
+        }
+    }
+    staged.commit()?
+    token
+}

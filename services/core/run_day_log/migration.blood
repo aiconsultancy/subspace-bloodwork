@@ -1,0 +1,224 @@
+/// One best-effort import of the complete JSON records in logs under the names of
+/// the size-rotating logger: the live file and `<live>.1` to `<live>.5`.
+namespace core.run_day_log
+
+priv const LEGACY_ARCHIVES: u64 = 5
+priv const READ_STEP: u64 = 65_536
+
+priv struct Source {
+    path: str
+    date: str
+    modified: i64
+}
+
+priv struct Prepared {
+    date: str
+    sources: Vec<Source>
+    chunk: std.bytes.Bytes
+}
+
+@derive(Copy)
+priv enum MarkerState {
+    Missing
+    Readable
+    Unreadable
+}
+
+priv fn import_once(live: str, limits: Limits)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    match marker_state(live) {
+        .Readable => return,
+        .Missing => { let _ = imported(live, limits) },
+        .Unreadable => {},
+    }
+    // Repairs a corrupt marker; fails again, harmlessly, where it cannot be reached.
+    let _ = advanced(live)
+}
+
+priv fn marker_state(live: str) -> MarkerState needs { std.sys.Fs } {
+    try {
+        if generation(live)?.is_some() { .Readable } else { .Missing }
+    } catch {
+        Error.Line | Error.Setup | Error.Directory | Error.NotRegular { .. } | Error.Marker
+            | Error.Unbounded | Error.TooLarge | Error.LockChanged | std.sys.IoError { .. } => .Unreadable,
+    }
+}
+
+priv fn imported(live: str, limits: Limits) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    try {
+        import_days(live, limits)?
+        true
+    } catch {
+        Error.Line | Error.Setup | Error.Directory | Error.NotRegular { .. } | Error.Marker
+            | Error.Unbounded | Error.TooLarge | Error.LockChanged | std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn advanced(live: str) -> bool needs { std.sys.Fs, std.sys.Random } {
+    try {
+        let _ = advance(live)?
+        true
+    } catch {
+        Error.Line | Error.Setup | Error.Directory | Error.NotRegular { .. } | Error.Marker
+            | Error.Unbounded | Error.TooLarge | Error.LockChanged | std.sys.IoError { .. } => false,
+    }
+}
+
+/// Oldest modification first; of equal times the higher number first.
+priv fn legacy_sources(live: str) -> Vec<Source> needs { std.sys.Fs, std.sys.Clock } {
+    let found: Vec<Source> = []
+    for i in 0..=LEGACY_ARCHIVES {
+        let index = LEGACY_ARCHIVES - i
+        let suffix = if index == 0 { "" } else { ".$index" }
+        if source_at("$live$suffix") is .Some(source) { found.push(source.clone()) }
+    }
+    found.sort_by({ a, b => std.Ord.cmp(a.modified, b.modified) })
+    found
+}
+
+/// `.None` for a missing, empty or unusable file.
+priv fn source_at(path: str) -> Option<Source> needs { std.sys.Fs, std.sys.Clock } {
+    try {
+        let .Some(stat) = regular(path)? else { return .None }
+        if stat.len == 0 { return .None }
+        let date = std.time.format_date(std.time.local(stat.modified)?.date)
+        .Some(Source { path: path.clone(), date, modified: stat.modified.ns })
+    } catch {
+        Error.Line | Error.Setup | Error.Directory | Error.NotRegular { .. } | Error.Marker
+            | Error.Unbounded | Error.TooLarge | Error.LockChanged | std.sys.IoError { .. } => .None,
+    }
+}
+
+/// The merged records of one day; `.None` when a source cannot be read or holds
+/// no complete record.
+priv fn prepare_day(date: str, all: Vec<Source>, limit: u64) -> Option<Prepared> needs { std.sys.Fs } {
+    let chunk = std.bytes.Bytes.new()
+    let sources: Vec<Source> = []
+    for source in all {
+        if source.date != date { continue }
+        let .Some(records) = readable_records(source.path, limit) else { return .None }
+        let bytes = records.view_of()
+        loop (from: u64 = 0, at: u64 = 0) {
+            if at == bytes.len() { break }
+            if bytes[at] != '\n' { continue(from, at + 1) }
+            if chunk.len() + (at + 1 - from) > limit { chunk.clear() }
+            chunk.push_bytes(bytes[from..at + 1])
+            continue(at + 1, at + 1)
+        }
+        sources.push(source.clone())
+    }
+    if chunk.is_empty() { return .None }
+    .Some(Prepared { date: date.clone(), sources, chunk })
+}
+
+priv fn readable_records(path: str, limit: u64) -> Option<std.bytes.Bytes> needs { std.sys.Fs } {
+    try {
+        .Some(bounded_records(path, limit)?)
+    } catch {
+        Error.Line | Error.Setup | Error.Directory | Error.NotRegular { .. } | Error.Marker
+            | Error.Unbounded | Error.TooLarge | Error.LockChanged | std.sys.IoError { .. } => .None,
+    }
+}
+
+priv fn distinct(move days: Vec<str>) -> Vec<str> {
+    days.sort()
+    let out: Vec<str> = []
+    for day in days {
+        if out.is_empty() || out[out.len() - 1] != day { out.push(day.clone()) }
+    }
+    out
+}
+
+/// Chooses the newest days among the old and the existing ones before it imports.
+priv fn import_days(live: str, limits: Limits)
+    needs { std.sys.Fs, std.sys.Clock } fails { Error, std.sys.IoError } {
+    let sources = legacy_sources(live)
+    let prepared: Vec<Prepared> = []
+    for day in distinct(sources.map({ s => s.date.clone() })) {
+        if prepare_day(day, sources, limits.max_bytes) is .Some(ready) { prepared.push(ready.clone()) }
+    }
+    let existing = dates(live)?
+    let all = prepared.map({ g => g.date.clone() })
+    for d in existing { all.push(d.date.clone()) }
+    let ordered = distinct(move all)
+    if ordered.is_empty() { return }
+    let oldest = ordered[ordered.len().saturating_sub(limits.max_dates)].clone()
+    for d in existing {
+        if d.date < oldest { remove(d.path)? }
+    }
+    for group in prepared {
+        if group.date < oldest {
+            remove_archives(live, group.sources)
+        } else if !existing.any({ d => d.date == group.date }) {
+            let _ = imported_day(live, group)
+        }
+    }
+}
+
+priv fn imported_day(live: str, group: Prepared) -> bool needs { std.sys.Fs } {
+    try {
+        replace(dated_path(live, group.date), group.chunk.view_of())?
+        remove_archives(live, group.sources)
+        true
+    } catch {
+        Error.Line | Error.Setup | Error.Directory | Error.NotRegular { .. } | Error.Marker
+            | Error.Unbounded | Error.TooLarge | Error.LockChanged | std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn remove_archives(live: str, sources: Vec<Source>) needs { std.sys.Fs } {
+    for source in sources {
+        if source.path != live {
+            let _ = removed(source.path)
+        }
+    }
+}
+
+priv fn removed(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        remove(path)?
+        true
+    } catch {
+        Error.Line | Error.Setup | Error.Directory | Error.NotRegular { .. } | Error.Marker
+            | Error.Unbounded | Error.TooLarge | Error.LockChanged | std.sys.IoError { .. } => false,
+    }
+}
+
+/// The lines of `path` that are complete JSON objects, the newest that fit in
+/// `limit`. A longer line is skipped without being held in memory.
+priv fn bounded_records(path: str, limit: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let _ = regular(path)?
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let chunk = std.bytes.Bytes.new()
+    let line: Vec<u8> = []
+    let long = false
+    let block = std.bytes.Bytes.new()
+    loop (at: u64 = 0) {
+        block.clear()
+        let got = std.sys.Fs.read_at(fd, at, READ_STEP, mut block)?
+        if got == 0 { break }
+        for b in block.view_of() {
+            if !long { line.push(b) }
+            if line.len() > limit {
+                long = true
+                line.clear()
+            }
+            if b != '\n' { continue }
+            if !long && is_object(line) {
+                if chunk.len() + line.len() > limit { chunk.clear() }
+                chunk.push_bytes(line)
+            }
+            line.clear()
+            long = false
+        }
+        continue(at + got)
+    }
+    chunk
+}
+
+priv fn is_object(line: [u8]) -> bool {
+    let .Ok(text) = try std.text.from_utf8_slice(line) else { return false }
+    let .Ok(value) = try std.json.decode<std.json.Value>(text) else { return false }
+    value is .Object { .. }
+}
