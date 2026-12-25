@@ -4,8 +4,14 @@
 /// usable while an agent writes.
 namespace chat
 
+/// The most streamed text that the panel gets in one turn. A fast agent can have megabytes ready, and the window
+/// must draw and take keys between them.
+priv const TURN_TEXT: u64 = 65_536
+
 priv struct Slot {
     handle: Option<agent.Handle>
+    /// Events that the engine gave and the panel did not get yet.
+    waiting: Vec<agent.Event>
     /// The window closed. An engine that starts now ends at once.
     closed: bool
 }
@@ -28,7 +34,7 @@ priv bundle EngineHost = {
 @inline
 pub fn with_line<R>(setup: agent.AcpSetup, body: |Line| -> R) -> R needs { EngineHost, std.sys.Unix } fails { std.sys.IoError } {
     let bell = agent.Bell.open()?
-    let line = Line { starts: std.sync.Channel.new<()>(1), slot: std.sync.Mutex.new(Slot { handle: .None, closed: false }), bell: move bell }
+    let line = Line { starts: std.sync.Channel.new<()>(1), slot: std.sync.Mutex.new(Slot { handle: .None, waiting: [], closed: false }), bell: move bell }
     let result = scope {
         let engine = fork { line.keep_engine(setup) }
         let result = body(line)
@@ -96,7 +102,10 @@ pub fn Line.attend<M>(line: Line, mut p: Panel, scene: ui.Scene<M>) -> Vec<Msg> 
         match request {
             .Connect => {
                 // The one that stopped must not say again that it stopped.
-                close_handle(move line.slot.with { mut s => std.mem.replace<Option<agent.Handle>>(mut s.handle, .None) })
+                close_handle(move line.slot.with { mut s =>
+                    s.waiting = []
+                    std.mem.replace<Option<agent.Handle>>(mut s.handle, .None)
+                })
                 let _ = line.starts.try_send(())
             }
             .Send { command } => out.push(.Delivered { command: command.clone(), error: line.send(command) })
@@ -105,14 +114,37 @@ pub fn Line.attend<M>(line: Line, mut p: Panel, scene: ui.Scene<M>) -> Vec<Msg> 
     // First quiet, then look: what comes later rings again.
     line.bell.hush()
     let (events, stopped) = line.slot.with { mut s =>
-        match s.handle {
-            .Some(h) => (h.take_events(), h.is_stopped())
-            .None => (Vec.new<agent.Event>(), false)
+        let has_stopped = match s.handle {
+            .Some(h) => {
+                if s.waiting.is_empty() { s.waiting = h.take_events() }
+                h.is_stopped()
+            }
+            .None => false
         }
+        let part = take_turn(mut s.waiting)
+        (move part, has_stopped && s.waiting.is_empty())
     }
     if !events.is_empty() { out.push(.Events { events: move events }) }
     if stopped && !(p.run is .Disconnected) { out.push(.Stopped) }
     out
+}
+
+/// The events for one turn, at least one when some wait. After a turn with events there is always another one, so
+/// the rest needs no ring of the bell.
+priv fn take_turn(mut waiting: Vec<agent.Event>) -> Vec<agent.Event> {
+    let now: Vec<agent.Event> = []
+    let later: Vec<agent.Event> = []
+    let size: u64 = 0
+    for event in std.mem.take(mut waiting) {
+        if size >= TURN_TEXT {
+            later.push(event.clone())
+            continue
+        }
+        if event is .Chat { event: .Delta { text, .. }, .. } { size += text.len() }
+        now.push(event.clone())
+    }
+    waiting = move later
+    now
 }
 
 /// Why the engine did not take the command.

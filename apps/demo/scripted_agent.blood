@@ -141,7 +141,7 @@ priv fn Script.turn(mut s: Script, input: std.sync.Channel<str>, text: str) need
         return
     }
     match words[0] {
-        "stream" => s.stream(input, number(words, 1, 200), number(words, 2, 0))
+        "stream" => s.stream(input, number(words, 1, 200), number(words, 2, 0), number(words, 3, 24))
         "fail" => {
             update("{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"f1\",\"title\":\"Read missing.md\",\"status\":\"in_progress\",\"rawInput\":{\"path\":\"missing.md\"}}")
             pause(300)
@@ -190,15 +190,15 @@ priv fn Script.pieces(mut s: Script, input: std.sync.Channel<str>, text: str, si
     if piece != "" { chunk("agent_message_chunk", piece) }
 }
 
-/// Streams `kib` KiB of prose, lists and code. `ms` is the pause between two pieces.
-priv fn Script.stream(mut s: Script, input: std.sync.Channel<str>, kib: u64, ms: u64) needs { std.sys.Stdio } {
+/// Streams `kib` KiB of prose, lists and code in pieces of `size` characters. `ms` is the pause between two pieces.
+priv fn Script.stream(mut s: Script, input: std.sync.Channel<str>, kib: u64, ms: u64, size: u64) needs { std.sys.Stdio } {
     let sent: u64 = 0
     let part: u64 = 0
     while sent < kib * 1024 && !s.cancelled && !s.ended {
         part += 1
         let text = "### Part $part\n\nThe reading of sample B is higher than the reading of sample A, so the run needs a second look before anybody uses the result. This paragraph has a normal length and some `code` in it.\n\n- the first point of part $part\n- the second point, which is a little longer than the first one\n\n```text\nassay T-10$part ferritin 41.7\nassay T-10$part haematocrit 0.44\n```\n\n"
         sent += text.len()
-        s.pieces(input, text, 24, ms)
+        s.pieces(input, text, size, ms)
     }
 }
 

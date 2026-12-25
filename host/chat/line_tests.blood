@@ -151,6 +151,21 @@ priv fn asked(line: Line, config: core.config.Config) -> Panel needs { std.sys.N
     p
 }
 
+test "a turn takes a limited amount of text, and loses nothing" {
+    let waiting: Vec<agent.Event> = []
+    for i in 0..10u64 { waiting.push(agent.Event.in_chat(TAB, .Delta { kind: .Assistant, text: "$i".repeat(30_000) })) }
+    waiting.push(agent.Event.in_chat(TAB, .TurnDone))
+    let all = waiting.clone()
+    let (got, turns): (Vec<agent.Event>, u64) = ([], 0)
+    while !waiting.is_empty() {
+        let part = take_turn(mut waiting)
+        assert part.len() > 0 && part.len() <= 3
+        for event in part { got.push(event.clone()) }
+        turns += 1
+    }
+    assert turns == 4 && got == all
+}
+
 test "a window that closes with an open request does not allow it, and ends the agent" {
     provide { TestHost, product.Naming.Live(.Stable), std.tasks.Tasks = std.tasks.PoolTasks } {
         let dir = std.test.TempDir.new()?

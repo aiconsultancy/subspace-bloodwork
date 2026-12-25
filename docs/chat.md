@@ -28,7 +28,7 @@ The first word of a message chooses what it does:
 | `hidden` | Asks to run a command with a line break and a mark that turns the text around |
 | `huge` | Asks with 320 KB of text, which is more than the engine takes. It can only be denied |
 | `fail` | A tool call that fails |
-| `stream KIB MS` | Streams so many KiB in pieces of 24 characters, with a pause between them |
+| `stream KIB MS SIZE` | Streams so many KiB in pieces of SIZE characters (24 if absent), with a pause between them |
 | `wait` | Works until you press Stop |
 | `ignore` | Does not react to Stop. The engine then replaces the agent |
 | `crash` | The agent ends |
