@@ -22,9 +22,9 @@ priv fn key(k: ui.KeyIn) -> ui.Input { .Key { key: k } }
 priv fn assay(id: str) -> ui.Id { dashboard.space_root("assays").child("page").child("list").child("rows").child(id).child("action") }
 priv fn detail_id() -> ui.Id { dashboard.space_root("assays").child("page").child("detail") }
 
-test "both Spaces say that they show test data" {
+test "the Spaces with invented rows say that they show test data" {
     let r = rig()?
-    for i in 0..r.app.infos.len() {
+    for i in 0..2u64 {
         assert r.app.infos[i].description.contains("Test data")
         assert r.app.spaces.facts(i).status.starts_with("Test data")
     }

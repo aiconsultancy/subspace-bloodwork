@@ -1,0 +1,181 @@
+/// Live samples: each calls the public function that a Space calls, with fixture values.
+namespace component_gallery_board
+
+/// The items with a live sample. A test checks that [[sample]] draws each one.
+pub const SAMPLED: [str; 42] = [
+    "icon_button::IconButton", "action::action_button", "action::icon_button", "action::toolbar_button"
+    "segmented::control", "tabs::tab_bar", "toggle::switch", "toggle::toggle_row", "slider::control"
+    "fields::input", "fields::heading", "anchored::select"
+    "feedback::skeleton", "feedback::text_skeleton", "feedback::empty", "feedback::error_box", "feedback::error_banner", "Toast"
+    "animated_collapsible::AnimatedCollapsible", "badge::badge", "badge::Pill", "typography::group_heading", "avatar::person"
+    "tokens::Tokens", "workspace::Navigator"
+    "gpui_kit::component::accordion::Accordion", "gpui_kit::component::alert::Alert", "gpui_kit::component::avatar::Avatar"
+    "gpui_kit::component::button::Button", "gpui_kit::component::checkbox::Checkbox", "gpui_kit::component::kbd::Kbd"
+    "gpui_kit::component::label::Label", "gpui_kit::component::progress::Progress", "gpui_kit::component::radio::Radio"
+    "gpui_kit::component::separator::Separator", "gpui_kit::component::skeleton::Skeleton", "gpui_kit::component::slider::Slider"
+    "gpui_kit::component::spinner::Spinner", "gpui_kit::component::switch::Switch", "gpui_kit::component::tag::Tag"
+    "gpui_kit::component::group_box::GroupBox", "gpui_kit::component::tab::TabBar"
+]
+
+pub fn has_sample(name: str) -> bool {
+    for i in 0..SAMPLED.len { if SAMPLED[i] == name { return true } }
+    false
+}
+
+/// A sample with the state that it shows below it.
+@inline
+priv fn state(mut v: ui.View<Msg>, caption: str, t: dashboard.Tokens, body: |mut ui.View<Msg>| -> ()) {
+    v.col(caption, ui.Box { gap: 4.0 }) { mut v =>
+        body(mut v)
+        dashboard.caption(mut v, "caption", caption, t.muted, t)
+    }
+}
+
+/// Controls side by side.
+@inline
+priv fn line_up(mut v: ui.View<Msg>, body: |mut ui.View<Msg>| -> ()) {
+    v.row("line", ui.Box { w: .Hug, align: .Center, gap: 10.0 }) { mut v => body(mut v) }
+}
+
+priv fn sample(name: str, s: Values, t: dashboard.Tokens, mut v: ui.View<Msg>) {
+    let kit = t.theme.kit()
+    match name {
+        "icon_button::IconButton" | "action::icon_button" => state(mut v, "Reload, settings and close", t) { mut v =>
+            line_up(mut v) { mut v =>
+                dashboard.icon_button(mut v, "reload", "Reload", .Reload, t.fg, t, .Nothing)
+                dashboard.icon_button(mut v, "settings", "Settings", .Sliders, t.fg, t, .Nothing)
+                dashboard.icon_button(mut v, "close", "Close", .Cross, t.muted, t, .Nothing)
+            }
+        }
+        "action::action_button" => state(mut v, "Primary, neutral and quiet", t) { mut v =>
+            line_up(mut v) { mut v =>
+                dashboard.button(mut v, "primary", "New issue", .Primary, t, .Nothing)
+                dashboard.button(mut v, "neutral", "Refresh", .Neutral, t, .Nothing)
+                dashboard.button(mut v, "quiet", "Clear", .Quiet, t, .Nothing)
+            }
+        }
+        "action::toolbar_button" => state(mut v, "Quiet", t) { mut v => dashboard.button(mut v, "quiet", "Follow", .Quiet, t, .Nothing) }
+        "segmented::control" => state(mut v, "One choice among three", t) { mut v =>
+            dashboard.choice(mut v, "choice", ["Release", "Debug", "Profile"], .Some(s.number("segment", 0.0).to_u64()), t) { i => .Number { key: "segment", value: i.to_f32() } }
+        }
+        "tabs::tab_bar" | "gpui_kit::component::tab::TabBar" => {
+            state(mut v, "Underline", t) { mut v =>
+                ui.kit.tabs(mut v, "tabs", ["Overview", "Files", "Checks"], s.number("tab", 0.0).to_u64(), .Underline, kit) { i => .Number { key: "tab", value: i.to_f32() } }
+            }
+            state(mut v, "Pill", t) { mut v =>
+                ui.kit.tabs(mut v, "tabs", ["Overview", "Files", "Checks"], s.number("tab", 0.0).to_u64(), .Pill, kit) { i => .Number { key: "tab", value: i.to_f32() } }
+            }
+        }
+        // The GPUI Kit card shows the shared switch too, as in the source: only `dashboard` builds one.
+        "toggle::switch" | "toggle::toggle_row" | "gpui_kit::component::switch::Switch" => state(mut v, "A setting, and one that the person cannot change", t) { mut v =>
+            dashboard.toggle_row(mut v, "wrap", "Wrap titles", .new(s.flag("wrap", false), false), t, .Flag { key: "wrap" })
+            dashboard.toggle_row(mut v, "locked", "Required by the product", .LockedOn, t, .Nothing)
+        }
+        "slider::control" | "gpui_kit::component::slider::Slider" => {
+            let value = s.number("slider", 40.0)
+            state(mut v, "0 to 100, in steps of 5: $value", t) { mut v =>
+                ui.kit.slider(mut v, "slider", "Fixture value", value, ui.kit.SliderSpec { max: 100.0, step: 5.0 }, kit) { x => .Number { key: "slider", value: x } }
+            }
+        }
+        "fields::input" => state(mut v, "The label shows while the field is empty", t) { mut v =>
+            dashboard.field(mut v, "field", "Search the board", s.texts.lookup("search") ?? "", t) { move text => .Text { key: "search", value: move text } }
+        }
+        "fields::heading" | "typography::group_heading" => state(mut v, "Group heading", t) { mut v => ui.kit.section_heading(mut v, "heading", "Appearance", kit) }
+        "anchored::select" => state(mut v, "Closed, with a value", t) { mut v =>
+            ui.kit.select(mut v, "select", "Choose a build", ["Release", "Debug", "Profile"], .Some(0), false, kit, .Nothing) { _ => .Nothing }
+        }
+        "feedback::skeleton" | "gpui_kit::component::skeleton::Skeleton" => state(mut v, "Loading a row", t) { mut v =>
+            ui.kit.skeleton(mut v, "skeleton", .Fixed { pt: 240.0 }, .Fixed { pt: 14.0 }, 4.0, kit)
+        }
+        "feedback::text_skeleton" => state(mut v, "Loading a description", t) { mut v => ui.kit.skeleton_lines(mut v, "lines", 3, 10.0, 6.0, kit) }
+        "feedback::empty" => state(mut v, "Nothing to show", t) { mut v => ui.kit.empty_state(mut v, "empty", "", "No runs", "This fixture has no runs.", "", kit, .None) }
+        "feedback::error_box" | "feedback::error_banner" => state(mut v, "A failure", t) { mut v =>
+            ui.kit.callout(mut v, "error", .Danger, "Could not load the fixture", "The gallery makes no request, so this text never changes.", kit)
+        }
+        "gpui_kit::component::alert::Alert" => {
+            state(mut v, "Information", t) { mut v => ui.kit.callout(mut v, "alert", .Info, "A new version is ready", "Fixture text.", kit) }
+            state(mut v, "Warning", t) { mut v => ui.kit.callout(mut v, "alert", .Warn, "The token expires soon", "Fixture text.", kit) }
+        }
+        "Toast" => state(mut v, "Information, error and an action. The shell shows them.", t) { mut v =>
+            line_up(mut v) { mut v =>
+                dashboard.button(mut v, "info", "Show a toast", .Neutral, t, .ShowInfo)
+                dashboard.button(mut v, "error", "Show an error", .Neutral, t, .ShowError)
+                dashboard.button(mut v, "action", "Show an action", .Neutral, t, .ShowAction)
+            }
+        }
+        "animated_collapsible::AnimatedCollapsible" | "gpui_kit::component::accordion::Accordion" => state(mut v, "Two sections, one open at a time", t) { mut v =>
+            let open = ui.kit.AccordionState.new(2, .Single, true)
+            if s.number("accordion", 0.0) < 2.0 { let _ = open.open(s.number("accordion", 0.0).to_u64()) }
+            for i in 0..2u64 {
+                let next: f32 = if open.is_open(i) { 2.0 } else { i.to_f32() }
+                ui.kit.accordion_section(mut v, "part-$i", if i == 0 { "Summary" } else { "Diagnostics" }, i, open, kit, .Number { key: "accordion", value: next }) { mut v =>
+                    dashboard.body_text(mut v, "text", "Fixture text in this section.", t.fg, t)
+                }
+            }
+        }
+        "badge::badge" => state(mut v, "Counts", t) { mut v =>
+            line_up(mut v) { mut v =>
+                dashboard.count(mut v, "one", "1", t.fg, t)
+                dashboard.count(mut v, "many", "99+", t.fg, t)
+            }
+        }
+        "badge::Pill" | "gpui_kit::component::tag::Tag" => state(mut v, "Tones", t) { mut v =>
+            line_up(mut v) { mut v =>
+                ui.kit.badge(mut v, "neutral", "Draft", .Neutral, kit)
+                ui.kit.badge(mut v, "ok", "Merged", .Ok, kit)
+                ui.kit.badge(mut v, "warn", "Waiting", .Warn, kit)
+                ui.kit.badge(mut v, "danger", "Failed", .Danger, kit)
+            }
+        }
+        "avatar::person" | "gpui_kit::component::avatar::Avatar" => state(mut v, "Initials", t) { mut v =>
+            line_up(mut v) { mut v =>
+                ui.kit.avatar_initials(mut v, "ada", "AE", 28.0, t.select, t.fg_strong, .Circle)
+                ui.kit.avatar_initials(mut v, "bo", "BX", 28.0, t.accent, t.on_accent, .Circle)
+            }
+        }
+        "tokens::Tokens" => state(mut v, "Surfaces, then text and service tones", t) { mut v =>
+            line_up(mut v) { mut v =>
+                let inks: Vec<ui.Color> = [t.bg, t.chrome, t.surface, t.hover, t.select, t.line, t.fg, t.fg_strong, t.muted, t.accent, t.red, t.yellow, t.green, t.blue]
+                for i in 0..inks.len() {
+                    let st = v.style(ui.Style { bg: .Some(inks[i]), radius: t.control_radius, border_w: 1.0, border: .Some(t.line) })
+                    v.rect("ink-$i", ui.Box { w: .Fixed { pt: 26.0 }, h: .Fixed { pt: 26.0 }, style: st })
+                }
+            }
+        }
+        "workspace::Navigator" => state(mut v, "Three views, one selected", t) { mut v =>
+            v.col("frame", ui.Box { w: .Fixed { pt: 208.0 }, h: .Fixed { pt: 150.0 } }) { mut v =>
+                dashboard.navigator(mut v, "Fixture", t) { mut v =>
+                    let labels: [str; 3] = ["Inbox", "Assigned", "Done"]
+                    for i in 0..3u64 {
+                        dashboard.nav_row(mut v, labels[i], labels[i], "${3 - i}", s.number("nav", 0.0) == i.to_f32(), t, .Number { key: "nav", value: i.to_f32() })
+                    }
+                }
+            }
+        }
+        "gpui_kit::component::button::Button" => state(mut v, "Primary, secondary, ghost and danger", t) { mut v =>
+            line_up(mut v) { mut v =>
+                ui.kit.button(mut v, "primary", "Save", ui.kit.ButtonStyle { kind: .Primary }, kit, .Nothing)
+                ui.kit.button(mut v, "secondary", "Cancel", ui.kit.ButtonStyle {}, kit, .Nothing)
+                ui.kit.button(mut v, "ghost", "More", ui.kit.ButtonStyle { kind: .Ghost }, kit, .Nothing)
+                ui.kit.button(mut v, "danger", "Remove", ui.kit.ButtonStyle { kind: .Danger }, kit, .Nothing)
+            }
+        }
+        "gpui_kit::component::checkbox::Checkbox" => state(mut v, "A choice that you can change", t) { mut v =>
+            ui.kit.checkbox(mut v, "check", "Include drafts", if s.flag("check", false) { .Checked } else { .Unchecked }, .Flag { key: "check" }, kit)
+        }
+        "gpui_kit::component::kbd::Kbd" => state(mut v, "A key", t) { mut v => ui.kit.kbd(mut v, "key", "Ctrl+1", kit) }
+        "gpui_kit::component::label::Label" => state(mut v, "Text", t) { mut v => dashboard.body_text(mut v, "text", "Fixture label", t.fg, t) }
+        "gpui_kit::component::progress::Progress" => state(mut v, "60 percent", t) { mut v => ui.kit.progress_bar(mut v, "bar", 0.6, 240.0, kit) }
+        "gpui_kit::component::radio::Radio" => state(mut v, "One choice among three", t) { mut v =>
+            ui.kit.radio_group(mut v, "radio", ["Small", "Medium", "Large"], s.number("radio", 1.0).to_u64(), kit) { i => .Number { key: "radio", value: i.to_f32() } }
+        }
+        "gpui_kit::component::separator::Separator" => state(mut v, "Horizontal", t) { mut v => ui.kit.divider_h(mut v, "line", kit) }
+        "gpui_kit::component::spinner::Spinner" => state(mut v, "Busy", t) { mut v => ui.kit.spinner(mut v, "spinner", 18.0, t.accent) }
+        "gpui_kit::component::group_box::GroupBox" => state(mut v, "A title over its content", t) { mut v =>
+            ui.kit.card_titled(mut v, "group", "Update", "Fixture version 1.2.3", .Default, kit) { mut v =>
+                dashboard.body_text(mut v, "text", "The app is up to date.", t.fg, t)
+            }
+        }
+        _ => {}
+    }
+}

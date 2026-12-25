@@ -1,0 +1,98 @@
+/// The gallery catalogue: sections in display order, each with its items.
+///
+/// An item name is the reference to copy into a request: a shared component relative to
+/// `subspace_dashboard`, a shell surface, or a full GPUI Kit path.
+namespace component_gallery_board
+
+/// Where a section's items come from.
+@derive(Eq, Show, Copy)
+pub enum Library {
+    /// Shared Subspace components in `board-kit/dashboard`.
+    Subspace
+    /// Surfaces the host shell composes from shared components.
+    Shell
+    /// GPUI Kit components, grouped as GPUI Kit's documentation groups them.
+    Kit
+}
+
+pub const LIBRARIES: [Library; 3] = [.Subspace, .Shell, .Kit]
+
+pub fn Library.title(l: Library) -> str {
+    match l { .Subspace => "Subspace components", .Shell => "Shell", .Kit => "GPUI Kit" }
+}
+
+/// What this port has for a source component.
+@derive(Eq, Show, Copy)
+pub enum Mapping {
+    /// `ui.kit` has a widget for it.
+    Kit
+    /// A `ui` view function or type does it.
+    Ui
+    /// `dashboard` or `shell` has the port. The note says what is missing.
+    Ported
+    /// `ui` has what the port needs. Nobody has written it.
+    ToPort
+    /// It needs something that `ui` does not have on Linux, or a crate that is not ported.
+    Blocked
+}
+
+pub const MAPPINGS: [Mapping; 5] = [.Kit, .Ui, .Ported, .ToPort, .Blocked]
+
+pub fn Mapping.title(m: Mapping) -> str {
+    match m { .Kit => "In ui.kit", .Ui => "In ui", .Ported => "Ported", .ToPort => "To port", .Blocked => "Blocked" }
+}
+
+/// One gallery card.
+pub struct Item {
+    /// The reference to copy. Unique in the gallery.
+    pub name: str
+    /// The Rust file that owns the component.
+    pub source: str
+    /// Where the source uses it.
+    pub used_in: str
+    pub mapping: Mapping
+    /// The Blood name to use or to build on. Empty when there is none.
+    pub blood: str
+    /// What is missing, or what blocks the port.
+    pub note: str
+    /// True for a GPUI Kit component.
+    pub kit: bool = false
+    /// Whether the source uses the GPUI Kit component outside its gallery.
+    pub used: bool = true
+    /// The GPUI Kit type paths, separated by spaces.
+    pub paths: str = ""
+    /// The shared component to use in place of the GPUI Kit component.
+    pub prefer: str = ""
+}
+
+/// True for a GPUI Kit component that code outside the gallery does not use.
+pub fn Item.is_unused_kit(i: Item) -> bool { i.kit && !i.used }
+
+/// One gallery section: `count` items from `start`.
+pub struct Section {
+    /// A stable identifier for the heading element and the stored choice.
+    pub id: str
+    pub title: str
+    pub library: Library
+    pub start: u64
+    pub count: u64
+}
+
+/// The position in [[ITEMS]] of the item called `name`.
+pub fn find(name: str) -> Option<u64> {
+    for i in 0..ITEMS.len { if ITEMS[i].name == name { return .Some(i) } }
+    .None
+}
+
+/// The position in [[SECTIONS]] of the section that holds item `ix`.
+pub fn section_of(ix: u64) -> u64 {
+    for i in 0..SECTIONS.len { if ix < SECTIONS[i].start + SECTIONS[i].count { return i } }
+    0
+}
+
+/// How many items have this mapping.
+pub fn mapping_count(m: Mapping) -> u64 {
+    let n: u64 = 0
+    for i in 0..ITEMS.len { if ITEMS[i].mapping == m { n += 1 } }
+    n
+}

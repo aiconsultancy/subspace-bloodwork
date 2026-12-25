@@ -129,7 +129,7 @@ test "theme text meets WCAG AA on every surface it is used on" {
 }
 
 test "every icon stays inside the canvas stroke limit" {
-    for icon in [Icon.Grid, .List, .Flask, .Swatch, .Search, .Reload, .Sliders, .Check, .Cross, .Dot] {
+    for icon in [Icon.Grid, .List, .Flask, .Swatch, .Search, .Reload, .Sliders, .Check, .Cross, .Dot, .Copy] {
         let c = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, 16.0, 16.0), 0)
         paint_icon(icon, 1.0, ui.Color.srgb(255, 255, 255, 1.0), mut c)
         assert c.len() > 0 && c.dropped() == 0

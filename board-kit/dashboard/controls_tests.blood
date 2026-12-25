@@ -77,6 +77,31 @@ test "disabled switch rejects pointer and keyboard requests" {
     assert r.scene.focused() == option("second-option")
 }
 
+priv fn draw_long(s: u64, mut v: ui.View<Ask>) {
+    let t = Tokens.new(.Serum, .Regular)
+    v.scroll("rows", ui.Box { h: .Fill }) { mut v =>
+        for i in 0..100u64 { button(mut v, "row-$i", "Row $i", .Quiet, t, .First) }
+    }
+}
+
+test "a control below the visible part scrolls into view, and a page key scrolls" {
+    let n: u64 = 0
+    let w = ui.Scene.open<Ask>(256, 300.0, 200.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(n, mut sh, ui.OutlineText {}, draw_long)
+    let row = ui.key("rows").child("row-60")
+    let .Some(before) = w.rect_of(row) else { fail std.NotFound {} }
+    assert before.y > 200.0
+    assert reveal(mut w, row)
+    let _ = w.step_with(n, mut sh, ui.OutlineText {}, draw_long)
+    let .Some(after) = w.rect_of(row) else { fail std.NotFound {} }
+    assert after.y >= 0.0 && after.y + after.h <= 200.0
+    let was = w.scroll_of(ui.key("rows"))
+    scroll_page(mut w, false)
+    assert w.scroll_of(ui.key("rows")) < was
+    assert !reveal(mut w, ui.key("rows").child("row-missing"))
+}
+
 test "only a real choice is selected" {
     assert selected_index(3, .Some(1)) == .Some(1)
     assert selected_index(3, .None) == .None

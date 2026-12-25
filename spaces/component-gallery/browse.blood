@@ -1,0 +1,87 @@
+/// What the gallery shows: the chosen section, the name filter, the mapping and the "Hide unused
+/// GPUI Kit components" choice. Pure functions, tested without a window.
+namespace component_gallery_board
+
+/// The most cards a filter shows at once; refine the filter to see others.
+pub const MAX_MATCHES: u64 = 40
+
+/// The choices that decide which cards are visible.
+@derive(Eq, Show)
+pub struct Browse {
+    pub query: str = ""
+    pub hide_unused: bool = false
+    /// Shows only the items with this mapping.
+    pub mapping: Option<Mapping> = .None
+}
+
+/// Whether `item` passes the toggle, the mapping and every word of the query.
+pub fn Browse.shows(b: Browse, item: Item) -> bool {
+    if b.hide_unused && item.is_unused_kit() { return false }
+    if b.mapping is .Some(m) && item.mapping != m { return false }
+    matches(item, b.query)
+}
+
+/// The positions of the visible items of section `ix`, in display order.
+pub fn Browse.items(b: Browse, ix: u64) -> Vec<u64> {
+    let s = SECTIONS[ix]
+    let out: Vec<u64> = []
+    for i in s.start..s.start + s.count { if b.shows(ITEMS[i]) { out.push(i) } }
+    out
+}
+
+/// The sections with a visible item, each with its visible items.
+pub struct Matches {
+    pub groups: Vec<(u64, Vec<u64>)> = []
+    /// Every match, also those past [[MAX_MATCHES]].
+    pub total: u64 = 0
+}
+
+/// At most [[MAX_MATCHES]] items in all.
+pub fn Browse.matches(b: Browse) -> Matches {
+    let out = Matches {}
+    let left = MAX_MATCHES
+    for ix in 0..SECTIONS.len {
+        let items = b.items(ix)
+        out.total += items.len()
+        items.truncate(left)
+        left -= items.len()
+        if items.len() > 0 { out.groups.push((ix, move items)) }
+    }
+    out
+}
+
+/// Case-insensitive: every word of `query` is in the item's name, source or, for a GPUI Kit
+/// component, one of its type paths. So `ButtonGroup` finds the Button card.
+pub fn matches(item: Item, query: str) -> bool {
+    let hay = std.text.lower("${item.name} ${item.source} ${item.paths}")
+    for word in std.text.lower(query).split(" ") {
+        if word != "" && !hay.contains(word) { return false }
+    }
+    true
+}
+
+/// The position of the section with `id`, else the first one.
+pub fn section(id: str) -> u64 {
+    for i in 0..SECTIONS.len { if SECTIONS[i].id == id { return i } }
+    0
+}
+
+/// How many GPUI Kit components the gallery shows and how many Subspace uses.
+pub fn kit_counts() -> (u64, u64) {
+    let total: u64 = 0
+    let used: u64 = 0
+    for i in 0..ITEMS.len {
+        if !ITEMS[i].kit { continue }
+        total += 1
+        if ITEMS[i].used { used += 1 }
+    }
+    (total, used)
+}
+
+/// The line under the matching cards.
+pub fn match_note(total: u64) -> str {
+    if total == 0 { return "No component matches the filter." }
+    if total == 1 { return "1 matching component." }
+    if total <= MAX_MATCHES { return "$total matching components." }
+    "Showing $MAX_MATCHES of $total matches. Add words to narrow the filter."
+}

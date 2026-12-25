@@ -1,0 +1,36 @@
+/// Scrolling that a program asks for. Does the work of `board-kit/dashboard/src/reveal_focus.rs`.
+///
+/// `ui` 0.0.23 scrolls only for a wheel. It does not scroll to the control that gets the focus, and
+/// a control outside the visible part cannot take the focus. So the shell scrolls first.
+namespace dashboard
+
+/// The part of the height that stays visible when a key moves one page.
+priv const PAGE_OVERLAP: f32 = 40.0
+/// The space above a revealed control.
+priv const REVEAL_MARGIN: f32 = 80.0
+
+/// Scrolls the container below the middle of the window so that control `id` is in view. False when
+/// the window has not drawn the control yet.
+pub fn reveal<Msg>(mut w: ui.Scene<Msg>, id: ui.Id) -> bool {
+    let .Some(b) = w.rect_of(id) else { return false }
+    let vp = w.vp()
+    let .Some(range) = w.scroll_range(b.x + b.w * 0.5, vp.h * 0.5) else { return true }
+    let area = ui.Id { bits: range.key }
+    let top = if w.rect_of(area) is .Some(a) { a.y } else { 0.0 }
+    if b.y >= top && b.y + b.h <= top + range.height { return true }
+    scroll(mut w, range, b.y - top - REVEAL_MARGIN)
+    true
+}
+
+/// Moves the container in the middle of the window by one page.
+pub fn scroll_page<Msg>(mut w: ui.Scene<Msg>, down: bool) {
+    let vp = w.vp()
+    let .Some(range) = w.scroll_range(vp.w * 0.5, vp.h * 0.5) else { return }
+    let page = std.num.max<f32>(range.height - PAGE_OVERLAP, 40.0)
+    scroll(mut w, range, if down { page } else { 0.0 - page })
+}
+
+priv fn scroll<Msg>(mut w: ui.Scene<Msg>, range: ui.engine.ScrollRange, dy: f32) {
+    let _ = w.eph.scroll_by(ui.Id { bits: range.key }, dy, range.most, w.now_ns)
+    w.invalidate()
+}

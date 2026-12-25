@@ -1,9 +1,10 @@
-/// `demo`: a small app that shows the shell with two Spaces of test data.
+/// `demo`: a small app that shows the shell with two Spaces of test data and the component gallery.
 Package {
     name: "demo"
     entry: "demo.main"
     caps: [.Env, .Stdio]
     deps: [
+        Dep { name: "component-gallery-board", caps: [] }
         Dep { name: "core" }
         Dep { name: "dashboard", caps: [] }
         Dep { name: "product", caps: [] }

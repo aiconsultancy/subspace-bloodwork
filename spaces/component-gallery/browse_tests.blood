@@ -1,0 +1,103 @@
+namespace component_gallery_board
+
+test "hiding unused removes exactly the unused kit components" {
+    let every = Browse {}
+    let hidden = Browse { hide_unused: true }
+    let shown_kit: u64 = 0
+    for ix in 0..SECTIONS.len {
+        let all = every.items(ix)
+        let shown = hidden.items(ix)
+        let unused: u64 = 0
+        for i in all { if ITEMS[i].is_unused_kit() { unused += 1 } }
+        assert shown.len() == all.len() - unused
+        for i in shown { assert !ITEMS[i].is_unused_kit() }
+        if SECTIONS[ix].library is .Kit { shown_kit += shown.len() } else { assert shown.len() == all.len() }
+    }
+    let (total, used) = kit_counts()
+    assert shown_kit == used
+    assert used <= total
+}
+
+test "the filter needs every word in the name or source ignoring case" {
+    let .Some(icon) = find("action::icon_button") else { fail std.NotFound {} }
+    assert matches(ITEMS[icon], "")
+    assert matches(ITEMS[icon], "ICON action")
+    assert matches(ITEMS[icon], "dashboard/src/action")
+    assert !matches(ITEMS[icon], "icon tabs")
+    let .Some(button) = find("gpui_kit::component::button::Button") else { fail std.NotFound {} }
+    assert matches(ITEMS[button], "buttongroup")
+}
+
+test "matches are capped and counted" {
+    let found = Browse {}.matches()
+    let shown: u64 = 0
+    for group in found.groups {
+        shown += group.1.len()
+        assert !group.1.is_empty()
+    }
+    assert found.total == ITEMS.len
+    assert shown == std.num.min(MAX_MATCHES, found.total)
+}
+
+test "an unknown section falls back to the first" {
+    assert SECTIONS[section("no-such-section")].id == SECTIONS[0].id
+    assert SECTIONS[section("kit-basic")].id == "kit-basic"
+}
+
+test "the filter footer describes each result count" {
+    assert match_note(0) == "No component matches the filter."
+    assert match_note(1) == "1 matching component."
+    assert match_note(2) == "2 matching components."
+    let total = MAX_MATCHES + 1
+    assert match_note(total) == "Showing $MAX_MATCHES of $total matches. Add words to narrow the filter."
+}
+
+test "every item has a unique non empty name" {
+    for i in 0..ITEMS.len {
+        let it = ITEMS[i]
+        assert it.name != "" && !it.name.contains(" ")
+        assert it.source != ""
+        assert it.used_in != ""
+        assert find(it.name) == .Some(i)
+    }
+    for i in 0..SECTIONS.len { assert SECTIONS[i].count > 0 }
+}
+
+test "every preferred treatment is a subspace card" {
+    for i in 0..ITEMS.len {
+        if ITEMS[i].prefer == "" { continue }
+        let .Some(to) = find(ITEMS[i].prefer) else { fail std.NotFound {} }
+        assert SECTIONS[section_of(to)].library is .Subspace
+    }
+}
+
+test "sections are grouped by library in order" {
+    let kit: Vec<str> = []
+    let last: u64 = 0
+    let next: u64 = 0
+    for i in 0..SECTIONS.len {
+        let sec = SECTIONS[i]
+        let at: u64 = match sec.library { .Subspace => 0, .Shell => 1, .Kit => 2 }
+        assert at >= last
+        last = at
+        assert sec.start == next
+        next += sec.count
+        if sec.library is .Kit { kit.push(sec.title.clone()) }
+    }
+    assert next == ITEMS.len
+    assert kit == ["Basic components", "Form components", "Layout components", "Advanced components"]
+}
+
+test "every mapping says what to use or what is missing" {
+    for i in 0..ITEMS.len {
+        let it = ITEMS[i]
+        match it.mapping {
+            .Blocked => assert it.blood == "" && it.note != ""
+            _ => assert it.blood != ""
+        }
+        assert it.kit == (SECTIONS[section_of(i)].library is .Kit)
+    }
+    let sum: u64 = 0
+    for i in 0..MAPPINGS.len { sum += mapping_count(MAPPINGS[i]) }
+    assert sum == ITEMS.len
+}
