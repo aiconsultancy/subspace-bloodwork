@@ -1,0 +1,21 @@
+/// Keeps the app's secrets in the Secret Service of a Linux session: GNOME Keyring, KWallet or
+/// another keyring. It is apart from `core`, because it has native code: a program without a
+/// keyring does not get any.
+///
+/// Trust boundary: `native/secret_service.c` loads the system library libsecret, which runs with
+/// the rights of the program. A program that uses this package says
+/// `Dep { name: "core-secret-service", allow_ffi: true }`.
+Package {
+    name: "core-secret-service"
+    caps: []
+    test_caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio]
+    deps: [Dep { name: "core" }]
+    ffi: Ffi {
+        // The tests use `setenv` to name a private bus. No other code does.
+        symbols: ["subspace_secret_*", "setenv"]
+        linux: Link {
+            c_sources: ["native/secret_service.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra"]
+        }
+    }
+}

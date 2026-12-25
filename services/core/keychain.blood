@@ -1,8 +1,9 @@
 /// The system credential store: the macOS Keychain, Windows Credential Manager
 /// or the Secret Service, one item for each service and account.
 ///
-/// Blood has no binding for any of them, so the only production layer is
-/// [[Keychain.Unavailable]]. There is no file or environment fallback.
+/// The package `core-secret-service` has the layer for the Secret Service of a Linux session. The
+/// others have no binding, so a program uses [[Keychain.Unavailable]] there. There is no file or
+/// environment fallback.
 ///
 /// [[core.keychain.Secrets]] is what callers use: it splits a secret that one
 /// Windows credential cannot hold.
@@ -39,12 +40,20 @@ pub layer Keychain.Unavailable: Keychain {
 
 namespace core.keychain
 
-/// Why the credential store did not do what was asked. Every kind shows the
-/// same text, which holds no name, no secret and no provider detail.
+/// Why the credential store did not do what was asked. No text holds a name, a
+/// secret or a detail from the provider.
 @derive(Copy, Eq)
 pub enum Error {
-    /// The store is locked, absent or failed.
+    /// The store failed, or this platform has none.
     Unavailable
+    /// The system library for the keyring is not installed.
+    NoLibrary
+    /// The session has no keyring.
+    NoService
+    /// The keyring is locked, and did not ask to unlock it.
+    Locked
+    /// A person dismissed the prompt of the keyring, or it could not show one.
+    Cancelled
     /// A stored split secret is not what a save writes.
     Damaged
     /// An account or service name that could alias a derived name.
@@ -54,8 +63,15 @@ pub enum Error {
 }
 
 impl std.Show for Error {
-    fn show(_error: Self, mut s: str) {
-        s.push("The credential store is unavailable. Unlock your system keychain and try again.")
+    fn show(error: Self, mut s: str) {
+        s.push(match error {
+            .NoLibrary => "The system library libsecret is not installed. Install it and try again.",
+            .NoService => "No keyring service is running. Start GNOME Keyring, KWallet or another keyring and try again.",
+            .Locked => "The system keyring is locked. Unlock it and try again.",
+            .Cancelled => "The system keyring was not unlocked. Try again, and answer its prompt.",
+            .Unavailable | .Damaged | .Name | .TooLarge =>
+                "The credential store is unavailable. Unlock your system keychain and try again.",
+        })
     }
 }
 

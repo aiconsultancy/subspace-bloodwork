@@ -20,6 +20,8 @@ jobs:
       BLOOD_VERSION: 0.0.23
       # The commit of the v0.0.23 tag. The installer verifies the archive's SHA-256.
       BLOOD_COMMIT: f3fc22cb0beab5bef698feaf274a7d472deb61af
+      # A keyring test that cannot run fails the job.
+      SUBSPACE_KEYRING_TESTS: require
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -30,10 +32,16 @@ jobs:
             "https://raw.githubusercontent.com/anomalyco/blood/$BLOOD_COMMIT/tools/install/install.sh"
           sh "$RUNNER_TEMP/install.sh" --version "$BLOOD_VERSION"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Install a keyring for the tests
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq --no-install-recommends gnome-keyring libsecret-1-0 python3-gi
       - run: blood --version && blood pkg fetch
       - run: blood check
       - run: blood lint
       - run: blood test
+      # Again, to show in the log what each keyring test ran against.
+      - run: blood test services/core-secret-service --skip-tag slow --show-output
       - run: blood run port_check.main -- parity
       - run: blood run port_check.main -- architecture
       - run: blood run port_check.main -- evaluation
