@@ -17,7 +17,7 @@ priv fn echo_call(text: str) -> str {
 }
 
 priv fn fixture_server() -> ToolServer needs { agent_tools.Tools } fails { agent_tools.Catalog.Error } {
-    ToolServer.new(ServedCatalog.of(agent_tools.Catalog.current()?), identity(), .External)
+    ToolServer.new(ServedCatalog.of(agent_tools.Catalog.current()?), identity())
 }
 
 test "a modern stdio client discovers lists and calls without initialize" {
@@ -227,7 +227,7 @@ test "standard input and output carry messages and nothing else" {
 // --- Groups ---
 
 priv fn grouped_server(settings: core.config.McpSettings) -> ToolServer needs { ToolHost } fails { CatalogError } {
-    ToolServer.new(grouped(settings)?.served_catalog(), identity(), .External)
+    ToolServer.new(grouped(settings)?.served_catalog(), identity())
 }
 
 priv fn grouped(settings: core.config.McpSettings) -> GroupedCatalog needs { ToolHost } fails { CatalogError } {
@@ -265,7 +265,7 @@ test "disabled groups remove tools calls and application resources over stdio" {
         let catalog = grouped(settings)?
         assert catalog.groups()[0].tools.len() == 2
         assert catalog.groups()[0].tools.all { tool => !tool.served }
-        let server = ToolServer.new(catalog.served_catalog(), identity(), .External)
+        let server = ToolServer.new(catalog.served_catalog(), identity())
         defer server.close()
         let got = with_client(server, { pipe => [
             pipe.call(1, "tools/list", meta()),

@@ -1,15 +1,21 @@
 namespace mcp_server
 
-/// What happens on the connection of one client, in order.
+/// What happens at a server, in order.
 pub enum Step {
-    /// One message, without its line end.
+    /// One message on standard input, without its line end.
     Line { bytes: std.bytes.Bytes }
     /// A message over the size limit, which was not kept.
     TooLong
     /// Nothing more comes. `failure` says why, when it was not the end of the input.
     End { failure: Option<str> }
-    Progress { request: mcp.CallId, done: u64, total: u64, message: str }
+    Progress { request: mcp.CallId, call: agent_tools.CallId, done: u64, total: u64, message: str }
     Done { request: mcp.CallId, call: agent_tools.CallId, reply: Reply }
+    /// An HTTP request that runs a tool. `flight` names its answer, and `lease` the client that sent it.
+    Open { flight: u64, lease: u64, session: mcp.Session, job: Job }
+    /// The client of an HTTP request is gone.
+    Gone { flight: u64 }
+    /// A client may not use the server any more.
+    Revoked { lease: u64 }
 }
 
 /// The calls that run for clients: where their progress goes, and which ones are cancelled. The program
@@ -68,7 +74,7 @@ pub layer CallWatch.Live: CallWatch, agent_tools.CallMonitor {
         }
         match move found {
             .Some((request, steps)) => {
-                let _ = steps.send(.Progress { request, done, total, message: message.clone() })
+                let _ = steps.send(.Progress { request, call, done, total, message: message.clone() })
                 std.sync.Sink.release(move steps)
             },
             .None => (),

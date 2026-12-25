@@ -20,7 +20,7 @@ provide {
     agent_tools.Tools.None, github.AgentTools,        // the tools of the boards, and nothing else
 } {
     let catalog = mcp_server.GroupedCatalog.build(boards, requested, config.mcp)?
-    let server = mcp_server.ToolServer.new(catalog.served_catalog(), Identity.of(app, version), .External)
+    let server = mcp_server.ToolServer.new(catalog.served_catalog(), Identity.of(app, version))
     defer server.close()
     mcp_server.serve_stdio(server)?
 }

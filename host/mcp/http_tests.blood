@@ -1,0 +1,194 @@
+namespace mcp_server
+
+/// The host of [[PipeHost]] with real sockets and clocks.
+priv bundle SocketHost = { std.sys.Host, std.tasks.PoolTasks, PipeHost }
+
+test "http streams progress then the result on one sse response" {
+    provide { SocketHost } { provide { OpenGate(true), FixtureTools } {
+        let server = fixture_server()?
+        defer server.close()
+        let got = with_http(server, TestAccess {}, { port => [
+            ask(port, modern_post(1, "tools/call", "notes_write", "${meta(",\"progressToken\":\"http-1\"")},$TWO_NOTES")),
+        ] })
+        assert got[0].status == 200
+        assert got[0].head.contains("content-type: text/event-stream")
+        assert !got[0].head.contains("mcp-session-id")
+        let events = events_of(got[0])
+        assert events.len() == 3
+        assert text_at(events[0], "method") == "notifications/progress"
+        assert text_at(events[1], "method") == "notifications/progress"
+        assert at(events[2], "result/structuredContent/approved").encode() == "true"
+    } }
+}
+
+/// Sends `text`, and opens the gate once progress arrived. True when the result was not there before that.
+priv fn is_streamed(port: u16, text: str) -> bool needs { std.sys.Net, std.sys.Poll, Gate } {
+    let opened: Option<std.os.Fd> = try dial(port)
+    match move opened {
+        .Some(fd) => {
+            let _ = try std.sys.Net.send(fd, text)
+            let received = std.bytes.Bytes.new()
+            let has_progress = false
+            while !has_progress && read_more(fd, mut received) { has_progress = std.text.from_utf8_lossy(received.view_of()).contains("notifications/progress") }
+            let had_result = std.text.from_utf8_lossy(received.view_of()).contains("\"result\"")
+            Gate.open()
+            while read_more(fd, mut received) {}
+            std.sys.Net.close_quiet(move fd)
+            has_progress && !had_result && std.text.from_utf8_lossy(received.view_of()).contains("\"result\"")
+        },
+        .None => false,
+    }
+}
+
+test "progress arrives while the tool still runs" {
+    provide { SocketHost } { provide { OpenGate(false), FixtureTools } {
+        let server = fixture_server()?
+        defer server.close()
+        let got = with_http(server, TestAccess {}, { port =>
+            let streamed = is_streamed(port, modern_post(1, "tools/call", "notes_write", "${meta(",\"progressToken\":1")},$TWO_NOTES"))
+            [HttpReply { status: if streamed { 1 } else { 0 }, ..NO_REPLY.clone() }]
+        })
+        assert got[0].status == 1
+    } }
+}
+
+test "http discovery and listing work and mismatched headers are refused" {
+    provide { SocketHost } { provide { OpenGate(true), FixtureTools } {
+        let server = fixture_server()?
+        defer server.close()
+        let got = with_http(server, TestAccess {}, { port => [
+            ask(port, modern_post(1, "server/discover", "", meta())),
+            ask(port, modern_post(2, "resources/list", "", meta())),
+            ask(port, modern_post(3, "resources/templates/list", "", meta())),
+            ask(port, modern_post(4, "tools/call", "notes_write", echo_call("x"))),
+            ask(port, "GET /mcp HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"),
+            ask(port, "DELETE /mcp HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"),
+            ask(port, "GET /other HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"),
+            ask(port, modern_post(5, "tools/unknown", "", meta())),
+        ] })
+        assert got[0].status == 200
+        assert at(event_of(got[0]), "result/supportedVersions").encode().contains(MODERN)
+        assert at(event_of(got[1]), "result/resources").encode() == "[]"
+        assert at(event_of(got[2]), "result/resourceTemplates").encode() == "[]"
+        assert got[3].status == 400
+        assert got[3].body.contains("-32020")
+        assert got[4].status == 405 && got[4].head.contains("allow: post")
+        assert got[5].status == 405
+        assert got[6].status == 404
+        assert got[7].status == 404 && got[7].body.contains("-32601")
+    } }
+}
+
+test "http refuses foreign origins and hosts but accepts local ones" {
+    provide { SocketHost } { provide { OpenGate(true), FixtureTools } {
+        let server = fixture_server()?
+        defer server.close()
+        let got = with_http(server, TestAccess { origins: ["https://app.example:443"] }, { port => [
+            ask(port, modern_post_with(("Origin", "https://evil.example"), 1, "tools/list", "", meta())),
+            ask(port, modern_post_with(("Origin", "http://localhost:6274"), 2, "tools/list", "", meta())),
+            ask(port, modern_post_with(("Origin", "https://app.example"), 3, "tools/list", "", meta())),
+            ask(port, modern_post_with(("Host", "evil.example"), 4, "tools/list", "", meta())),
+        ] })
+        let statuses: Vec<u64> = [reply.status for reply in got]
+        assert statuses == [403, 200, 200, 403]
+    } }
+}
+
+test "http needs the bearer token when one is set" {
+    provide { SocketHost } { provide { OpenGate(true), FixtureTools } {
+        let server = fixture_server()?
+        defer server.close()
+        let got = with_http(server, TestAccess { token: .Some(core.Secret.new("http-secret")) }, { port => [
+            ask(port, modern_post(1, "tools/list", "", meta())),
+            ask(port, modern_post_with(("Authorization", "Bearer other"), 2, "tools/list", "", meta())),
+            ask(port, modern_post_with(("Authorization", "Bearer http-secret"), 3, "tools/list", "", meta())),
+        ] })
+        assert got[0].status == 401 && got[0].head.contains("www-authenticate: bearer")
+        assert got[1].status == 401
+        assert got[2].status == 200
+        assert at(event_of(got[2]), "result/tools").len() == 2
+    } }
+}
+
+test "an http flood receives the documented rate limit response" {
+    provide { SocketHost } { provide { OpenGate(true), FixtureTools } {
+        let server = fixture_server()?
+        defer server.close()
+        let got = with_http(server, TestAccess {}, { port =>
+            let replies: Vec<HttpReply> = []
+            for id in 1..=61u64 { replies.push(ask(port, modern_post(id, "tools/list", "", meta()))) }
+            replies
+        })
+        for i in 0..60 { assert got[i].status == 200 }
+        assert got[60].status == 429
+        assert got[60].body.contains("60 requests per minute")
+    } }
+}
+
+test "a legacy http client initializes without a session and lists" {
+    provide { SocketHost } { provide { OpenGate(true), FixtureTools } {
+        let server = fixture_server()?
+        defer server.close()
+        let base: Vec<(str, str)> = [("Content-Type", "application/json"), ("Accept", "application/json, text/event-stream")]
+        let with_version = base.clone()
+        with_version.push(("MCP-Protocol-Version", LEGACY.clone()))
+        let got = with_http(server, TestAccess {}, { port => [
+            ask(port, post(base.view_of(), initialize(1))),
+            ask(port, post(with_version.view_of(), r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)),
+            ask(port, post(with_version.view_of(), request(2, "tools/list", ""))),
+            ask(port, post(with_version.view_of(), request(3, "tools/call", "\"name\":\"echo_read\",\"arguments\":{\"action\":\"echo\",\"text\":\"old\"}"))),
+        ] })
+        assert got[0].status == 200 && !got[0].head.contains("mcp-session-id")
+        assert text_at(event_of(got[0]), "result/protocolVersion") == LEGACY
+        assert got[1].status == 202
+        assert at(event_of(got[2]), "result/tools").len() == 2
+        assert text_at(event_of(got[3]), "result/structuredContent/text") == "old"
+    } }
+}
+
+test "a client that ends its request cancels its call" {
+    provide { SocketHost } { provide { OpenGate(false), FixtureTools } {
+        let server = fixture_server()?
+        defer server.close()
+        let got = with_http(server, TestAccess {}, { port =>
+            leave_after_start(port, modern_post(1, "tools/call", "notes_write", "${meta()},$TWO_NOTES"))
+            // The server sees the end of the connection before the running operation goes on.
+            for _ in 0..200 { nap() }
+            Gate.open()
+            [ask(port, modern_post(2, "tools/call", "notes_write", "${meta()},$TWO_NOTES"))]
+        })
+        assert at(event_of(got[0]), "result/structuredContent/results/1/success").encode() == "true"
+        // One operation of the client that left, and two of the other.
+        assert Gate.arrived() == 3
+    } }
+}
+
+/// Sends `text`, and closes the connection once the first operation runs.
+priv fn leave_after_start(port: u16, text: str) needs { std.sys.Net, Gate } {
+    let opened: Option<std.os.Fd> = try dial(port)
+    match move opened {
+        .Some(fd) => {
+            let _ = try std.sys.Net.send(fd, text)
+            wait_for_operations(1)
+            std.sys.Net.close_quiet(move fd)
+        },
+        .None => (),
+    }
+}
+
+test "large answers arrive whole and large requests are refused" {
+    provide { SocketHost } { provide { OpenGate(true), FixtureTools } {
+        let server = fixture_server()?
+        defer server.close()
+        let long = "0123456789abcdef".repeat(65_536)
+        let got = with_http(server, TestAccess {}, { port => [
+            ask(port, modern_post(1, "tools/call", "echo_read", echo_call(long))),
+            ask(port, post(modern_headers("tools/call", "echo_read").view_of(), "x".repeat(mcp.DEFAULT_MAX_MESSAGE_BYTES + 1))),
+            ask(port, modern_post(2, "tools/list", "", meta())),
+        ] })
+        assert got[0].status == 200
+        assert text_at(event_of(got[0]), "result/structuredContent/text") == long
+        assert got[1].status == 413
+        assert got[2].status == 200
+    } }
+}

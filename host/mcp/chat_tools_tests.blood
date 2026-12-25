@@ -1,0 +1,164 @@
+namespace mcp_server
+
+/// The fixture server for chats, with the real approval cards of the chat engine.
+priv bundle ChatHost = {
+    std.sys.Host, std.tasks.PoolTasks, agent_tools.WebReader.Denied,
+    SearchTools.None, CallWatch.Live, agent_tools.Tools.None, ChatLeases.Live, FixtureChatTools,
+}
+
+/// [[ChatTools]] with an argument, which a bundle cannot give.
+priv layer FixtureChatTools: agent_tools.ChatToolServer needs { ChatLeases, std.sys.Random } {
+    fn is_available() -> bool { true }
+    fn open(chat: u64) -> agent_tools.ChatToolEndpoint fails { agent_tools.Error } {
+        provide { ChatTools("Fixture notes.") } { agent_tools.ChatToolServer.open(chat)? }
+    }
+    fn close(lease: u64) { provide { ChatTools("Fixture notes.") } { agent_tools.ChatToolServer.close(lease) } }
+    fn instructions() -> str { "Fixture notes." }
+}
+
+/// Runs the endpoint for chats while `body` plays them, and answers with what `body` kept.
+priv fn with_chats(server: ToolServer, body: || -> Vec<HttpReply> from { body }) -> Vec<HttpReply>
+    needs { ServerHost, HttpHost, ChatLeases, Gatekeeper } {
+    scope {
+        let serving = fork { serve_chat_tools(server) }
+        let kept = body()
+        ChatLeases.stop()
+        serving.join_ok()
+        kept
+    }
+}
+
+priv fn port_of(url: str) -> u16 { (parse_port(url.replace("http://127.0.0.1:", "").replace(ENDPOINT, "")) ?? 0) }
+
+/// Asks the endpoint of a chat with its token.
+priv fn chat_ask(endpoint: agent_tools.ChatToolEndpoint, id: u64, method: str, name: str, params: str) -> HttpReply needs { std.sys.Net, std.sys.Poll } {
+    ask(port_of(endpoint.url), modern_post_with(("Authorization", "Bearer ${endpoint.token.expose()}"), id, method, name, params))
+}
+
+priv fn no_endpoint() -> agent_tools.ChatToolEndpoint { agent_tools.ChatToolEndpoint { url: "", token: core.Secret.new(""), lease: 0 } }
+
+priv fn open_chat(chat: u64) -> agent_tools.ChatToolEndpoint needs { agent_tools.ChatToolServer } {
+    let opened: Option<agent_tools.ChatToolEndpoint> = try agent_tools.ChatToolServer.open(chat)
+    opened ?? no_endpoint()
+}
+
+/// The next approval card that the panel gets: the chat, the id and the text.
+priv fn next_card(events: agent.EventQueue) -> (u64, str, str) {
+    for _ in 0..10_000 {
+        for event in events.take() {
+            if event is .Chat { chat, event: .Approval { request_id, summary } } { return (chat.raw, request_id.clone(), summary.clone()) }
+        }
+        nap()
+    }
+    (0, "", "")
+}
+
+priv fn close_events(move events: std.sync.Shared<agent.EventQueue>) { std.sync.Shared.release_with(move events) { move last => last.close() } }
+
+test "a chat agent uses the tools of the app and its writes ask that chat" {
+    provide { ChatHost, agent.ChatApprovals.Live, agent.CardApproval } { provide { OpenGate(true), FixtureTools } {
+        let events = std.sync.Shared.new(agent.EventQueue.new())
+        defer close_events(move events)
+        agent.ChatApprovals.attach(events.share())
+        defer agent.ChatApprovals.detach()
+        let server = fixture_server()?
+        defer server.close()
+        for allow in [true, false] {
+            let got = with_chats(server, { =>
+                let endpoint = open_chat(41)
+                let listed = chat_ask(endpoint, 1, "tools/list", "", meta())
+                let (card, answer) = scope {
+                    let asked = fork { chat_ask(endpoint, 2, "tools/call", "notes_write", "${meta()},$TWO_NOTES") }
+                    let card = events.with { queue => next_card(queue) }
+                    agent.ChatApprovals.answer(card.1, allow)
+                    (card, asked.join_ok())
+                }
+                // The card, as the chat, the address of the endpoint and the text.
+                [listed, answer, HttpReply { status: card.0, head: endpoint.url.clone(), body: card.2.clone() }]
+            })
+            assert at(event_of(got[0]), "result/tools").len() == 2
+            assert at(event_of(got[1]), "result/structuredContent/approved").encode() == "$allow"
+            assert got[2].status == 41
+            assert got[2].head.starts_with("http://127.0.0.1:") && got[2].head.ends_with("/mcp")
+            assert got[2].body.contains("Apply exactly these 2 service write operations once:") && got[2].body.contains("second")
+        }
+        // Only the write that a person allowed ran.
+        assert Gate.arrived() == 2
+    } }
+}
+
+test "a token opens the endpoint for its chat only and only while the chat is open" {
+    provide { ChatHost, agent_tools.Approval.Unattended } { provide { OpenGate(true), FixtureTools } {
+        let server = fixture_server()?
+        defer server.close()
+        let got = with_chats(server, { =>
+            let one = open_chat(1)
+            let two = open_chat(2)
+            let wrong = agent_tools.ChatToolEndpoint { token: core.Secret.new("wrong"), ..one.clone() }
+            let first = chat_ask(one, 1, "tools/list", "", meta())
+            let refused = chat_ask(wrong, 2, "tools/list", "", meta())
+            let missing = ask(port_of(one.url), modern_post(3, "tools/list", "", meta()))
+            agent_tools.ChatToolServer.close(one.lease)
+            [
+                first, refused, missing, chat_ask(one, 4, "tools/list", "", meta()), chat_ask(two, 5, "tools/list", "", meta()),
+                HttpReply { status: if one.token == two.token { 1 } else { 0 }, head: "", body: one.token.expose().to_owned() },
+            ]
+        })
+        let statuses: Vec<u64> = [got[i].status for i in 0..5]
+        assert statuses == [200, 401, 401, 401, 200]
+        assert got[5].status == 0
+        assert got[5].body.len() == 64
+    } }
+}
+
+test "closing a chat ends its call at once and starts no other operation" {
+    provide { ChatHost } {
+        provide { agent_tools.fixture.Recorder.Memory, agent_tools.fixture.RecordingApproval(true), OpenGate(false), FixtureTools } {
+            let server = fixture_server()?
+            defer server.close()
+            let got = with_chats(server, { =>
+                let one = open_chat(1)
+                let two = open_chat(2)
+                let cut = scope {
+                    let asked = fork { chat_ask(one, 1, "tools/call", "notes_write", "${meta()},$TWO_NOTES") }
+                    wait_for_operations(1)
+                    agent_tools.ChatToolServer.close(one.lease)
+                    // The gate is still closed, so this ends only because the chat closed.
+                    asked.join_ok()
+                }
+                Gate.open()
+                [cut, chat_ask(two, 2, "tools/call", "notes_write", "${meta()},$TWO_NOTES")]
+            })
+            assert got[0].status == 200
+            assert events_of(got[0]).is_empty()
+            assert at(event_of(got[1]), "result/structuredContent/results/1/success").encode() == "true"
+            assert Gate.arrived() == 3
+        }
+    }
+}
+
+test "requests without a token cannot use up the limit of a chat" {
+    provide { ChatHost, agent_tools.Approval.Unattended } { provide { OpenGate(true), FixtureTools } {
+        let server = fixture_server()?
+        defer server.close()
+        let got = with_chats(server, { =>
+            let endpoint = open_chat(1)
+            let port = port_of(endpoint.url)
+            let last = NO_REPLY.clone()
+            for id in 1..=61u64 { last = ask(port, modern_post(id, "tools/list", "", meta())) }
+            [last, chat_ask(endpoint, 62, "tools/list", "", meta())]
+        })
+        assert got[0].status == 429
+        assert got[1].status == 200
+    } }
+}
+
+test "a chat without an endpoint is told why" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, ChatLeases.Live, ChatTools("Fixture notes.") } {
+        assert agent_tools.ChatToolServer.is_available()
+        assert agent_tools.ChatToolServer.instructions() == "Fixture notes."
+        ChatLeases.ended("cannot listen on this computer")
+        let refused = (try agent_tools.ChatToolServer.open(1)).err()
+        assert refused is .Some(error) && error.message() == "Cannot serve the chat's tools: cannot listen on this computer"
+    }
+}
