@@ -1,0 +1,352 @@
+/// Chart.js configurations turned into a [[charts.ChartModel]].
+///
+/// Flint's Chart.js backend writes plain data: a `type`, `data.labels`,
+/// `data.datasets[]` and the `options` that say which way the chart runs and
+/// whether it stacks. This module reads that and nothing else; a style the
+/// model has no field for is dropped rather than guessed at.
+namespace charts.chartjs
+
+/// The Chart.js types the renderer draws.
+pub const SUPPORTED_TYPES: str = "bar, line, pie, doughnut, scatter"
+/// The most series one chart may carry.
+pub const MAX_SERIES: u64 = 50
+/// The most values one chart may carry, across every series.
+pub const MAX_VALUES: u64 = 5000
+
+/// The smallest x treated as a millisecond timestamp: 2001-09-09.
+priv const EPOCH_MS_FLOOR: f64 = 1_000_000_000_000.0
+/// The largest x treated as a millisecond timestamp: 2100-01-01.
+priv const EPOCH_MS_CEILING: f64 = 4_102_444_800_000.0
+
+/// Why a configuration is not a chart. The text is written for the agent that
+/// sent the configuration.
+@derive(Eq)
+pub enum Error {
+    MissingType
+    MissingDatasets
+    UnsupportedType { name: str }
+    TooManySeries { count: u64 }
+    TooManyValues { count: u64 }
+}
+
+impl std.Show for Error {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .MissingType => s.push("the chart has no type. Supported types: $SUPPORTED_TYPES"),
+            .MissingDatasets => s.push("the chart has no data.datasets"),
+            .UnsupportedType { name } => s.push("unsupported chart type `$name`. Supported types: $SUPPORTED_TYPES"),
+            .TooManySeries { count } => s.push("the chart has $count series; at most $MAX_SERIES are supported"),
+            .TooManyValues { count } => s.push("the chart has $count values; at most $MAX_VALUES are supported"),
+        }
+    }
+}
+
+/// Convert a Chart.js configuration (REQ-43).
+///
+/// The configuration carries no currency, so the format stays `.Plain`; the
+/// caller sets it. Flint keeps the chart's title outside the Chart.js options,
+/// so the title is empty unless the configuration has a `plugins.title`.
+pub fn to_model(config: std.json.Value) -> charts.ChartModel fails { Error } {
+    let .Some(chart_type) = text_at(config, ["type"]) else { fail .MissingType }
+    let .Some(data) = find(config, ["data", "datasets"]) else { fail .MissingDatasets }
+    let .List { items: datasets } = data else { fail .MissingDatasets }
+    let kind = kind_of(chart_type, datasets)?
+    let labels: Vec<str> = match find(config, ["data", "labels"]) {
+        .Some(node) => texts_of(node),
+        .None => [],
+    }
+    let series = if kind.is_round() {
+        slice_series(labels, datasets)
+    } else {
+        [axis_series(i, datasets.get(i)) for i in 0..datasets.len()]
+    }
+    check_limits(series)?
+
+    let orientation: charts.Orientation = if text_at(config, ["options", "indexAxis"]) == .Some("y") { .Horizontal } else { .Vertical }
+    let (title, subtitle) = headings_of(config)
+    let x_title = axis_title(config, "x")
+    let y_title = axis_title(config, "y")
+    let (category_axis_title, value_axis_title) = match orientation {
+        .Vertical => (x_title, y_title),
+        .Horizontal => (y_title, x_title),
+    }
+    let legend = bool_at(config, ["options", "plugins", "legend", "display"]) ?? series.len() > 1
+    charts.ChartModel {
+        kind,
+        orientation,
+        stacked: bool_at(config, ["options", "scales", "x", "stacked"]) == .Some(true)
+            || bool_at(config, ["options", "scales", "y", "stacked"]) == .Some(true),
+        title,
+        subtitle,
+        category_axis_title,
+        value_axis_title,
+        x_scale: x_scale_of(series),
+        legend,
+        labels,
+        series,
+    }
+}
+
+/// The node under a chain of object keys.
+priv fn find(value: std.json.Value, keys: [str]) -> Option<view std.json.Value> {
+    if keys.is_empty() { return .Some(value) }
+    let .Some(child) = value.get_view(keys[0]) else { return .None }
+    find(child, keys[1..keys.len()])
+}
+
+priv fn text_at(value: std.json.Value, keys: [str]) -> Option<str> {
+    let .Some(node) = find(value, keys) else { return .None }
+    node.as_str()
+}
+
+priv fn bool_at(value: std.json.Value, keys: [str]) -> Option<bool> {
+    let .Some(node) = find(value, keys) else { return .None }
+    node.as_bool()
+}
+
+/// The kind a Chart.js `type` means; a `line` that fills is an area.
+priv fn kind_of(chart_type: str, datasets: buf<std.json.Value>) -> charts.ChartKind fails { Error } {
+    match chart_type {
+        "bar" => .Bar,
+        "line" => if any_filled(datasets) { .Area } else { .Line },
+        "pie" => .Pie,
+        "doughnut" => .Doughnut,
+        "scatter" => .Scatter,
+        _ => fail .UnsupportedType { name: chart_type.clone() },
+    }
+}
+
+priv fn any_filled(datasets: buf<std.json.Value>) -> bool {
+    for i in 0..datasets.len() {
+        if is_filled(datasets.get(i)) { return true }
+    }
+    false
+}
+
+/// Whether a `line` dataset fills the space under it: `fill` is `true` or a
+/// Chart.js fill target such as `"origin"` or `"stack"`.
+priv fn is_filled(dataset: std.json.Value) -> bool {
+    let .Some(fill) = dataset.get_view("fill") else { return false }
+    match fill {
+        .Bool { value } => value,
+        .Str { value } => !value.is_empty(),
+        .Null | .Number { .. } | .List { .. } | .Object { .. } => false,
+    }
+}
+
+/// A JSON scalar as label text. A number is written as serde_json writes it;
+/// null, arrays and objects have no label.
+priv fn text_of(value: std.json.Value) -> str {
+    match value {
+        .Str { value: string } => string.clone(),
+        .Number { value: number } => {
+            // An integer keeps its digits; a float (and `-0`) takes the shortest f64 form.
+            let integer = value.as_u64().is_some() || (value.as_i64().is_some() && number.text != "-0")
+            match value.as_f64() {
+                .Some(x) if !integer => std.json.encode(x),
+                _ => number.text.clone(),
+            }
+        },
+        .Bool { value: flag } => "$flag",
+        .Null | .List { .. } | .Object { .. } => "",
+    }
+}
+
+/// The entries of an array as label text; anything else has none.
+priv fn texts_of(value: std.json.Value) -> Vec<str> {
+    let .List { items } = value else { return [] }
+    [text_of(items.get(i)) for i in 0..items.len()]
+}
+
+/// The elements of a dataset's `data`.
+priv fn data_of(dataset: std.json.Value) -> Vec<std.json.Value> {
+    let elements: Vec<std.json.Value> = []
+    let .Some(data) = dataset.get_view("data") else { return elements }
+    let .List { items } = data else { return elements }
+    for i in 0..items.len() { elements.push(items.get(i).clone()) }
+    elements
+}
+
+/// Pie and doughnut charts hold their slices in one dataset: each slice
+/// becomes a series with a single value and its own colour.
+priv fn slice_series(labels: Vec<str>, datasets: buf<std.json.Value>) -> Vec<charts.Series> {
+    if datasets.len() == 0 { return [] }
+    let values = values_of(data_of(datasets.get(0)))
+    let colors = colors_of(datasets.get(0))
+    let series: Vec<charts.Series> = []
+    for i in 0..values.len() {
+        let name = labels.get_cloned(i) ?? ""
+        let label = if name.is_empty() { "Slice ${i + 1}" } else { name }
+        series.push(charts.Series {
+            label,
+            values: [values[i]],
+            color: colors.get_cloned(i) ?? .None,
+        })
+    }
+    series
+}
+
+/// One dataset of a chart drawn on axes.
+priv fn axis_series(index: u64, dataset: std.json.Value) -> charts.Series {
+    let data = data_of(dataset)
+    let points = points_of(data)
+    let label = match text_at(dataset, ["label"]) {
+        .Some(l) if !l.is_empty() => l.clone(),
+        _ => "Series ${index + 1}",
+    }
+    let values: Vec<Option<f64>> = if points.is_empty() { values_of(data) } else { [] }
+    charts.Series {
+        label,
+        values,
+        points,
+        color: colors_of(dataset).get_cloned(0) ?? .None,
+    }
+}
+
+/// Plain values; an entry that is not a number is a gap, and objects are
+/// skipped.
+priv fn values_of(data: Vec<std.json.Value>) -> Vec<Option<f64>> {
+    [entry.as_f64() for entry in data if !entry.is_object()]
+}
+
+/// The `{ x, y }` positions with two finite numbers. Other entries are
+/// skipped, so a dataset of plain numbers has none.
+priv fn points_of(data: Vec<std.json.Value>) -> Vec<charts.Point> {
+    let points: Vec<charts.Point> = []
+    for entry in data {
+        let .Some(x) = number_at(entry, "x") else { continue }
+        let .Some(y) = number_at(entry, "y") else { continue }
+        points.push(charts.Point { x, y })
+    }
+    points
+}
+
+priv fn number_at(entry: std.json.Value, key: str) -> Option<f64> {
+    let .Some(node) = entry.get_view(key) else { return .None }
+    node.as_f64()
+}
+
+/// The colours a dataset names, in order. The border colour wins over the
+/// background, because Flint draws the border solid and the background
+/// translucent, and the widget chooses its own opacity.
+priv fn colors_of(dataset: std.json.Value) -> Vec<Option<u32>> {
+    for key in ["borderColor", "backgroundColor"] {
+        let .Some(node) = dataset.get_view(key) else { continue }
+        let colors: Vec<Option<u32>> = match node {
+            .Str { value } => [parse_color(value)],
+            .List { items } => [color_of(items.get(i)) for i in 0..items.len()],
+            .Null | .Bool { .. } | .Number { .. } | .Object { .. } => [],
+        }
+        if colors.any({ c => c.is_some() }) { return colors }
+    }
+    []
+}
+
+priv fn color_of(entry: std.json.Value) -> Option<u32> {
+    let .Some(text) = entry.as_str_view() else { return .None }
+    parse_color(text)
+}
+
+/// A CSS colour as `0xRRGGBB`: `#rgb`, `#rrggbb`, `rgb(...)` and `rgba(...)`.
+/// Any other form, including a named colour or a gradient, has no colour and
+/// the widget uses the theme palette instead. Alpha is dropped.
+pub fn parse_color(text: str) -> Option<u32> {
+    let colour = trim_unicode(text)
+    if colour.starts_with("#") { hex_color(colour[1..colour.len()]) } else { functional_color(colour) }
+}
+
+/// Cuts Unicode white space, where `str.trim` cuts ASCII only.
+priv fn trim_unicode(text: str) -> str {
+    let start = text.len()
+    let end: u64 = 0
+    for (at, c) in text.char_indices() {
+        if !std.text.is_whitespace(c) {
+            if at < start { start = at }
+            end = at + text.decode_char(at).len
+        }
+    }
+    if start >= end { "" } else { text[start..end].clone() }
+}
+
+priv fn hex_color(digits: str) -> Option<u32> {
+    let bytes: [u8] = digits
+    if bytes.len() != 3 && bytes.len() != 6 { return .None }
+    if !bytes.all({ b => std.text.is_ascii_hexdigit(b) }) { return .None }
+    let expanded = if bytes.len() == 6 {
+        digits.clone()
+    } else {
+        "${digits[0..1]}${digits[0..1]}${digits[1..2]}${digits[1..2]}${digits[2..3]}${digits[2..3]}"
+    }
+    let color: u64 = std.num.parse_u64_radix(expanded, 16) ?? return .None
+    .Some(color.to_u32())
+}
+
+priv fn functional_color(text: str) -> Option<u32> {
+    let lower = std.text.ascii_lower_str(text)
+    if !lower.starts_with("rgb") { return .None }
+    let skip: u64 = if lower.starts_with("rgba") { 4 } else { 3 }
+    let body = trim_unicode(lower[skip..lower.len()])
+    if !body.starts_with("(") || !body.ends_with(")") { return .None }
+    let channels = body[1..body.len() - 1].clone().split(",")
+    if channels.len() != 3 && channels.len() != 4 { return .None }
+    let red = channel(channels[0])?
+    let green = channel(channels[1])?
+    let blue = channel(channels[2])?
+    .Some(red << 16 | green << 8 | blue)
+}
+
+priv fn channel(text: str) -> Option<u32> {
+    let value: f64 = std.num.parse_f64(trim_unicode(text)) ?? return .None
+    // NaN fails both comparisons.
+    if value >= 0.0 && value <= 255.0 { .Some(std.f64.round(value).to_u32()) } else { .None }
+}
+
+/// Refuse a chart too large to draw or to hold in the gallery file.
+priv fn check_limits(series: Vec<charts.Series>) -> () fails { Error } {
+    if series.len() > MAX_SERIES { fail .TooManySeries { count: series.len() } }
+    let values: u64 = series.fold(0) { total, one => total + one.values.len() + one.points.len() }
+    if values > MAX_VALUES { fail .TooManyValues { count: values } }
+}
+
+/// The chart's title and subtitle, from the Chart.js title plugins. A title
+/// given as several lines keeps the first as the title and joins the rest
+/// into the subtitle.
+priv fn headings_of(config: std.json.Value) -> (str, str) {
+    let lines = plugin_text(config, "title")
+    let title = lines.get_cloned(0) ?? ""
+    let subtitle = if lines.len() > 1 {
+        std.text.join(lines.slice(1, lines.len()), " ")
+    } else {
+        std.text.join(plugin_text(config, "subtitle"), " ")
+    }
+    (title, subtitle)
+}
+
+/// A title plugin's text, which Chart.js allows as one string or as lines.
+/// A plugin that is switched off contributes nothing.
+priv fn plugin_text(config: std.json.Value, plugin: str) -> Vec<str> {
+    let .Some(node) = find(config, ["options", "plugins", plugin.clone()]) else { return [] }
+    if bool_at(node, ["display"]) == .Some(false) { return [] }
+    let .Some(text) = node.get_view("text") else { return [] }
+    match text {
+        .Str { value } => [value.clone()],
+        .List { .. } => texts_of(text),
+        .Null | .Bool { .. } | .Number { .. } | .Object { .. } => [],
+    }
+}
+
+priv fn axis_title(config: std.json.Value, axis: str) -> str {
+    let .Some(node) = find(config, ["options", "scales", axis.clone(), "title", "text"]) else { return "" }
+    text_of(node)
+}
+
+/// What the x positions mean. Flint writes a date field as milliseconds since
+/// the epoch, which this reads back when every position falls in a plausible
+/// window; anything else is a plain number.
+priv fn x_scale_of(series: Vec<charts.Series>) -> charts.AxisScale {
+    let any_points = series.any { one => !one.points.is_empty() }
+    let epoch = series.all { one =>
+        one.points.all { p => p.x >= EPOCH_MS_FLOOR && p.x <= EPOCH_MS_CEILING && std.f64.trunc(p.x) == p.x }
+    }
+    if any_points && epoch { .Timestamp } else { .Number }
+}

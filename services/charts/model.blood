@@ -1,0 +1,171 @@
+/// The chart model: what a chart shows, with no opinion on how it is drawn. A
+/// board builds one directly; `charts.chartjs.to_model` builds one from a
+/// Chart.js configuration and `charts.flint.compile` from a Flint input.
+namespace charts
+
+/// The kinds a [[ChartModel]] can be.
+@derive(Copy, Default, Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub enum ChartKind {
+    @std.Default(default)
+    Bar
+    Line
+    Area
+    Pie
+    Doughnut
+    Scatter
+}
+
+/// The words that a label or a screen reader uses for this kind.
+pub fn ChartKind.name(kind: ChartKind) -> str {
+    match kind {
+        .Bar => "bar chart",
+        .Line => "line chart",
+        .Area => "area chart",
+        .Pie => "pie chart",
+        .Doughnut => "doughnut chart",
+        .Scatter => "scatter plot",
+    }
+}
+
+/// Whether the kind draws slices around a centre rather than on axes.
+pub fn ChartKind.is_round(kind: ChartKind) -> bool {
+    kind == .Pie || kind == .Doughnut
+}
+
+/// Which way the value axis runs.
+@derive(Copy, Default, Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub enum Orientation {
+    /// Categories across the bottom, values up the side.
+    @std.Default(default)
+    Vertical
+    /// Categories down the side, values across the bottom.
+    Horizontal
+}
+
+/// How a value reads.
+@derive(Default, Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub enum ValueFormat {
+    @std.Default(default)
+    Plain
+    /// An amount in the currency with this ISO code, such as `USD`.
+    Currency { code: str }
+    /// A share, already scaled to 0-100.
+    Percent
+}
+
+/// What the positions on a point chart's x axis mean.
+@derive(Copy, Default, Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub enum AxisScale {
+    /// Plain numbers.
+    @std.Default(default)
+    Number
+    /// Milliseconds since the Unix epoch.
+    Timestamp
+}
+
+/// One position of a point series.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Point {
+    pub x: f64
+    pub y: f64
+}
+
+/// One series: a line, an area, a set of bars, a cloud of points, or one slice
+/// of a pie.
+@derive(Default, Eq, Show, std.Json)
+pub struct Series {
+    /// The name in the legend and the tooltip.
+    pub label: str
+    /// One value per entry of `ChartModel.labels`; `.None` where the series has
+    /// no value for that category. Empty for a point series.
+    @std.Json(omit_empty)
+    pub values: Vec<Option<f64>> = []
+    /// The positions of a point series: scatter marks, and lines or areas whose
+    /// x axis carries numbers rather than categories. Empty otherwise.
+    @std.Json(omit_empty)
+    pub points: Vec<Point> = []
+    /// The series' own colour as `0xRRGGBB`. `.None` takes the theme palette.
+    @std.Json(omit_empty)
+    pub color: Option<u32> = .None
+}
+
+/// The smallest and largest value of a series.
+@derive(Copy, Eq, Show)
+pub struct Extent {
+    pub min: f64
+    pub max: f64
+}
+
+/// The extent over values and points, ignoring the gaps; `.None` when the
+/// series has neither.
+pub fn Series.extent(series: Series) -> Option<Extent> {
+    let extent: Option<Extent> = .None
+    for value in series.values {
+        if value is .Some(y) { extent = widened(extent, y) }
+    }
+    for point in series.points { extent = widened(extent, point.y) }
+    extent
+}
+
+priv fn widened(extent: Option<Extent>, y: f64) -> Option<Extent> {
+    match extent {
+        .Some(e) => .Some(Extent { min: if y < e.min { y } else { e.min }, max: if y > e.max { y } else { e.max } }),
+        .None => .Some(Extent { min: y, max: y }),
+    }
+}
+
+/// A chart, ready to draw.
+///
+/// Category charts hold their categories in `labels` and one value per category
+/// in each series. Point charts leave `labels` empty and carry positions in
+/// `Series.points`. Pie and doughnut charts are one series per slice, each with
+/// a single value; `labels` mirrors the slice names.
+@derive(Default, Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ChartModel {
+    pub kind: ChartKind = .Bar
+    pub orientation: Orientation = .Vertical
+    /// Whether the series stack on one another rather than sit side by side.
+    pub stacked: bool = false
+    pub title: str = ""
+    pub subtitle: str = ""
+    /// The categories, in the order they are drawn.
+    @std.Json(omit_empty)
+    pub labels: Vec<str> = []
+    /// The name of the axis the categories sit on.
+    pub category_axis_title: str = ""
+    /// The name of the axis the values sit on.
+    pub value_axis_title: str = ""
+    pub series: Vec<Series> = []
+    /// What the x positions of a point chart mean.
+    pub x_scale: AxisScale = .Number
+    /// Whether to list the series beside the chart.
+    pub legend: bool = false
+    /// How to write a value.
+    pub format: ValueFormat = .Plain
+}
+
+/// Whether the series carry points rather than one value per category.
+pub fn ChartModel.is_point_chart(model: ChartModel) -> bool {
+    model.series.any { series => !series.points.is_empty() }
+}
+
+/// How many values the chart holds, across every series.
+pub fn ChartModel.value_count(model: ChartModel) -> u64 {
+    model.series.fold(0) { total, series => total + series.values.len() + series.points.len() }
+}
+
+/// Whether there is nothing to draw.
+pub fn ChartModel.is_empty(model: ChartModel) -> bool { model.value_count() == 0 }
+
+/// A one-line description for an accessible label, such as
+/// `Daily cost, stacked bar chart, 3 series, 90 values`.
+pub fn ChartModel.description(model: ChartModel) -> str {
+    let title = if model.title.is_empty() { "" } else { "${model.title}, " }
+    let stacked = if model.stacked { "stacked " } else { "" }
+    "$title$stacked${model.kind.name()}, ${model.series.len()} series, ${model.value_count()} values"
+}
