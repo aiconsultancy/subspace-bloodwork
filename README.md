@@ -22,6 +22,8 @@ blood test
 blood run port_check.main -- parity
 ```
 
+On Linux, set up the graphics library first: [docs/ui-setup.md](docs/ui-setup.md).
+
 [AGENTS.md](AGENTS.md) has the layout, the layer rules and the port rules.
 
 Licensed under [Apache 2.0](LICENSE). See [NOTICE](NOTICE).
