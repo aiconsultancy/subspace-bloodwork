@@ -1,0 +1,84 @@
+/// Runs Git with a deadline and a bound on its output.
+namespace client_github.packages
+
+priv const STDOUT_BYTES: u64 = 4 * 1024 * 1024
+priv const STDERR_BYTES: u64 = 64 * 1024
+/// How much of the text before a new piece of stderr is searched with it.
+priv const WARNING_OVERLAP: u64 = 128
+priv const POLL_NS: u64 = 10_000_000
+
+/// The Git of one checkout.
+priv struct Git {
+    tool: str
+    request: CheckoutRequest
+    /// On `std.sys.Clock`.
+    deadline: u64
+}
+
+/// The stdout of Git, at most `max_bytes`.
+priv fn run_git(git: Git, arguments: [str], max_bytes: u64 = STDOUT_BYTES) -> Vec<u8>
+    needs { std.sys.Clock, std.sys.Env, std.sys.Process }
+    fails { core.http.Error } {
+    run_command(git_command(git.tool, git.request, arguments), git.deadline, max_bytes)?
+}
+
+priv fn run_command(command: std.sys.Command, deadline: u64, max_bytes: u64) -> Vec<u8>
+    needs { std.sys.Clock, std.sys.Process }
+    fails { core.http.Error } {
+    if std.sys.Clock.now() >= deadline { fail checkout_failed() }
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true }
+    let child = std.sys.spawn_io(command, options) ?? fail checkout_failed()
+    let output: Result<Vec<u8>, core.http.Error> = try captured(mut child, deadline, max_bytes)
+    // Also stops the helpers that Git left behind.
+    child.abort()
+    (move output)?
+}
+
+/// What came from one stream of a child.
+priv struct Stream {
+    bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    is_open: bool = true
+}
+
+/// Reads both streams to their end and then waits for the exit. It fails at the deadline, when a
+/// stream is too long, when Git says that the server ignores the filter, and after any exit but 0.
+priv fn captured(mut child: std.sys.IoChild, deadline: u64, max_bytes: u64) -> Vec<u8>
+    needs { std.sys.Clock }
+    fails { core.http.Error } {
+    let out = Stream {}
+    let errors = Stream {}
+    while out.is_open || errors.is_open {
+        if std.sys.Clock.now() >= deadline { fail checkout_failed() }
+        if out.is_open {
+            out.is_open = still_open(try child.read_stdout_within(mut out.bytes, POLL_NS))?
+            if out.bytes.len() > max_bytes { fail checkout_failed() }
+        }
+        if errors.is_open {
+            let seen = errors.bytes.len()
+            errors.is_open = still_open(try child.read_stderr_within(mut errors.bytes, if out.is_open { 0 } else { POLL_NS }))?
+            if errors.bytes.len() > STDERR_BYTES { fail checkout_failed() }
+            // Without the filter the server sends every file, so do not wait for the end.
+            let recent = errors.bytes.view_of()[seen - std.num.min(seen, WARNING_OVERLAP)..]
+            if is_filter_ignored(recent) { fail checkout_failed() }
+        }
+    }
+    let now = std.sys.Clock.now()
+    let exit = child.wait_within(deadline - std.num.min(deadline, now)) ?? fail checkout_failed()
+    if exit is .Some(status) && status is .Code(0) { return out.bytes.view_of().to_vec() }
+    fail checkout_failed()
+}
+
+/// Whether there can be more after one read: it got bytes, or none came in time.
+priv fn still_open(read: Result<u64, std.sys.IoError>) -> bool fails { core.http.Error } {
+    match read {
+        .Ok(count) => count > 0,
+        .Err(error) => if error.kind is .TimedOut { true } else { fail checkout_failed() },
+    }
+}
+
+priv fn is_filter_ignored(output: [u8]) -> bool {
+    let text = std.text.from_utf8_lossy(output).ascii_lower_str()
+    text.contains("filtering not recognized")
+        || text.contains("does not support filter")
+        || text.contains("filtering is not supported")
+}

@@ -1,0 +1,51 @@
+namespace client_github.packages
+
+test "verifier accepts exactly the validated files" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        std.sys.Fs.make_dir_all(temp.join("shared")?)?
+        std.sys.write_text(temp.join("index.html")?, "abc")?
+        std.sys.write_text(temp.join("shared/one.txt")?, "four")?
+        verify_materialized(temp.path(), contents_of([file("index.html", 3), file("shared/one.txt", 4)], "board")?)?
+    }
+}
+
+/// How the check of a folder with these files ends, when only `index.html` with three bytes is valid.
+priv fn verified(written: [(str, str)], valid: [TreeEntry]) -> Result<(), core.http.Error> needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let temp = std.test.TempDir.new()?
+    defer std.test.TempDir.close_quiet(move temp)
+    for (path, text) in written {
+        if (try path.split_once("/")) is .Ok(at) { std.sys.Fs.make_dir_all(temp.join(at.before)?)? }
+        std.sys.write_text(temp.join(path)?, text)?
+    }
+    try { verify_materialized(temp.path(), contents_of(valid, "board")?)? }
+}
+
+test "verifier rejects missing extra and resized files" {
+    provide { std.sys.Host } {
+        let index = file("index.html", 3)
+        assert verified([("index.html", "abc")], [index.clone()])? is .Ok(_)
+        let missing = verified([("index.html", "abc")], [index.clone(), file("shared/one.txt", 4)])?
+        assert message_of(missing).contains("validated files")
+        assert verified([("index.html", "abc"), ("extra.txt", "x")], [index.clone()])? is .Err(_)
+        assert verified([("index.html", "abcd")], [index.clone()])? is .Err(_)
+        assert verified([("alias/evil.txt", "x")], [index.clone()])? is .Err(_)
+    }
+}
+
+test "verifier rejects a link in the place of a file or a folder" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        std.sys.Fs.make_dir_all(temp.join("real/shared")?)?
+        std.sys.write_text(temp.join("real/shared/one.txt")?, "four")?
+        let contents = contents_of([file("shared/one.txt", 4)], "board")?
+        verify_materialized(temp.join("real")?, contents)?
+        std.sys.Fs.symlink("real", temp.join("root-link")?)?
+        assert (try verify_materialized(temp.join("root-link")?, contents)) is .Err(_)
+        std.sys.Fs.make_dir_all(temp.join("linked")?)?
+        std.sys.Fs.symlink("../real/shared", temp.join("linked/shared")?)?
+        assert (try verify_materialized(temp.join("linked")?, contents)) is .Err(_)
+    }
+}

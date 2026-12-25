@@ -1,0 +1,84 @@
+/// The command line and the environment of each Git process.
+namespace client_github.packages
+
+/// The variables that a child gets from this process, besides those of the network.
+priv const KEPT_VARIABLES: [str; 9] = [
+    "PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "COMSPEC", "TMPDIR", "TEMP", "TMP",
+]
+
+priv fn null_file() -> str { if std.os.target() is .Windows { "NUL" } else { "/dev/null" } }
+
+/// Settings that Git reads from no file. Only `https` works, no redirect is followed, and no hook,
+/// filter, helper or submodule runs.
+priv fn restrictions() -> Vec<(str, str)> {
+    [
+        ("credential.helper", ""),
+        ("credential.interactive", "false"),
+        ("core.hooksPath", null_file()),
+        ("core.attributesFile", null_file()),
+        ("core.fsmonitor", "false"),
+        ("core.untrackedCache", "false"),
+        ("core.autocrlf", "false"),
+        ("core.symlinks", "false"),
+        ("core.protectHFS", "true"),
+        ("core.protectNTFS", "true"),
+        ("submodule.recurse", "false"),
+        ("fetch.recurseSubmodules", "false"),
+        ("protocol.allow", "never"),
+        ("protocol.https.allow", "always"),
+        ("http.followRedirects", "false"),
+        ("http.extraHeader", ""),
+        ("http.sslVerify", "true"),
+        ("http.lowSpeedLimit", "1"),
+        ("http.lowSpeedTime", "30"),
+        ("maintenance.auto", "false"),
+        ("gc.auto", "0"),
+    ]
+}
+
+/// The variables that Git may see, as `NAME=value`: where programs and temporary files are, the proxy
+/// and the certificates.
+priv fn inherited() -> Vec<str> needs { std.sys.Env } {
+    let entries: Vec<str> = []
+    for entry in std.sys.Env.vars_bytes() {
+        // greybeard: a variable that is not UTF-8 does not reach Git.
+        let name = std.text.from_utf8_slice(entry.key.view_of()) ?? continue
+        let value = std.text.from_utf8_slice(entry.value.view_of()) ?? continue
+        let is_kept = KEPT_VARIABLES.any({ kept => std.text.eq_ignore_ascii_case(kept, name) })
+        if is_kept || core.path.is_network_variable(name) { entries.push("$name=$value") }
+    }
+    entries
+}
+
+/// `git` with `arguments`, in the destination of `request`. The environment holds the credential, and
+/// Git sends it to github.com only.
+priv fn git_command(tool: str, request: CheckoutRequest, arguments: [str]) -> std.sys.Command needs { std.sys.Env } {
+    let command = std.sys.command(tool)
+    for argument in arguments { command.args.push(argument.clone()) }
+    command.cwd = request.destination.clone()
+    let entries = inherited()
+    let fixed: [str; 9] = [
+        "GIT_CONFIG_NOSYSTEM=1",
+        "GIT_CONFIG_GLOBAL=${null_file()}",
+        "GIT_CONFIG_SYSTEM=${null_file()}",
+        "GIT_ATTR_NOSYSTEM=1",
+        "GIT_TERMINAL_PROMPT=0",
+        "GCM_INTERACTIVE=never",
+        "GIT_NO_REPLACE_OBJECTS=1",
+        "GIT_OPTIONAL_LOCKS=0",
+        "LC_ALL=C",
+    ]
+    for entry in fixed { entries.push(entry.clone()) }
+    let settings = restrictions()
+    let login = std.enc.base64_str("x-access-token:${request.credential.value.expose()}", .Standard)
+    settings.push(("http.https://github.com/.extraHeader", "Authorization: Basic $login"))
+    for (key, value) in request.settings { settings.push((key.clone(), value.clone())) }
+    entries.push("GIT_CONFIG_COUNT=${settings.len()}")
+    for i in 0..settings.len() {
+        let (key, value) = settings[i].clone()
+        entries.push("GIT_CONFIG_KEY_$i=$key")
+        entries.push("GIT_CONFIG_VALUE_$i=$value")
+    }
+    command.env = .Some(entries)
+    command
+}

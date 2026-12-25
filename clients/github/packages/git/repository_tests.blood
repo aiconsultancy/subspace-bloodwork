@@ -1,0 +1,192 @@
+/// A real Git repository on the disk for the checkout tests, and GitHub's answers about it. Git reads
+/// it through a `file` address. Nothing leaves the computer.
+namespace client_github.packages
+
+priv const FOLDER: str = "boards/web [literal]"
+
+/// What the fixture needs from this computer.
+priv bundle TestHost = { std.sys.Env, std.sys.Fs, std.sys.Process }
+
+priv struct TestRepository {
+    root: str
+    git: str
+    /// The commit to check out. The branch has moved on since.
+    pinned: str
+}
+
+priv fn source_of(repo: TestRepository) -> str { "${repo.root}/source" }
+
+priv fn bare_of(repo: TestRepository) -> str { "${repo.root}/bare.git" }
+
+/// The stdout of a Git command. It fails, with the arguments, when Git does.
+priv fn run_at(repo: TestRepository, directory: str, arguments: [str]) -> str
+    needs { TestHost }
+    fails { std.sys.IoError } {
+    let command = std.sys.command(repo.git)
+    for argument in arguments { command.args.push(argument.clone()) }
+    command.cwd = directory.clone()
+    let entries = inherited()
+    let fixed: [str; 7] = [
+        "GIT_CONFIG_NOSYSTEM=1",
+        "GIT_CONFIG_GLOBAL=${null_file()}",
+        "GIT_CONFIG_SYSTEM=${null_file()}",
+        "GIT_AUTHOR_NAME=Test fixture",
+        "GIT_AUTHOR_EMAIL=fixture@example.test",
+        "GIT_COMMITTER_NAME=Test fixture",
+        "GIT_COMMITTER_EMAIL=fixture@example.test",
+    ]
+    for entry in fixed { entries.push(entry.clone()) }
+    command.env = .Some(entries)
+    let output = std.sys.Process.run_status(command)?
+    if !(output.status is .Code(0)) { fail std.sys.io(.Invalid, std.text.join(command.args, " ")) }
+    output.stdout
+}
+
+priv fn commit_all(repo: TestRepository) needs { TestHost } fails { std.sys.IoError } {
+    let _ = run_at(repo, source_of(repo), ["add", "."])?
+    let _ = run_at(repo, source_of(repo), ["-c", "core.hooksPath=", "-c", "commit.gpgSign=false", "commit", "-m", "test fixture"])?
+}
+
+priv fn push_main(repo: TestRepository) needs { TestHost } fails { std.sys.IoError } {
+    let _ = run_at(repo, source_of(repo), ["push", bare_of(repo), "HEAD:refs/heads/main"])?
+}
+
+/// The object that `name` stands for in the source repository.
+priv fn object_of(repo: TestRepository, name: str) -> str needs { TestHost } fails { std.sys.IoError } {
+    core.text.trim(run_at(repo, source_of(repo), ["rev-parse", "--verify", name.clone()])?).clone()
+}
+
+/// Makes the server send every file, whatever the client asks.
+priv fn disable_filter(repo: TestRepository) needs { TestHost } fails { std.sys.IoError } {
+    let _ = run_at(repo, bare_of(repo), ["config", "uploadpack.allowFilter", "false"])?
+}
+
+/// Commits an entry with any mode, such as a link, a submodule or a name that this disk cannot hold.
+/// That commit becomes the pinned one.
+priv fn add_mode(mut repo: TestRepository, mode: str, path: str) needs { TestHost } fails { std.sys.IoError } {
+    let object = if mode == "160000" { repo.pinned.clone() } else { object_of(repo, "HEAD:$FOLDER/index.html")? }
+    let _ = run_at(repo, source_of(repo), ["update-index", "--add", "--cacheinfo", "$mode,$object,$path"])?
+    let _ = run_at(repo, source_of(repo), ["-c", "commit.gpgSign=false", "commit", "-m", "unsafe tree fixture"])?
+    repo.pinned = object_of(repo, "HEAD")?
+    push_main(repo)?
+}
+
+/// A repository with two folders, whose attributes try to change each file on checkout.
+priv fn repository(root: str) -> TestRepository needs { TestHost } fails { std.sys.IoError } {
+    let git = core.path.Finder.new().find_tool_readonly("git") ?? fail std.sys.io(.NotFound, "git")
+    let repo = TestRepository { root: root.clone(), git, pinned: "" }
+    let source = source_of(repo)
+    let _ = run_at(repo, root, ["init", "--template=", "--initial-branch=main", source.clone()])?
+    std.sys.Fs.make_dir_all("$source/$FOLDER")?
+    std.sys.Fs.make_dir_all("$source/boards/other")?
+    std.sys.write_text("$source/$FOLDER/index.html", "pinned board\n")?
+    std.sys.write_text("$source/boards/other/index.html", "not selected")?
+    std.sys.write_text("$source/unrelated.txt", "not selected")?
+    std.sys.write_text("$source/.gitattributes", "*.html text eol=crlf working-tree-encoding=UTF-16 filter=lfs ident\n")?
+    // The fixture itself stores plain UTF-8.
+    std.sys.Fs.make_dir_all("$source/.git/info")?
+    std.sys.write_text("$source/.git/info/attributes", "*.html -working-tree-encoding -text -filter\n")?
+    commit_all(repo)?
+    repo.pinned = object_of(repo, "HEAD")?
+    let _ = run_at(repo, root, ["clone", "--bare", "--template=", source.clone(), bare_of(repo)])?
+    let _ = run_at(repo, bare_of(repo), ["config", "uploadpack.allowFilter", "true"])?
+    let _ = run_at(repo, bare_of(repo), ["config", "uploadpack.allowAnySHA1InWant", "true"])?
+    std.sys.write_text("$source/$FOLDER/index.html", "moving branch\n")?
+    commit_all(repo)?
+    push_main(repo)?
+    repo
+}
+
+/// The checkout of `folder` from the fixture, which may use a `file` address.
+priv fn fixture_request(repo: TestRepository, destination: str, folder: str) -> CheckoutRequest {
+    CheckoutRequest {
+        credential: dummy_credential(), remote: "file://${bare_of(repo)}", commit: repo.pinned.clone()
+        folder: folder.clone(), destination: destination.clone(), settings: [("protocol.file.allow", "always")]
+    }
+}
+
+priv fn dummy_credential() -> core.credentials.Credential {
+    core.credentials.Credential { value: core.Secret.new("dummy-test-only-canary-token"), source: .ConfigFile("github.token") }
+}
+
+/// The entries of a tree, as GitHub lists them.
+priv fn entries_of(repo: TestRepository, tree: str, recursive: bool) -> Vec<TreeEntry> needs { TestHost } fails { std.sys.IoError } {
+    let arguments: Vec<str> = ["ls-tree", "-z", "-l"]
+    if recursive { for flag in ["-r", "-t"] { arguments.push(flag.clone()) } }
+    arguments.push(tree.clone())
+    let entries: Vec<TreeEntry> = []
+    for record in run_at(repo, source_of(repo), arguments)?.split("\0") {
+        if record.is_empty() { continue }
+        let row = record.split_once("\t") ?? continue
+        let fields: Vec<str> = [field.clone() for field in row.before.split(" ") if !field.is_empty()]
+        entries.push(TreeEntry {
+            path: row.after.clone(), mode: fields[0].clone(), kind: fields[1].clone(), sha: fields[2].clone()
+            size: (try std.num.parse_u64(fields[3])).ok()
+        })
+    }
+    entries
+}
+
+/// GitHub's answers about the pinned commit and each folder on the way to `folder`, by request
+/// target. It stops where the path is not a folder.
+priv fn answers_of(repo: TestRepository, folder: str) -> Vec<(str, str)> needs { TestHost } fails { std.sys.IoError } {
+    let tree = object_of(repo, "${repo.pinned}^{tree}")?
+    let commit = CommitMetadata { sha: repo.pinned.clone(), commit: CommitBody { tree: TreeRef { sha: tree.clone() } } }
+    let answers: Vec<(str, str)> = [("/repos/acme/board/commits/${repo.pinned}", std.json.encode(commit))]
+    for part in folder.split("/") {
+        let entries = entries_of(repo, tree, false)?
+        let at = entries.find_index({ entry => entry.path == part })
+        answers.push(("/repos/acme/board/git/trees/$tree", std.json.encode(TreeResponse { sha: tree.clone(), tree: entries.clone(), truncated: false })))
+        let .Some(found) = at else { return answers }
+        if entries[found].kind != "tree" { return answers }
+        tree = entries[found].sha.clone()
+    }
+    let all = TreeResponse { sha: tree.clone(), tree: entries_of(repo, tree, true)?, truncated: false }
+    answers.push(("/repos/acme/board/git/trees/$tree?recursive=1", std.json.encode(all)))
+    answers
+}
+
+/// Verifies `ann` and gives the answer for each target. Nothing may be asked once the file `not_after`
+/// exists.
+priv layer Api(answers: Vec<(str, str)>, not_after: Option<str>): client_test_support.Answers needs { std.sys.Fs } {
+    fn reply(request: http.ClientRequest, _earlier: [http.ClientRequest]) -> http.StubReply {
+        if not_after is .Some(path) { assert !(std.sys.Fs.exists(path) ?? true) }
+        let target = client_test_support.target(request)
+        if target == "/graphql" { return ok(viewer_json("ann")) }
+        for (known, body) in answers {
+            if known == target { return ok(body) }
+        }
+        client_test_support.json(404, "{}")
+    }
+}
+
+/// The whole checkout from the fixture, with the Git at `tool`.
+priv fn checkout_with(repo: TestRepository, destination: str, folder: str, tool: str) -> Result<Checkout, core.http.Error>
+    needs { GitHost }
+    fails { std.sys.IoError } {
+    let answers = answers_of(repo, folder)?
+    provide { http.Client.Stub(.empty()), client_test_support.Mock, Api(answers, .None), client_github.fixture.Signed(.Environment, "ann", TOKEN) } {
+        try { checkout(bind("ann")?, "acme/board", fixture_request(repo, destination, folder), tool)? }
+    }
+}
+
+/// The Git part of the checkout alone, with only the ordinary files of the folder as its contents. It
+/// shows what Git's own lists refuse when GitHub's list did not.
+priv fn acquire_only(repo: TestRepository, destination: str, folder: str) -> Result<(), core.http.Error>
+    needs { GitHost }
+    fails { std.sys.IoError } {
+    let tree = (try object_of(repo, "${repo.pinned}:$folder")).ok() ?? repo.pinned.clone()
+    let git = Git { tool: repo.git.clone(), request: fixture_request(repo, destination, folder), deadline: std.sys.Clock.now() + CHECKOUT_NS }
+    let ordinary = TreeEntry { path: "index.html", mode: "100644", kind: "blob", sha: object_of(repo, "${repo.pinned}:$FOLDER/index.html")?, size: .Some(13) }
+    try { acquire(git, tree, contents_of([ordinary], folder)?)? }
+}
+
+/// Writes a program without holding it open for writing here: a child of another test could inherit
+/// that handle, and then the program cannot start.
+priv fn write_program(path: str, text: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.write_text("$path.source", text)?
+    let command = std.sys.command("/bin/sh")
+    for argument in ["-c", r#"cp "$1.source" "$1" && chmod 700 "$1""#, "sh", path.clone()] { command.args.push(argument.clone()) }
+    assert std.sys.Process.run_status(command)?.status is .Code(0)
+    path.clone()
+}

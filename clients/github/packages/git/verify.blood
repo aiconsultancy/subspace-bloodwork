@@ -1,0 +1,40 @@
+namespace client_github.packages
+
+priv fn not_as_validated() -> core.http.Error {
+    client_github.invalid(
+        "The selected Git folder did not materialise exactly the validated files. Select a different folder or a built release ZIP.",
+    )
+}
+
+/// Refuses the folder at `root` unless it has exactly the files, sizes and folders of `contents`. A
+/// disk that ignores case can get a file from a folder with almost the same name.
+priv fn verify_materialized(root: str, contents: Contents) needs { std.sys.Fs } fails { core.http.Error } {
+    let stat = std.sys.Fs.stat(root) ?? fail not_as_validated()
+    if stat.kind != .Dir || verified_files(root, "", contents)? != contents.files.len() { fail not_as_validated() }
+}
+
+/// How many files are below `directory`. Each one is in `contents`, at `prefix` and its name.
+priv fn verified_files(directory: str, prefix: str, contents: Contents) -> u64 needs { std.sys.Fs } fails { core.http.Error } {
+    let listing = std.sys.Fs.list_lossless(directory) ?? fail not_as_validated()
+    if !listing.invalid.is_empty() { fail not_as_validated() }
+    let count: u64 = 0
+    for entry in listing.entries {
+        let path = "$prefix${entry.name}"
+        let place = "$directory/${entry.name}"
+        // `stat` does not follow a link.
+        let stat = std.sys.Fs.stat(place) ?? fail not_as_validated()
+        match stat.kind {
+            .Dir => {
+                if !contents.directories.contains(path) { fail not_as_validated() }
+                count += verified_files(place, "$path/", contents)?
+            },
+            .File => {
+                let file = contents.files.get_cloned(path) ?? fail not_as_validated()
+                if stat.len != file.size { fail not_as_validated() }
+                count += 1
+            },
+            .Symlink | .Other => fail not_as_validated(),
+        }
+    }
+    count
+}
