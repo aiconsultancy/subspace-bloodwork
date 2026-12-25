@@ -303,18 +303,15 @@ product, where it counts dropped tests too. Use `port-check` for the numbers in
 `parity.json`. Use the abilities for one crate or some of its modules, for the file
 and line of each test, and for the gate.
 
-`map-rust-crate` read all 26 crates below the root crate. Its number of tests is the
+`map-rust-crate` read all 27 crates below the root crate. Its number of tests is the
 number of test attributes in the files that it reached, and it reached each Rust file in
-`src` and `tests`. `parity.json` has 11 tests more:
+`src` and `tests`. `parity.json` has the same number for each crate except
+`board-kit/dashboard`: 876 here and 619 there. The other 257 are those of the vendored
+Markdown editor, which `parity.json` lists on its own.
 
-| Crate | `parity.json` | `map-rust-crate` | Tests in `examples/` |
-| --- | --- | --- | --- |
-| `board-kit/dashboard` | 879 | 876 | 3 |
-| `host/report-issue` | 53 | 48 | 5 |
-| `runtimes/agent` | 248 | 245 | 3 |
-
-The Rust project runs `cargo test --workspace`, which builds examples but does not run
-their tests. The 876 tests of the dashboard include 257 of the vendored Markdown editor.
+Neither counts the 11 tests in `examples/`: 3 in `board-kit/dashboard`, 5 in
+`host/report-issue` and 3 in `runtimes/agent`. The Rust project runs
+`cargo test --workspace`, which builds examples but does not run their tests.
 
 The list of Blood tests was compared with `blood test --list` for eight packages of
 Blood itself: `csv`, `toml`, `verify`, `watch`, `xml`, `xz`, `yaml` and `zip`. All

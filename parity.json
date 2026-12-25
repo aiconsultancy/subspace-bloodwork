@@ -20,7 +20,7 @@
       "target": "board-kit/dashboard",
       "package": "dashboard",
       "rust_lines": 56734,
-      "rust_tests": 622,
+      "rust_tests": 619,
       "ported_tests": 0,
       "status": "todo"
     },
@@ -100,7 +100,7 @@
       "target": "host/report-issue",
       "package": "report-issue",
       "rust_lines": 4429,
-      "rust_tests": 53,
+      "rust_tests": 48,
       "ported_tests": 0,
       "status": "todo"
     },
@@ -130,7 +130,7 @@
       "target": "runtimes/agent",
       "package": "agent",
       "rust_lines": 20399,
-      "rust_tests": 248,
+      "rust_tests": 245,
       "ported_tests": 0,
       "status": "todo"
     },

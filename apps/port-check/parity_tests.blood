@@ -96,7 +96,7 @@ test "the command fails on a false claim and passes once it is true" {
         std.sys.write_text("repo/services/web/more_tests.blood", "test \"two words\" {}\n")?
         let (fixed, passes) = check_parity("repo", .None)?
         assert passes
-        assert fixed == "parity: 1 crates, 3 Rust lines: 1 ported, 0 partial, 0 replaced or dropped; 2 of 2 tests ported\n"
+        assert fixed == "parity: 1 crates, 3 Rust lines: 1 ported, 0 partial, 0 replaced or dropped; 2 of 2 Rust tests have a Blood test with the same name\n"
     }
 }
 
@@ -122,7 +122,7 @@ test "a vendored copy is listed on its own, outside the totals" {
     }
     let parity = Parity { vendored: [editor.clone()], ..claims(row()) }
     assert parity.problems([web_package()]) == []
-    assert parity.summary() == "1 crates, 3 Rust lines: 1 ported, 0 partial, 0 replaced or dropped; 2 of 2 tests ported; not counted: 1 vendored copies, 40 Rust lines, 1 without a replacement"
+    assert parity.summary() == "1 crates, 3 Rust lines: 1 ported, 0 partial, 0 replaced or dropped; 2 of 2 Rust tests have a Blood test with the same name; not counted: 1 vendored copies, 40 Rust lines, 1 without a replacement"
 
     let cases: Vec<(Row, str)> = [
         (Row { note: "", ..editor.clone() }, "editor: a vendored todo needs a note"),

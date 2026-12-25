@@ -20,7 +20,7 @@ pub struct Crate {
     pub folder: str
     /// Newlines in its `.rs` files, as `wc -l` counts them.
     pub lines: u64
-    /// The names of its test functions.
+    /// The names of the test functions that `cargo test` runs, so none from `examples/`.
     pub tests: Vec<str>
 }
 
@@ -86,14 +86,18 @@ pub fn read_packages(root: str) -> Vec<Package> needs { std.sys.Fs } fails { std
 
 /// The Rust crate, or the vendored copy, in `folder` of the workspace at `root`. A copy that a crate
 /// holds in a `vendor` folder is not part of that crate: [[source_folders]] lists it on its own.
+///
+/// `cargo test` builds the files in the crate's `examples` folder and does not run their tests. Their
+/// lines count, their tests do not. A manifest can change this with `test = true`; none here does.
 pub fn read_crate(root: str, folder: str) -> Crate needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     let files: Vec<str> = []
+    let examples = std.path.join(std.path.join(root, folder), "examples/")
     add_files(std.path.join(root, folder), ".rs", "Cargo.toml", mut files)?
     let found = Crate { folder: folder.clone(), lines: 0, tests: [] }
     for file in files {
         let text = std.sys.Fs.read_text(file)?
         for b in std.bytes.of_str(text) { if b == '\n' { found.lines += 1 } }
-        add_rust_tests(text, mut found.tests)
+        if !file.starts_with(examples) { add_rust_tests(text, mut found.tests) }
     }
     found
 }

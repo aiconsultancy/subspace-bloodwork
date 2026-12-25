@@ -80,3 +80,20 @@ test "a crate does not count the copies in its vendor folder" {
         assert read_crate("rust", "vendor/base")?.lines == 1
     }
 }
+
+test "tests in examples are not counted, because cargo test does not run them" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("rust/services/web/examples/probe")?
+        std.sys.Fs.make_dir_all("rust/services/web/src/examples")?
+        std.sys.Fs.make_dir_all("rust/services/web/tests")?
+        std.sys.write_text("rust/services/web/src/lib.rs", "#[test]\nfn one() {}\n")?
+        std.sys.write_text("rust/services/web/src/examples/mod.rs", "#[test]\nfn two() {}\n")?
+        std.sys.write_text("rust/services/web/tests/three.rs", "#[test]\nfn three() {}\n")?
+        std.sys.write_text("rust/services/web/examples/a.rs", "#[test]\nfn four() {}\n")?
+        std.sys.write_text("rust/services/web/examples/probe/main.rs", "#[test]\nfn five() {}\n")?
+        let web = read_crate("rust", "services/web")?
+        web.tests.sort()
+        assert web.tests == ["one", "three", "two"]
+        assert web.lines == 10
+    }
+}

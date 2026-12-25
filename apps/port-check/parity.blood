@@ -46,8 +46,10 @@ pub struct Row {
     pub package: Option<str>
     /// Lines in the crate's `.rs` files, tests included.
     pub rust_lines: u64
+    /// Tests that `cargo test --workspace` runs. It does not run those in `examples/`.
     pub rust_tests: u64
-    /// Rust tests that have a Blood test with the same name.
+    /// Rust tests that have a Blood test with the same name. The name does not show that the
+    /// assertions are the same.
     pub ported_tests: u64
     pub status: Status
     /// The reason for the status.
@@ -215,7 +217,7 @@ pub fn Parity.summary(parity: Parity) -> str {
         if row.status == .Todo { vendored_todo += 1 }
         vendored_lines += row.rust_lines
     }
-    let summary = "${parity.crates.len()} crates, $lines Rust lines: $ported ported, $partial partial, $settled replaced or dropped; $ported_tests of $tests tests ported"
+    let summary = "${parity.crates.len()} crates, $lines Rust lines: $ported ported, $partial partial, $settled replaced or dropped; $ported_tests of $tests Rust tests have a Blood test with the same name"
     if !parity.vendored.is_empty() {
         summary.push("; not counted: ${parity.vendored.len()} vendored copies, $vendored_lines Rust lines, $vendored_todo without a replacement")
     }
