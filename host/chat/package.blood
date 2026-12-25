@@ -1,0 +1,15 @@
+/// `chat`: one conversation with a local agent, as a Space. See README.md.
+Package {
+    name: "chat"
+    // The ceiling for `agent`, which starts the agent's process.
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "agent", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "agent-tools", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "core" }
+        Dep { name: "dashboard", caps: [] }
+        Dep { name: "md", source: .Blood, caps: [] }
+        Dep { name: "product", caps: [] }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+    ]
+}

@@ -1,0 +1,72 @@
+/// The rows of a conversation. The engine sends streamed text first and the complete row later.
+namespace chat
+
+/// A row that the engine has not confirmed yet starts with this id.
+priv const STREAM: str = "stream-"
+
+/// Whether a row still arrives.
+pub fn is_streaming(id: str) -> bool { id.starts_with(STREAM) }
+
+/// One row. Text that arrives is added in place, so a long message is not copied for each piece.
+@derive(Eq)
+pub struct Row {
+    pub id: str
+    pub kind: agent.EntryKind
+    pub text: Reply
+    /// The call, when `kind` is `Tool`.
+    pub call: Option<agent.ToolCall> = .None
+}
+
+pub fn Row.new(id: str, entry: agent.Entry) -> Row {
+    let row = Row { id: id.clone(), kind: entry.kind(), text: Reply.new() }
+    match entry {
+        .Tool { call } => row.call = .Some(call.clone())
+        _ => row.push(entry.text())
+    }
+    row
+}
+
+/// Reasoning shows as it is; the other texts are Markdown.
+priv fn Row.push(mut row: Row, more: str) {
+    if row.kind is .Thinking { row.text.source.push(more) } else { row.text.append(more) }
+}
+
+/// A complete row takes the place of the streamed row of its kind, and then of the row that it
+/// updates: a tool call by its `call_id`, another row by its id.
+pub fn upsert(mut rows: Vec<Row>, row: agent.TranscriptEntry) {
+    let next = Row.new(row.id, row.entry)
+    rows.retain { known => !(is_streaming(known.id) && known.kind == next.kind) }
+    let at = match next.call {
+        .Some(call) => rows.find_index { known => known.call is .Some(open) && open.call_id == call.call_id }
+        .None => rows.find_index { known => known.id == next.id }
+    }
+    match at {
+        .Some(i) => rows[i] = next
+        .None => rows.push(next)
+    }
+}
+
+/// Adds streamed text to the open row of its kind, or opens one.
+pub fn append(mut rows: Vec<Row>, kind: agent.EntryKind, text: str) {
+    if rows.len() > 0 {
+        let last = rows.len() - 1
+        if is_streaming(rows[last].id) && rows[last].kind == kind {
+            rows[last].push(text)
+            return
+        }
+    }
+    let row = Row { id: "$STREAM${rows.len()}", kind, text: Reply.new() }
+    row.push(text)
+    rows.push(row)
+}
+
+/// What the head of a tool row says.
+pub fn tool_label(call: agent.ToolCall) -> str {
+    let title = core.text.trim(call.title)
+    if call.status is .Aborted { "$title (did not finish)" } else { title.clone() }
+}
+
+/// The state of a tool call in one word, beside its title.
+pub fn tool_state(status: agent.ToolStatus) -> str {
+    match status { .Running => "Running", .Done => "Done", .Failed => "Failed", .Aborted => "Stopped" }
+}

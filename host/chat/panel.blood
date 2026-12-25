@@ -1,0 +1,277 @@
+/// One conversation: what it holds, and the rules for what the person and the engine do to it.
+///
+/// Ports the parts of `host/chat` that one tab needs. The panel is a plain value. It asks for a
+/// command with a [[Request]]; the host gives it to the engine and answers with [[Msg.Delivered]].
+namespace chat
+
+/// The title before the agent names the chat.
+priv const NEW_CHAT: str = "New chat"
+/// The row that stands for a message that waits for the engine to start.
+priv const WAITING_ROW: str = "waiting-for-chat-engine"
+/// How long Allow stays off after a card appears. A click or a double click that was meant for
+/// something else cannot allow an action.
+pub const ARM_MS: i64 = 700
+/// The engine refuses a request without an answer after five minutes (`APPROVAL_TIMEOUT_NS` in
+/// `runtimes/agent`). The card goes away then, so that nobody allows an action that was refused.
+pub const EXPIRE_MS: i64 = 300_000
+
+/// Where the conversation is. Only the end of a turn or the loss of the engine ends a running turn; an
+/// error during a turn is a notice, and the turn goes on.
+@derive(Copy, Eq, Show)
+pub enum Run {
+    /// The engine has not reported this chat ready yet.
+    Starting
+    Idle
+    Running
+    /// The engine stopped. Only a new one has the chat ready again.
+    Disconnected
+}
+
+/// A request of the agent that waits for the person.
+@derive(Eq, Show)
+pub struct Card {
+    pub id: str
+    /// The action, with every hidden character made visible. See [[exact]].
+    pub summary: str
+    /// Whether the text ends early, so that it does not show the whole action. Such a card has no Allow.
+    pub cut: bool
+    /// Whether the card was on screen for [[ARM_MS]].
+    pub armed: bool = false
+}
+
+/// What the panel asks of the host.
+@derive(Eq)
+pub enum Request {
+    /// Start an engine, in place of the one that stopped.
+    Connect
+    Send { command: agent.Command }
+}
+
+@derive(Eq)
+pub enum Msg {
+    Typed { text: str }
+    /// Send the draft.
+    Submit
+    Stop
+    /// The answer to a card. Only this message allows an action.
+    Answer { id: str, allow: bool }
+    Arm { id: str }
+    Expire { id: str }
+    /// Open or shut the details of a row.
+    Toggle { id: str }
+    Copy { id: str }
+    Reconnect
+    /// The engine took the command, or `error` says why not.
+    Delivered { command: agent.Command, error: Option<str> }
+    Events { events: Vec<agent.Event> }
+    /// The engine stopped.
+    Stopped
+}
+
+pub struct Panel {
+    /// The agent in replies, status and errors, such as *OpenCode*.
+    pub engine: str
+    /// Why chat is off. The panel then shows only this.
+    pub off: Option<str> = .None
+    pub chat: agent.ChatId = agent.ChatId { raw: 1 }
+    pub title: str = NEW_CHAT
+    pub rows: Vec<Row> = []
+    pub cards: Vec<Card> = []
+    pub run: Run = .Starting
+    pub draft: str = ""
+    /// A message that goes as soon as the chat is ready.
+    pub queued: Option<str> = .None
+    /// What went wrong, until the next turn.
+    pub error: Option<str> = .None
+    /// The last notice of the engine.
+    pub notice: str = ""
+    /// The rows whose details show.
+    pub expanded: Vec<str> = []
+    /// What the host has to do. It takes them after each turn.
+    pub requests: Vec<Request> = []
+    /// Whether the panel asked for an engine.
+    pub connected: bool = false
+}
+
+/// The panel for a config file. A file that names an engine that this build does not have keeps its
+/// choice, and the panel says so.
+pub fn Panel.new(config: core.config.Config) -> Panel {
+    let refusal: Option<agent.EngineRefusal> = match try agent.check_engine(config) { .Ok(_) => .None, .Err(e) => .Some(e) }
+    Panel {
+        engine: config.chat.acp.agent.engine_label()
+        off: match refusal { .Some(e) => .Some(e.message()), .None => .None }
+    }
+}
+
+pub fn Panel.is_ready(p: Panel) -> bool { p.run is .Idle | .Running }
+pub fn Panel.is_busy(p: Panel) -> bool { p.run is .Running }
+
+/// Whether the draft can go now, or wait for the start of the engine.
+pub fn Panel.can_send(p: Panel) -> bool {
+    p.off is .None && !core.text.trim(p.draft).is_empty() && (p.run is .Idle || p.run is .Starting && p.queued is .None)
+}
+
+priv fn Panel.ask(mut p: Panel, move command: agent.ChatCommand) {
+    p.requests.push(.Send { command: .Chat { chat: p.chat, command: move command } })
+}
+
+/// Asks for an engine when there is none.
+pub fn Panel.connect(mut p: Panel) {
+    if p.off is .Some(_) || p.connected { return }
+    p.connected = true
+    p.requests.push(.Connect)
+}
+
+pub fn update(mut p: Panel, move msg: Msg, mut out: dashboard.Outbox<Msg>) {
+    match move msg {
+        .Typed { text } => p.draft = move text
+        .Submit => p.submit()
+        .Stop => if p.is_busy() || p.queued is .Some(_) { p.stop() }
+        .Answer { id, allow } => p.answer(id, allow)
+        .Arm { id } => for card in mut p.cards { if card.id == id { card.armed = true } }
+        .Expire { id } => if p.cards.any({ card => card.id == id }) {
+            p.cards.retain { card => card.id != id }
+            p.rows.push(Row.new("expired-$id", .Info { text: "Nobody answered a request for five minutes, so it was refused." }))
+        }
+        .Toggle { id } => if p.expanded.contains(id) { p.expanded.retain { open => open != id } } else { p.expanded.push(move id) }
+        .Copy { id } => for row in p.rows { if row.id == id { out.events.push(.Copy { text: row.text.source.clone() }) } }
+        .Reconnect => if p.run is .Disconnected {
+            p.error = .None
+            p.connected = false
+            p.run = .Starting
+            p.connect()
+        }
+        .Delivered { command, error } => p.delivered(command, error)
+        .Events { events } => for event in events { p.receive(event, mut out) }
+        .Stopped => p.disconnect()
+    }
+}
+
+priv fn Panel.submit(mut p: Panel) {
+    let text = core.text.trim(p.draft).clone()
+    if text.is_empty() || p.off is .Some(_) { return }
+    match p.run {
+        .Running => p.error = .Some("${p.engine} is still answering. Wait for it, or press Stop.")
+        .Idle => p.ask(.Send { text, context: [], images: [] })
+        .Starting => if p.queued is .None {
+            p.rows.push(Row.new(WAITING_ROW, .Info { text: "Waiting for ${p.engine} to start. Your message goes as soon as it does." }))
+            p.queued = .Some(text)
+            p.draft = ""
+        }
+        .Disconnected => p.error = .Some("${p.engine} is not running. Click Reconnect to start it again.")
+    }
+}
+
+/// Stop also takes back a message that did not go yet.
+priv fn Panel.stop(mut p: Panel) {
+    if p.queued is .Some(text) {
+        if p.draft == "" { p.draft = text.clone() }
+        p.queued = .None
+        p.rows.retain { row => row.id != WAITING_ROW }
+    }
+    if p.is_busy() { p.ask(.Abort) }
+}
+
+priv fn Panel.answer(mut p: Panel, id: str, allow: bool) {
+    let .Some(at) = p.cards.find_index({ card => card.id == id }) else { return }
+    if allow && !p.cards[at].can_allow() { return }
+    p.requests.push(.Send { command: .Approve { request_id: id.clone(), allow } })
+}
+
+pub fn Card.can_allow(card: Card) -> bool { card.armed && !card.cut }
+
+/// What follows once the engine took a command. A command that it did not take changes nothing, so the
+/// draft and the card stay.
+priv fn Panel.delivered(mut p: Panel, command: agent.Command, error: Option<str>) {
+    if error is .Some(message) {
+        p.error = .Some(message.clone())
+        return
+    }
+    match command {
+        .Chat { command: .Send { text, .. }, .. } => {
+            if core.text.trim(p.draft) == text { p.draft = "" }
+            p.error = .None
+            p.notice = ""
+            p.run = .Running
+        }
+        .Approve { request_id, .. } => p.cards.retain { card => card.id != request_id }
+        _ => {}
+    }
+}
+
+priv fn Panel.receive(mut p: Panel, event: agent.Event, mut out: dashboard.Outbox<Msg>) {
+    match event {
+        .Error { message } => p.error = .Some(message.clone())
+        .Notice { message } => p.notice = message.clone()
+        .Restore { tabs, active } => {
+            p.chat = active
+            // This panel shows one chat. The others stay saved.
+            for tab in tabs { if tab.chat != active { p.requests.push(.Send { command: .Chat { chat: tab.chat, command: .Close } }) } }
+        }
+        .Chat { chat, event: said } => if chat == p.chat { p.receive_chat(said, mut out) }
+        .Models { .. } | .Sessions { .. } | .Commands { .. } => {}
+    }
+}
+
+priv fn Panel.receive_chat(mut p: Panel, event: agent.ChatEvent, mut out: dashboard.Outbox<Msg>) {
+    match event {
+        .Ready { .. } => {
+            if !p.is_busy() { p.run = .Idle }
+            p.rows.retain { row => row.id != WAITING_ROW }
+            if std.mem.replace(mut p.queued, .None) is .Some(text) { p.ask(.Send { text: text.clone(), context: [], images: [] }) }
+        }
+        .History { entries } => p.rows = [Row.new(row.id, row.entry) for row in entries]
+        .Entry { entry } => upsert(mut p.rows, entry)
+        .Delta { kind, text } => {
+            if p.run is .Idle { p.run = .Running }
+            append(mut p.rows, kind, text)
+        }
+        .TurnDone => p.end()
+        .Error { message } => p.error = .Some(message.clone())
+        .Title { title } => p.title = title.clone()
+        .Approval { request_id, summary } => if !p.cards.any({ card => card.id == request_id }) {
+            p.cards.push(Card { id: request_id.clone(), summary: exact(summary), cut: summary.contains("…") })
+            out.cmds.after(std.time.millis(ARM_MS), .Arm { id: request_id.clone() })
+            out.cmds.after(std.time.millis(EXPIRE_MS), .Expire { id: request_id.clone() })
+        }
+        .AttachmentsAccepted { .. } | .SelectedModel { .. } | .ModelConfirmed { .. } | .Usage { .. } => {}
+    }
+}
+
+/// The turn ended, and its open requests with it.
+priv fn Panel.end(mut p: Panel) {
+    p.cards = []
+    if p.is_busy() { p.run = .Idle }
+}
+
+/// The engine stopped: a running turn ends with its requests, and nothing is allowed.
+priv fn Panel.disconnect(mut p: Panel) {
+    p.cards = []
+    p.run = .Disconnected
+    for row in mut p.rows {
+        if row.call is .Some(call) && call.status is .Running { row.call = .Some(agent.ToolCall { status: .Aborted, ..call.clone() }) }
+    }
+    if p.error is .None { p.error = .Some("${p.engine} is not running. Click Reconnect to start it again.") }
+}
+
+/// `text` with every character that does not show, or that changes the order of the others, written as
+/// its code. So what the card shows is what the agent sent.
+pub fn exact(text: str) -> str {
+    let out = ""
+    for ch in text.chars() {
+        match ch {
+            '\n' => out.push("\\n")
+            '\r' => out.push("\\r")
+            '\t' => out.push("\\t")
+            _ => if is_hidden(ch) { out.push("\\u{${std.text.fmt_hex_u64(ch.to_u64(), 4)}}") } else { out.push(std.text.from_scalar(ch)) }
+        }
+    }
+    out
+}
+
+/// Control characters, invisible ones, and the marks that turn the direction of text.
+priv fn is_hidden(ch: u32) -> bool {
+    ch < 0x20 || ch >= 0x7F && ch < 0xA0 || ch == 0xAD || ch == 0x61C || ch == 0x180E
+        || ch >= 0x200B && ch <= 0x200F || ch >= 0x2028 && ch <= 0x202E || ch >= 0x2060 && ch <= 0x206F
+        || ch == 0xFEFF || ch >= 0xFFF9 && ch <= 0xFFFB || ch >= 0xE0000 && ch <= 0xE0FFF
+}

@@ -1,0 +1,114 @@
+/// The line between a panel and its engine, for as long as the window is open.
+///
+/// The engine runs on a task of its own. [[Line.attend]] never waits for it, so the window stays
+/// usable while an agent writes.
+namespace chat
+
+/// How soon to look for events while the engine works, and while it does not.
+priv const BUSY_MS: u64 = 16
+priv const IDLE_MS: u64 = 75
+
+priv struct Slot {
+    handle: Option<agent.Handle>
+    /// The window closed. An engine that starts now ends at once.
+    closed: bool
+}
+
+pub struct Line {
+    priv starts: std.sync.Channel<()>
+    priv slot: std.sync.Mutex<Slot>
+}
+
+/// What the engine needs.
+priv bundle EngineHost = {
+    agent.AgentProcesses, agent.ChatApprovals, agent_tools.ChatToolServer, std.sys.Fs, std.sys.Clock, std.Log,
+    std.tasks.Tasks, std.sys.Poll, std.sys.Env, std.sys.Process, product.Naming,
+}
+
+/// Runs `body` with a line for its panel, and ends the engine after it. Every request that waits for an
+/// answer then is refused.
+@inline
+pub fn with_line<R>(setup: agent.AcpSetup, body: |Line| -> R) -> R needs { EngineHost } {
+    let line = Line { starts: std.sync.Channel.new<()>(1), slot: std.sync.Mutex.new(Slot { handle: .None, closed: false }) }
+    let result = scope {
+        let engine = fork { line.keep_engine(setup) }
+        let result = body(line)
+        line.hang_up()
+        engine.join_ok()
+        result
+    }
+    let Line { starts, slot } = move line
+    std.sync.Channel.release(move starts)
+    let Slot { handle, .. } = std.sync.Mutex.into_inner(move slot)
+    close_handle(move handle)
+    result
+}
+
+priv fn close_handle(move handle: Option<agent.Handle>) {
+    match move handle {
+        .Some(h) => h.close()
+        .None => ()
+    }
+}
+
+/// Starts an engine each time that the panel asks for one, and runs it to its end.
+priv fn Line.keep_engine(line: Line, setup: agent.AcpSetup) needs { EngineHost } {
+    while (try line.starts.recv()) is .Ok(_) {
+        let (handle, link) = agent.connect(.Acp)
+        if line.put(move handle) { agent.run(link, setup, core.path.Finder.new()) }
+        link.close()
+    }
+}
+
+/// False when the window closed.
+priv fn Line.put(line: Line, move handle: agent.Handle) -> bool {
+    let (open, old) = line.slot.with { mut s =>
+        let given: Option<agent.Handle> = .Some(move handle)
+        if s.closed { (false, move given) } else { (true, std.mem.replace<Option<agent.Handle>>(mut s.handle, move given)) }
+    }
+    close_handle(move old)
+    open
+}
+
+priv fn Line.hang_up(line: Line) {
+    line.starts.close()
+    let handle = line.slot.with { mut s =>
+        s.closed = true
+        std.mem.replace<Option<agent.Handle>>(mut s.handle, .None)
+    }
+    close_handle(move handle)
+}
+
+/// Gives the engine what `p` asked for, and gives back what the engine did.
+pub fn Line.attend(line: Line, mut p: Panel) -> (Vec<Msg>, u64) {
+    let out: Vec<Msg> = []
+    for request in std.mem.take(mut p.requests) {
+        match request {
+            .Connect => {
+                // The one that stopped must not say again that it stopped.
+                close_handle(move line.slot.with { mut s => std.mem.replace<Option<agent.Handle>>(mut s.handle, .None) })
+                let _ = line.starts.try_send(())
+            }
+            .Send { command } => out.push(.Delivered { command: command.clone(), error: line.send(command) })
+        }
+    }
+    let (events, stopped) = line.slot.with { mut s =>
+        match s.handle {
+            .Some(h) => (h.take_events(), h.is_stopped())
+            .None => (Vec.new<agent.Event>(), false)
+        }
+    }
+    if !events.is_empty() { out.push(.Events { events: move events }) }
+    if stopped && !(p.run is .Disconnected) { out.push(.Stopped) }
+    (move out, if p.run is .Running | .Starting { BUSY_MS } else { IDLE_MS })
+}
+
+/// Why the engine did not take the command.
+priv fn Line.send(line: Line, command: agent.Command) -> Option<str> {
+    line.slot.with { mut s =>
+        match s.handle {
+            .Some(h) => match try h.send(command.clone()) { .Ok(_) => .None, .Err(e) => .Some("$e") }
+            .None => .Some("The agent did not start yet. Try again.")
+        }
+    }
+}

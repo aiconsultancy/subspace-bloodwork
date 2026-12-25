@@ -1,0 +1,162 @@
+/// Markdown as blocks to draw.
+///
+/// `ui` gives one style to a text node, so a block has one style and the marks inside it become plain
+/// text: code keeps its backticks, and a link shows its address.
+namespace chat
+
+@derive(Eq, Show)
+pub enum Block {
+    Paragraph { text: str }
+    Heading { level: u64, text: str }
+    /// `depth` starts at 1. `marker` is a bullet, a number or a check box.
+    Item { depth: u64, marker: str, text: str }
+    Quote { text: str }
+    Code { language: str, text: str }
+    /// A table as lines with aligned columns, for a fixed-width font.
+    Table { text: str }
+    Rule
+}
+
+/// Text that can grow. A finished block is read one time: only the last block is read again when
+/// more text arrives.
+@derive(Eq)
+pub struct Reply {
+    pub source: str = ""
+    /// The finished blocks.
+    pub done: Vec<Block> = []
+    /// The blocks of the text that can still change.
+    pub open: Vec<Block> = []
+    /// Where the text of `open` starts in `source`.
+    priv at: u64 = 0
+}
+
+pub fn Reply.new() -> Reply { Reply {} }
+
+pub fn Reply.append(mut r: Reply, more: str) {
+    r.source.push(more)
+    let (blocks, last) = read_blocks(r.source[r.at..])
+    // A top-level block is finished when another one follows it.
+    for part in blocks { if part.start < last { r.done.push(part.block.clone()) } }
+    r.open = [part.block.clone() for part in blocks if part.start >= last]
+    r.at += last
+}
+
+/// A block, and where the top-level block that holds it starts.
+priv struct Part { block: Block, start: u64 }
+
+/// The blocks of `text`, and where the last top-level block starts.
+priv fn read_blocks(text: str) -> (Vec<Part>, u64) {
+    let parts: Vec<Part> = []
+    let last: u64 = 0
+    md.parse_events(text, .Gfm) { batch, inlines =>
+        let quotes: u64 = 0
+        let lists: Vec<md.ListKind> = []
+        let marker = ""
+        let start: u64 = last
+        for i in 0..batch.events.len {
+            let event = batch.events[i]
+            if quotes == 0 && lists.is_empty() {
+                start = batch.sources[i].start
+                last = start
+            }
+            match event {
+                .Quote { count } => quotes += count
+                .EndQuote { count } => quotes = quotes.saturating_sub(count)
+                .Item { kind, position, task } => {
+                    if position is .First { .. } { lists.push(kind) }
+                    marker = match task {
+                        .Checked => "☑"
+                        .Unchecked => "☐"
+                        .None => match kind { .Bullet => "•", .Ordered { start: n } => "$n." }
+                    }
+                }
+                .EndItem => {}
+                .EndList { count, .. } => for _ in 0..count { let _ = lists.pop() ?? .Bullet }
+                .Heading { level, text: span } => parts.push(Part { block: .Heading { level, text: plain(mut inlines, span.slice(batch.text)) }, start })
+                .Para { text: span, .. } => {
+                    let said = plain(mut inlines, span.slice(batch.text))
+                    let block: Block = if !lists.is_empty() { .Item { depth: lists.len(), marker: marker.clone(), text: said } }
+                        else if quotes > 0 { .Quote { text: said } }
+                        else { .Paragraph { text: said } }
+                    marker = ""
+                    parts.push(Part { block, start })
+                }
+                .Rule => parts.push(Part { block: .Rule, start })
+                .Code { info, text: span } => {
+                    let words: Vec<str> = utf8(info.slice(batch.text)).trim().split(" ")
+                    let code = utf8(span.slice(batch.text))
+                    parts.push(Part { block: .Code { language: words[0].clone(), text: if code.ends_with("\n") { code[0..code.len() - 1].clone() } else { code } }, start })
+                }
+                .Raw { text: span } => parts.push(Part { block: .Paragraph { text: utf8(span.slice(batch.text)) }, start })
+                .Table { text: span, layout } => {
+                    let source = span.slice(batch.text)
+                    let head: Vec<str> = [plain_cell(mut inlines, batch.columns[c].cell.slice(source)) for c in layout.start..layout.end]
+                    let rows: Vec<Vec<str>> = [head]
+                    for line in std.text.lines(utf8(source[layout.body..])) {
+                        let cells: Vec<md.Span> = []
+                        md.split_table_row(line, mut cells)
+                        rows.push([plain_cell(mut inlines, cell.slice(line)) for cell in cells])
+                    }
+                    parts.push(Part { block: .Table { text: aligned(rows) }, start })
+                }
+            }
+        }
+    }
+    (parts, last)
+}
+
+priv fn utf8(bytes: [u8]) -> str { std.text.from_utf8_lossy(bytes) }
+
+priv fn plain(mut inlines: md.Inlines, text: [u8]) -> str {
+    let out = Plain {}
+    inlines.parse(text) { ev => out.add(ev) }
+    out.text
+}
+
+priv fn plain_cell(mut inlines: md.Inlines, text: [u8]) -> str {
+    let out = Plain {}
+    inlines.parse_cell(text) { ev => out.add(ev) }
+    out.text
+}
+
+/// Collects the text of inline events.
+priv struct Plain { text: str = "", links: Vec<(u64, str)> = [] }
+
+priv fn Plain.add(mut p: Plain, ev: md.Inline) {
+    match ev {
+        .Text { text } | .Html { text } => p.text.push(utf8(text))
+        .Code { text } => p.text.push("`${utf8(text)}`")
+        .Autolink { text, .. } => p.text.push(utf8(text))
+        .Open { .. } | .Close { .. } => {}
+        .Link { dest, .. } | .Image { dest, .. } => p.links.push((p.text.len(), utf8(dest)))
+        .EndLink | .EndImage => if (try p.links.pop()) is .Ok(link) {
+            // The address shows, so a link cannot name another place than it opens.
+            if p.text[link.0..] != link.1 { p.text.push(" (${link.1})") }
+        }
+        .Break { kind } => p.text.push(if kind is .Hard { "\n" } else { " " })
+    }
+}
+
+/// The rows as lines, each column as wide as its widest cell.
+priv fn aligned(rows: Vec<Vec<str>>) -> str {
+    let widths: Vec<u64> = []
+    for row in rows {
+        for c in 0..row.len() {
+            let w = std.text.char_count(row[c])
+            if c == widths.len() { widths.push(w) } else if w > widths[c] { widths[c] = w }
+        }
+    }
+    let out = ""
+    for r in 0..rows.len() {
+        if r > 0 { out.push("\n") }
+        for c in 0..rows[r].len() {
+            if c > 0 { out.push("  ") }
+            if c + 1 == rows[r].len() { out.push(rows[r][c]) } else { std.text.push_pad_end(mut out, rows[r][c], widths[c], std.text.Char(' ')) }
+        }
+        if r == 0 {
+            out.push("\n")
+            for c in 0..widths.len() { out.push(if c > 0 { "  ${"─".repeat(widths[c])}" } else { "─".repeat(widths[c]) }) }
+        }
+    }
+    out
+}
