@@ -5,6 +5,7 @@
 namespace demo
 
 /// The state of the script. The lines from the app come from another task.
+@derive(Copy)
 priv struct Script {
     next_id: u64 = 100
     cancelled: bool = false
@@ -36,7 +37,7 @@ priv const ANSWER: str = """
     """
 
 /// Runs the scripted agent until its input closes.
-pub fn scripted_agent() needs { std.sys.Stdio, std.tasks.Tasks, std.sys.Clock } {
+pub fn scripted_agent() needs { std.sys.Stdio, std.tasks.Tasks } {
     let input = std.sync.Channel.new<str>(64)
     scope {
         let reader = fork { read_lines(input) }
@@ -99,7 +100,7 @@ priv fn id_of(value: std.json.Value) -> str {
 
 priv fn pause(ms: u64) { let _ = std.sync.WaitFlag.new().wait_timeout(ms * 1_000_000) }
 
-priv fn Script.serve(mut s: Script, input: std.sync.Channel<str>) needs { std.sys.Stdio, std.sys.Clock } {
+priv fn Script.serve(mut s: Script, input: std.sync.Channel<str>) needs { std.sys.Stdio } {
     while !s.ended {
         let record = s.receive(input)
         let id = id_of(record)
@@ -133,7 +134,7 @@ priv fn chunk(kind: str, text: str) needs { std.sys.Stdio } {
     update("{\"sessionUpdate\":\"$kind\",\"content\":{\"type\":\"text\",\"text\":${std.json.encode(text)}}}")
 }
 
-priv fn Script.turn(mut s: Script, input: std.sync.Channel<str>, text: str) needs { std.sys.Stdio, std.sys.Clock } {
+priv fn Script.turn(mut s: Script, input: std.sync.Channel<str>, text: str) needs { std.sys.Stdio } {
     let words: Vec<str> = text.split(" ")
     match words[0] {
         "stream" => s.stream(input, number(words, 1, 200), number(words, 2, 0))

@@ -147,8 +147,7 @@ priv fn rest_view(p: Panel, row: Row, t: dashboard.Tokens, mut v: ui.View<Msg>) 
             let ink = if call.status is .Failed { t.red } else { t.muted }
             fold(mut v, row.key, tool_label(call), call.shown_detail(), tool_state(call.status), ink, open, t)
             if open {
-                let limit = v.style(ui.Style { clip_children: true })
-                v.scroll("result", ui.Box { max_h: RESULT_H, style: limit }) { mut v =>
+                v.scroll("result", ui.Box { max_h: RESULT_H, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
                     code_box(mut v, "box", if call.result == "" { "No result yet." } else { call.result.clone() }, ink, t)
                 }
             }

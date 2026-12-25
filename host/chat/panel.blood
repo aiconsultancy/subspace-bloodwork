@@ -146,6 +146,7 @@ pub fn update(mut p: Panel, move msg: Msg, mut out: dashboard.Outbox<Msg>) {
         .Reconnect => if p.can_reconnect() {
             p.error = .None
             p.cards = []
+            abort_calls(mut p.rows)
             p.connected = false
             p.run = .Starting
             p.connect()
@@ -251,6 +252,7 @@ priv fn Panel.receive_chat(mut p: Panel, event: agent.ChatEvent, mut out: dashbo
 /// The turn ended, and its open requests with it. A chat that ends before it was ready did not start.
 priv fn Panel.end(mut p: Panel) {
     p.cards = []
+    close_streams(mut p.rows)
     match p.run {
         .Running => p.run = .Idle
         .Starting => p.disconnect()
@@ -262,9 +264,8 @@ priv fn Panel.end(mut p: Panel) {
 priv fn Panel.disconnect(mut p: Panel) {
     p.cards = []
     p.run = .Disconnected
-    for row in mut p.rows {
-        if row.call is .Some(call) && call.status is .Running { row.call = .Some(agent.ToolCall { status: .Aborted, ..call.clone() }) }
-    }
+    close_streams(mut p.rows)
+    abort_calls(mut p.rows)
     if p.error is .None { p.error = .Some("${p.engine} is not running. Click Reconnect to start it again.") }
 }
 

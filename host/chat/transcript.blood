@@ -64,10 +64,25 @@ pub fn append(mut rows: Vec<Row>, kind: agent.EntryKind, text: str) {
             return
         }
     }
-    let id = "$STREAM${rows.len()}"
+    let n = rows.len()
+    while rows.any({ known => known.key == "$STREAM$n" }) { n += 1 }
+    let id = "$STREAM$n"
     let row = Row { id: id.clone(), key: id, kind, text: Reply.new() }
     row.push(text)
     rows.push(row)
+}
+
+/// Keeps the text that has no complete row, such as that of an agent that ended. A later row does not
+/// take its place.
+pub fn close_streams(mut rows: Vec<Row>) {
+    for row in mut rows { if is_streaming(row.id) { row.id = "ended-${row.id}" } }
+}
+
+/// Marks the calls that nobody finishes any more.
+pub fn abort_calls(mut rows: Vec<Row>) {
+    for row in mut rows {
+        if row.call is .Some(call) && call.status is .Running { row.call = .Some(agent.ToolCall { status: .Aborted, ..call.clone() }) }
+    }
 }
 
 /// How many finished blocks draw as one part.

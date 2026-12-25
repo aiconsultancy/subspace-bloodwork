@@ -228,6 +228,17 @@ test "an agent that ends while it starts leaves its reason and Reconnect" {
     assert p.requests == [Request.Connect]
 }
 
+test "text without a complete row stays when the next turn has one" {
+    let p = ready_panel()
+    p.hear(.Delta { kind: .Thinking, text: "Half a thought" })
+    p.hear(.Delta { kind: .Assistant, text: "Half an answer" })
+    p.hear(.TurnDone)
+    assert !is_streaming(p.rows[0].id) && !is_streaming(p.rows[1].id)
+    p.hear(.Delta { kind: .Assistant, text: "The next" })
+    p.hear(.Entry { entry: row("acp:9:text", .Assistant { text: "The next answer" }) })
+    assert [r.text.source.clone() for r in p.rows] == ["Half a thought", "Half an answer", "The next answer"]
+}
+
 test "Reconnect does nothing during a turn or without an error" {
     let p = ready_panel()
     p.tell(.Reconnect)
