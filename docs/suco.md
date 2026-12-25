@@ -111,6 +111,77 @@ After each change to one of these files you must trust it again.
 Other people can add them with `suco add aiconsultancy/subspace-bloodwork`. Their names
 then start with the owner: `aiconsultancy/map-rust-crate`.
 
+### The plugin in OpenCode
+
+Tested on 25 December 2026 with OpenCode 2.3.0 and 2.6.7 and suco 8b258cc, in a sandbox with
+its own home folder, network and processes. `opencode plugin add` does not accept a folder, so
+add the folder to the configuration. This keeps a copy of the file:
+
+```sh
+suco=/path/to/suco                       # a clone, after `bun install --production`
+f=~/.config/opencode/opencode.json
+cp -p "$f" "$f.before-suco"
+jq --arg p "$suco" '.plugins += [$p]' "$f.before-suco" > "$f.new" &&
+  chmod 600 "$f.new" && mv "$f.new" "$f"
+opencode mcp list                        # in the folder of a project: "suco  connected"
+```
+
+To go back:
+
+```sh
+cp -p "$f.before-suco" "$f.new" && mv "$f.new" "$f"
+```
+
+OpenCode reads the file at once. In both directions the service kept its process, and a
+command, a call to another MCP server, an answer, a subagent and a command in the background
+all finished. An open question to the user stayed open when the plugin was added. Not tested:
+an open question when you go back, and an open request for permission.
+
+Two other actions do stop work:
+
+- **`opencode reload` drops an open question.** The rest of the work goes on.
+- **A terminal with another version of OpenCode replaces the service.** Opening 2.6.7 while
+  the service was 2.3.0 ended a session at work. `opencode run`, `mcp list` and `reload` of
+  2.6.7 did not. Compare `opencode --version` with
+  `jq -r .version ~/.local/state/opencode/service.json` first.
+
+**When a change works.** Suco reads its source and its abilities when it starts, and there is
+one suco for each open project.
+
+| Change | A project that you open after it | A project that is open |
+| --- | --- | --- |
+| Source of suco, or its skill | New at once | Old, also in a new session, until `opencode reload` |
+| An ability, after `suco add` | Not tested | Old until `opencode reload` |
+| Half of an edit, which does not parse | No suco tools. The rest of OpenCode works | No effect until `opencode reload`, then no suco tools |
+
+In a project that you open after a change, 2.6.7 can show the old descriptions of the tools in
+the first step, but it runs the new code. After you correct the half edit, 2.6.7 connects again at the next call. 2.3.0 needs another
+`opencode reload`.
+
+Nothing tells you that a project still has the old version. The compiled copy in
+`node_modules/.suco` was never old: its name is a hash of the sources, the lock file and the
+version of Bun, and suco runs from source until the new copy is ready. Only a change by hand
+in `node_modules` goes unseen. So point the plugin at a clone that you do not edit.
+
+**What it costs.** Tokens are from the token counter of the API.
+
+| | OpenCode 2.3.0 | OpenCode 2.6.7 |
+| --- | --- | --- |
+| Added to the first request of each session | 1,938 | 364 |
+| The same, if there is another MCP server | 1,699 | 364 |
+
+The skill adds 1,226 when an agent loads it. One search for a tool can add much more: 8,352
+tokens in one run with the abilities of this repository, because each result has its full
+contract. Each open project has a suco process with 29 MB of its own memory, or 52 MB when it
+runs from source. The compiled copy is 171 MB on disk.
+
+**With two repositories.** One small ability was used from two repositories, and then its rule
+changed. A script that was copied into both was right in the repository with the edit, and
+wrong in the other without a message. The ability was right in both after a commit, `suco add`
+and `opencode reload`. A skill with the same script in `~/.agents/skills` was right in both at
+once. So for several repositories of one person on one computer, that skill is the smaller
+solution.
+
 ## The abilities
 
 ### land-pr
@@ -404,10 +475,10 @@ its modules, for the file and line of each test, and for the gate.
 
 ## Do agents find them?
 
-Suco has a skill that tells an agent when to look for an ability, and `suco remind`, in a
-[draft pull request](https://github.com/aiconsultancy/suco/pull/37), puts two lines in
-`AGENTS.md`. A small model, `claude-haiku-latest`, answered one question in each new session.
-It got only the text and the request of a user, not the tools.
+Suco has a skill that tells an agent when to look for an ability, and `suco remind`, from
+[suco #37](https://github.com/aiconsultancy/suco/pull/37), puts two lines in `AGENTS.md`. A
+small model, `claude-haiku-latest`, answered one question in each new session. It got only the
+text and the request of a user, not the tools.
 
 **The skill.** The model chose from nine skills, with the description of the suco skill as it
 is, and with the one proposed below.
