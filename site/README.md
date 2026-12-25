@@ -15,7 +15,7 @@ GITHUB_TOKEN=$(gh auth token) bun site/build.ts   # writes site/dist
 | --- | --- |
 | Prose | `content/*.md` |
 | Changelog | Git history and merged pull requests |
-| Crate table and tubes | `parity.json`; a crate with a `package.blood` and no entry, or a `todo` entry, shows as partial |
+| Crate table and tubes | `parity.json`; a crate with a `package.blood` and no entry, or a `todo` entry, shows as partial. A `deferred` crate does not count in the scope, and the page takes the reason for the smaller scope from its `note`. A status that the site does not know shows as its name |
 | Porting order | `content/crates.json` |
 | Code examples | `### Idiom:` sections in merged pull requests |
 | Suco abilities | `abilities/*/contract.ts` |

@@ -1,5 +1,5 @@
 // Drawings: the wordmark, the mark, and the sample tubes that show parity.
-import type { Crate } from "./data.ts";
+import { statusClass, type Crate } from "./data.ts";
 import { html, raw, type Raw } from "./html.ts";
 
 /** A liquid level in a circle: a flat chord with a slight meniscus. */
@@ -40,10 +40,13 @@ export function share(crate: Pick<Crate, "status" | "tests" | "ported">): number
 /** A tick marks a ported crate, so that ported and partial differ in shape and not only in level. */
 const tick = (y: number) => `<path class="tick" d="M5.4 ${y}l1.9 1.9 3.3-3.9"/>`;
 
+/** Two bars mark a deferred crate. */
+const pause = (y: number, length: number) => `<path class="pause" d="M6.3 ${y}v${length}M9.7 ${y}v${length}"/>`;
+
 /** A small ring for a table row. It fills like a tube. */
 export const ring = (crate: Pick<Crate, "status" | "tests" | "ported">) => {
   const fill = crate.status === "ported" ? level(8, 8, 5.9, 1) + tick(8.2) : level(8, 8, 4.4, share(crate) && Math.max(0.35, share(crate)));
-  return raw(`<svg class="ring ${crate.status}" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6.6"/>${fill}</svg>`);
+  return raw(`<svg class="ring ${statusClass(crate.status)}" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6.6"/>${fill}${crate.status === "deferred" ? pause(5.5, 5) : ""}</svg>`);
 };
 
 /** One crate as a tube that hangs from the rack. Its length is the square root of its Rust lines. */
@@ -55,8 +58,8 @@ export function tube(crate: Crate, longest: number): Raw {
   const surface = bottom - 1.5 - Math.max(6, (length - 9) * fill);
   const inside = `M4.5 6V${bottom - 5}a3.5 3.5 0 0 0 7 0V6Z`;
   const id = `level-${crate.name}`;
-  return html`<svg class="tube ${crate.status}" viewBox="0 0 16 ${length}" aria-hidden="true">${
+  return html`<svg class="tube ${statusClass(crate.status)}" viewBox="0 0 16 ${length}" aria-hidden="true">${
     fill > 0 &&
     html`<clipPath id="${id}"><path d="${raw(inside)}"/></clipPath><g clip-path="url(#${id})"><path class="fluid" d="M0 ${surface.toFixed(1)}Q8 ${(surface + 2).toFixed(1)} 16 ${surface.toFixed(1)}V${length}H0Z"/></g>${crate.status === "ported" && raw(tick(surface + 5))}`
-  }<path class="glass" d="M1 1.5H15M2.5 1.5V${(bottom - 5.5).toFixed(1)}a5.5 5.5 0 0 0 11 0V1.5"/></svg>`;
+  }<path class="glass" d="M1 1.5H15M2.5 1.5V${(bottom - 5.5).toFixed(1)}a5.5 5.5 0 0 0 11 0V1.5"/>${crate.status === "deferred" && raw(pause(6.5, 7))}</svg>`;
 }
