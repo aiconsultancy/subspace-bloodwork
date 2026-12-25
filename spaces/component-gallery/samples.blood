@@ -66,7 +66,8 @@ priv fn sample(name: str, s: Values, t: dashboard.Tokens, mut v: ui.View<Msg>) {
                 ui.kit.tabs(mut v, "tabs", ["Overview", "Files", "Checks"], s.number("tab", 0.0).to_u64(), .Pill, kit) { i => .Number { key: "tab", value: i.to_f32() } }
             }
         }
-        "toggle::switch" | "toggle::toggle_row" => state(mut v, "A setting, and one that the person cannot change", t) { mut v =>
+        // The GPUI Kit card shows the shared switch too, as in the source: only `dashboard` builds one.
+        "toggle::switch" | "toggle::toggle_row" | "gpui_kit::component::switch::Switch" => state(mut v, "A setting, and one that the person cannot change", t) { mut v =>
             dashboard.toggle_row(mut v, "wrap", "Wrap titles", .new(s.flag("wrap", false), false), t, .Flag { key: "wrap" })
             dashboard.toggle_row(mut v, "locked", "Required by the product", .LockedOn, t, .Nothing)
         }
@@ -170,9 +171,6 @@ priv fn sample(name: str, s: Values, t: dashboard.Tokens, mut v: ui.View<Msg>) {
         }
         "gpui_kit::component::separator::Separator" => state(mut v, "Horizontal", t) { mut v => ui.kit.divider_h(mut v, "line", kit) }
         "gpui_kit::component::spinner::Spinner" => state(mut v, "Busy", t) { mut v => ui.kit.spinner(mut v, "spinner", 18.0, t.accent) }
-        "gpui_kit::component::switch::Switch" => state(mut v, "A choice that you can change", t) { mut v =>
-            ui.kit.switch(mut v, "switch", "Notifications", s.flag("switch", false), .Flag { key: "switch" }, kit)
-        }
         "gpui_kit::component::group_box::GroupBox" => state(mut v, "A title over its content", t) { mut v =>
             ui.kit.card_titled(mut v, "group", "Update", "Fixture version 1.2.3", .Default, kit) { mut v =>
                 dashboard.body_text(mut v, "text", "The app is up to date.", t.fg, t)

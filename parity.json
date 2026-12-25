@@ -286,8 +286,9 @@
       "package": "component-gallery-board",
       "rust_lines": 15017,
       "rust_tests": 54,
-      "ported_tests": 0,
-      "status": "todo"
+      "ported_tests": 13,
+      "status": "partial",
+      "note": "Ported: the catalogue, the filter, the cards and 42 live samples. The other samples and the check of the used flags are not."
     }
   ],
   "vendored": [
