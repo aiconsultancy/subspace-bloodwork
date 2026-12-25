@@ -1,0 +1,67 @@
+namespace shell
+
+priv fn board_map(entries: Vec<(str, bool)>) -> std.BTreeMap<str, bool> {
+    let out = std.BTreeMap.new<str, bool>()
+    for (id, on) in entries { out.insert(id.clone(), on) }
+    out
+}
+
+test "board choices resolve product defaults and preserve untouched overrides" {
+    let before = board_map([("release-off", true), ("release-off-explicit", false), ("unknown", true), ("explicit-on-default-off", true)])
+    let saved = merge_board_values(before, [
+        SpaceChoice { id: "missing-default-off", on: true, default_on: false }
+        SpaceChoice { id: "explicit-on-default-off", on: false, default_on: false }
+    ])
+    assert saved.get_cloned("release-off") == .Some(true)
+    assert saved.get_cloned("release-off-explicit") == .Some(false)
+    assert saved.get_cloned("missing-default-off") == .Some(true)
+    assert !saved.contains("explicit-on-default-off")
+    assert saved.get_cloned("unknown") == .Some(true)
+}
+
+test "unavailable saved choices fall back" {
+    assert saved_theme_or_default(.Some("Missing"), dashboard.THEMES, .Serum) == (dashboard.Theme.Serum, true)
+    assert saved_theme_or_default(.None, dashboard.THEMES, .Serum) == (dashboard.Theme.Serum, false)
+    assert saved_theme_or_default(.None, dashboard.THEMES, .Plasma) == (dashboard.Theme.Plasma, false)
+}
+
+test "a partial save says what was written" {
+    assert partial_save_message("disk full", false) == "disk full"
+    let partial = partial_save_message("disk full", true)
+    assert partial.contains("Service settings were saved")
+    assert partial.ends_with("disk full")
+}
+
+test "a save keeps every other value in both files" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, core.former_ids.Installed.Live, core.config.ChatDefault.Live } {
+        put(CONFIG, r#"{"chat":{"engine":"pi"},"boards":{"gone":false},"future":{"keep":7},"boardOrder":["right","left"]}"#)?
+        put(STATE, r#"{"board.layout":"wide","number":7}"#)?
+        let store = Store.new(CONFIG, STATE)
+        let _ = store.serve(.Open)
+        let reply = store.serve(.Save { theme: .Plasma, density: .Compact, spaces: [SpaceChoice { id: "left", on: false, default_on: true }] })
+        assert reply == .Some(.Saved)
+        let config = std.json.Value.parse(text_of(CONFIG))?
+        assert config == std.json.Value.parse(r#"{"chat":{"engine":"pi"},"boards":{"gone":false,"left":false},"future":{"keep":7},"boardOrder":["right","left"]}"#)?
+        let state = std.json.Value.parse(text_of(STATE))?
+        assert state == std.json.Value.parse(r#"{"appearance.row-spacing":"compact","appearance.theme":"plasma","board.layout":"wide","number":7}"#)?
+        let saved = store.load()
+        assert saved.choices.order == ["right", "left"]
+        assert saved.theme is .Plasma && saved.density is .Compact
+    }
+}
+
+test "a start shows what the files hold and the app cannot use" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, core.former_ids.Installed.Live, core.config.ChatDefault.Live } {
+        put(CONFIG, r#"{"boards":{"left":"no"}}"#)?
+        put(STATE, r#"{"appearance.theme":"one-dark"}"#)?
+        let saved = Store.new(CONFIG, STATE).load()
+        assert saved.theme is .Serum && saved.choices.enabled.is_empty()
+        assert saved.notices.len() == 2
+        assert saved.notices[0].starts_with("Config: $CONFIG: boards.left: ")
+        assert saved.notices[1] == "saved theme is unavailable; using Serum (dark)"
+        let r = rig()?
+        r.app.restore(saved)
+        r.send(.Start)
+        assert r.app.toasts.len() == 2
+    }
+}

@@ -27,6 +27,11 @@ pub fn Theme.kit(t: Theme) -> ui.tokens.Theme { match t { .Serum => .Dark, .Plas
 @derive(Eq, Show, Copy)
 pub enum Density { Compact, Regular }
 
+/// The key in stored settings.
+pub fn Density.id(d: Density) -> str { match d { .Compact => "compact", .Regular => "regular" } }
+
+pub fn Density.from_id(id: str) -> Option<Density> { match id { "compact" => .Some(.Compact), "regular" => .Some(.Regular), _ => .None } }
+
 /// A named colour. Spaces choose a tone; the theme decides the colour.
 @derive(Eq, Show, Copy)
 pub enum Tone { Fg, Strong, Muted, Accent, Red, Yellow, Green, Blue }
