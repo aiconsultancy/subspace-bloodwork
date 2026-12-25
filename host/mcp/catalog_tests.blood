@@ -1,0 +1,147 @@
+namespace mcp_server
+
+priv bundle NoServices = {
+    agent_tools.Approval.Unattended, agent_tools.CallMonitor.None, agent_tools.WebReader.Denied, SearchTools.None,
+}
+
+priv fn board(id: str) -> Board { Board { id: id.clone(), title: id.clone() } }
+
+priv fn github_and_irc() -> Vec<agent_tools.ToolSpec> {
+    [agent_tools.fixture.read_tool("github", "github_read"), agent_tools.fixture.read_tool("irc", "irc_read")]
+}
+
+/// The names that a product with `boards` serves, or why it serves none.
+priv fn names(boards: [Board], requested: [str]) -> Result<Vec<str>, str> {
+    provide { NoServices, agent_tools.Tools.None, agent_tools.fixture.EchoTools(github_and_irc()) } {
+        match try served_catalog(boards, requested) {
+            .Ok(grouped) => .Ok(grouped.served.tools.names()),
+            .Err(error) => .Err("$error"),
+        }
+    }
+}
+
+priv fn error_of(move result: Result<Vec<str>, str>) -> str { result.err() ?? "" }
+
+test "boards limit the catalog in product order and unknown boards fail" {
+    let boards: Vec<Board> = [board("github"), board("irc"), board("terminal")]
+    // The web reader follows the board tools on every surface.
+    assert names(boards.view_of(), []) == .Ok(["github_read", "irc_read", "web_read"])
+    assert names(boards.view_of(), ["irc", "github"]) == .Ok(["github_read", "irc_read", "web_read"])
+    assert names(boards.view_of(), ["irc"]) == .Ok(["irc_read", "web_read"])
+    let unknown = error_of(names(boards.view_of(), ["missing"]))
+    assert unknown.contains("no active board missing") && unknown.contains("turned it off")
+    assert unknown.contains("github, irc, terminal")
+    assert error_of(names(boards.view_of(), ["terminal"])).contains("no agent tools")
+}
+
+test "a board the config file disabled is absent and cannot be asked for" {
+    // The shell leaves a disabled board out of the boards before it serves.
+    assert names([board("github")], []) == .Ok(["github_read", "web_read"])
+    assert error_of(names([board("github")], ["irc"])).contains("no active board irc")
+    assert error_of(names([], [])).contains("no agent tools")
+}
+
+priv fn turned_off(group: str) -> core.config.McpSettings {
+    let settings = core.config.McpSettings.new()
+    settings.groups.insert(group.clone(), false)
+    settings
+}
+
+test "grouped inventory matches served tools and does not change chat" {
+    let boards: Vec<Board> = [board("github"), board("irc")]
+    let settings = turned_off("github")
+    provide { NoServices, agent_tools.Tools.None, agent_tools.fixture.EchoTools(github_and_irc()) } {
+        let grouped = GroupedCatalog.build(boards.view_of(), [], settings)?
+        assert grouped.groups()[0].id == "github"
+        assert grouped.groups()[0].tools[0].name == "github_read"
+        assert !grouped.groups()[0].tools[0].served
+        let listed: Vec<str> = []
+        for group in grouped.groups() { for tool in group.tools { if tool.served { listed.push(tool.name.clone()) } } }
+        assert listed == grouped.served_catalog().tools().names()
+        assert listed == ["irc_read", "web_read"]
+        // The switch is for MCP only: chat and the generated commands keep the tool.
+        assert agent_tools.Catalog.current()?.contains("github_read")
+        assert served_catalog(boards.view_of(), [])?.served_catalog().tools().contains("github_read")
+        let refused = (try GroupedCatalog.build(boards.view_of(), ["github"], settings)).err()
+        assert refused is .Some(error) && "$error".contains("mcp.groups.github")
+    }
+}
+
+test "instructions name only the requested boards in product order" {
+    let boards: Vec<Board> = [
+        Board { description: "Pull requests", ..board("github") }, Board { description: "Channels", ..board("irc") },
+    ]
+    provide { NoServices, agent_tools.Tools.None, agent_tools.fixture.EchoTools(github_and_irc()) } {
+        let settings = core.config.McpSettings.new()
+        let all = GroupedCatalog.build(boards.view_of(), [], settings)?.served_catalog().instructions("Subspace")
+        let github = all.find("- github (github): Pull requests.") ?? all.len()
+        let irc = all.find("- irc (irc): Channels. Tools: irc_read (read).") ?? 0
+        assert github < irc
+        let only = GroupedCatalog.build(boards.view_of(), ["irc"], settings)?.served_catalog().instructions("Subspace")
+        assert only.contains("- irc (irc)") && !only.contains("github")
+        assert only.contains("Shared tools: web_read (read).")
+    }
+}
+
+test "application off keeps board tools but not shared tools" {
+    provide { NoServices, agent_tools.Tools.None, agent_tools.fixture.EchoTools(github_and_irc()) } {
+        let grouped = GroupedCatalog.build([Board { help: "# Help", ..board("github") }], [], turned_off("application"))?
+        let served = grouped.served_catalog()
+        assert served.tools().names() == ["github_read"]
+        assert grouped.groups()[1].tools.len() == 2
+        assert grouped.groups()[1].tools.all { tool => !tool.served }
+        // A tool that is off cannot be called either.
+        for name in ["web_read", "board_help"] {
+            let call = agent_tools.Invocation.new(.External, json("{\"action\":\"list\"}"))
+            assert (try served.call(name, call)) is .Err(.UnknownTool { .. })
+        }
+    }
+}
+
+test "a former id never takes the application group s choice" {
+    provide { std.sys.Env.Test, core.config.ChatDefault.Live, core.former_ids.Installed.Live } {
+        let renames = std.BTreeMap.new<str, str>()
+        renames.insert("application", "github")
+        core.former_ids.Installed.install(renames)
+        let (config, _) = core.config.parse(r#"{"mcp":{"groups":{"application":false}}}"#, "config.json")
+        provide { NoServices, agent_tools.Tools.None, agent_tools.fixture.EchoTools(github_and_irc()) } {
+            let grouped = GroupedCatalog.build([Board { help: "# Help", ..board("github") }], [], config.mcp)?
+            assert grouped.served_catalog().tools().names() == ["github_read"]
+        }
+    }
+}
+
+priv fn help_of(id: str) -> agent_tools.Invocation {
+    agent_tools.Invocation.new(.External, json("{\"action\":\"get\",\"board_id\":\"$id\"}"))
+}
+
+test "the help tool serves the documents of the served boards only" {
+    let boards: Vec<Board> = [Board { help: "# GitHub", ..board("github") }, Board { help: "# IRC", ..board("irc") }]
+    assert names(boards.view_of(), []) == .Ok(["github_read", "irc_read", "board_help", "web_read"])
+    assert names(boards.view_of(), ["github"]) == .Ok(["github_read", "board_help", "web_read"])
+    // A board with help and no tools still answers help.
+    assert names([Board { help: "# Terminal", ..board("terminal") }], []) == .Ok(["board_help"])
+    provide { NoServices, agent_tools.Tools.None, agent_tools.fixture.EchoTools(github_and_irc()) } {
+        let only = served_catalog(boards.view_of(), ["github"])?.served_catalog()
+        assert text_at(only.call("board_help", help_of("github"))?, "markdown") == "# GitHub"
+        assert (try only.call("board_help", help_of("irc"))) is .Err(.Help { .. })
+    }
+}
+
+test "two boards with one tool name are refused although one is off" {
+    provide {
+        NoServices, agent_tools.Tools.None,
+        agent_tools.fixture.EchoTools([agent_tools.fixture.read_tool("github", "same"), agent_tools.fixture.read_tool("irc", "same")]),
+    } {
+        let refused = (try GroupedCatalog.build([board("github"), board("irc")], [], turned_off("irc"))).err()
+        assert refused is .Some(error) && "$error" == "Two boards advertise the agent tool same."
+    }
+}
+
+test "the command line server reports the app version" {
+    let app = product.fixture.descriptor(.Stable).validate()?
+    let identity = Identity.of(app, "9.8.7")
+    assert identity.version == "9.8.7"
+    assert identity.name == app.binary_name.as_str()
+    assert identity.title == app.display_name
+}

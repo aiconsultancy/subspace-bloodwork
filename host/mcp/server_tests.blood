@@ -1,0 +1,146 @@
+namespace mcp_server
+
+/// `value` as a client gets it.
+priv fn encoded_result(name: str, value: std.json.Value) -> mcp.Tool.Result { call_result(name, .Ok(value.clone())) }
+
+test "bundled help image uses mcp image content only for help" {
+    let image = agent_tools.HelpImage {
+        id: "dashboard",
+        caption: "Synthetic dashboard",
+        media_type: "image/png",
+        bytes: b"\x89PNG\r\n\x1a\ntest".to_vec(),
+    }
+    let value = agent_tools.encoded(image.reply("lab")?)?
+    let help = encoded_result("board_help", value)
+    assert help.content.len() == 2
+    assert help.content[1] is .Image { data_base64, mime_type } && mime_type == "image/png" && data_base64.len() > 8
+    let ordinary = encoded_result("ordinary_read", value)
+    assert ordinary.content.all { block => block is .Text { .. } }
+}
+
+test "tools carry their schema title and access hints" {
+    let write = mcp_tool(tool("github", "github_write", "Write GitHub", .Write))
+    assert write.name == "github_write"
+    assert write.title == .Some("Write GitHub")
+    assert text_at(json(write.input_schema.as_str()), "type") == "object"
+    let hints = write.annotations ?? mcp.Tool.Annotations {}
+    assert hints.read_only_hint == .Some(false)
+    assert hints.destructive_hint == .Some(true)
+    assert hints.idempotent_hint == .Some(false)
+    let read = mcp_tool(tool("github", "github_read", "Read GitHub", .Read)).annotations ?? mcp.Tool.Annotations {}
+    assert read.read_only_hint == .Some(true)
+    assert read.destructive_hint is .None
+}
+
+test "objects are structured other values are text and failures are errors" {
+    let object = encoded_result("read", json(r#"{"id":7}"#))
+    assert object.structured is .Some(found) && found.as_str() == r#"{"id":7}"#
+    assert !object.is_error()
+    let list = encoded_result("read", json("[1,2]"))
+    assert list.structured is .None
+    assert list.content == [mcp.Content.Text { text: "[1,2]" }]
+    let failed = call_result("read", .Err(.RepositoryNotConfigured { repo: "x/y" }))
+    assert failed.is_error()
+    assert failed.content[0] is .Text { text } && text.contains("not configured")
+}
+
+test "unmonitored resource calls forward arguments and result" {
+    provide { NoServices, agent_tools.Tools.None, agent_tools.fixture.EchoTools([agent_tools.fixture.read_tool("test", "echo")]) } {
+        let catalog = ServedCatalog.of(agent_tools.Catalog.current()?)
+        let result = catalog.call("echo", agent_tools.Invocation.new(.External, json(r#"{"ok":true}"#)))?
+        assert result.encode() == r#"{"ok":true}"#
+    }
+}
+
+priv fn call_text(uri: str) -> str {
+    match resource_call(uri) {
+        .Some((name, arguments)) => "$name ${arguments.encode()}",
+        .None => "",
+    }
+}
+
+test "resource uris map to the matching read capability" {
+    assert call_text("subspace://help") == r#"board_help {"action":"list"}"#
+    assert call_text("subspace://search?q=needle&boards=irc,github") == r#"search_content {"query":"needle","boards":["irc","github"]}"#
+    assert call_text("subspace://unknown") == ""
+    assert call_text("subspace://search?q=needle") == ""
+}
+
+test "resource descriptors include only available read surfaces" {
+    let resources = resource_list(true)
+    assert resources.len() == 1
+    assert resources[0].uri == "subspace://help"
+    assert resource_list(false).is_empty()
+}
+
+test "resource template descriptors use rfc6570 uris" {
+    let templates = resource_templates(true, true)
+    assert templates.len() == 2
+    assert templates[0].uri_template == "subspace://search{?q,boards}"
+    assert templates[1].uri_template == "subspace://cache/{board}/{account}/{id}"
+    assert templates.all { template => template.description is .Some(text) && !text.is_empty() }
+}
+
+test "resource template conversion preserves the protocol fields" {
+    assert resource_templates(true, false) == [mcp.Resource.Template {
+        uri_template: "subspace://search{?q,boards}",
+        name: "search",
+        title: .Some("Cached search"),
+        description: .Some("Search cached board content with query and board filters."),
+        mime_type: .Some("application/json"),
+    }]
+}
+
+test "resource templates are empty when indexed capabilities are unavailable" {
+    let catalog = ServedCatalog.of(agent_tools.Catalog.empty())
+    assert resource_templates(catalog.tools.contains(agent_tools.SEARCH_TOOL), catalog.has_cache).is_empty()
+}
+
+priv bundle IndexHost = {
+    std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, search.Visibility.None, search.Reranker.None, search.ReferenceKinds.Live,
+    agent_tools.CallMonitor.None, agent_tools.Approval.Unattended, agent_tools.WebReader.Denied,
+}
+
+test "cache resources follow boards independently of application resources" {
+    provide { IndexHost } {
+        provide { search.Index.Live("/index", "test", ["test"]), SearchTools.Indexed, agent_tools.Tools.None } {
+            let boards: Vec<Board> = [Board { id: "test", title: "Test", help: "# Test" }]
+            let settings = turned_off("application")
+            let served = GroupedCatalog.build(boards.view_of(), [], settings)?.served_catalog()
+            assert served.tools.names().is_empty()
+            let templates = resource_templates(served.tools.contains(agent_tools.SEARCH_TOOL), served.has_cache)
+            assert templates.len() == 1
+            assert templates[0].uri_template == "subspace://cache/{board}/{account}/{id}"
+            settings.groups.insert("test", false)
+            assert !GroupedCatalog.build(boards.view_of(), [], settings)?.served_catalog().has_cache
+        }
+    }
+}
+
+/// The search result for `needle` in the boards `irc` and `chat`.
+priv fn found_needles(settings: core.config.McpSettings) -> str needs { ToolHost } fails { CatalogError, agent_tools.Error } {
+    let boards: Vec<Board> = [Board { id: "irc", title: "IRC" }, Board { id: "chat", title: "Chat" }]
+    let served = GroupedCatalog.build(boards.view_of(), [], settings)?.served_catalog()
+    served.call("search_content", agent_tools.Invocation.new(.External, json(r#"{"query":"needle"}"#)))?.encode()
+}
+
+test "a search reaches only the boards that are served" {
+    provide { IndexHost } {
+        provide { search.Index.Live("/index", "test", ["irc", "chat"]), SearchTools.Indexed, agent_tools.Tools.None } {
+            let ids: Vec<str> = ["irc", "chat"]
+            for id in ids {
+                let scope = search.Scope { app: "test", board: id.clone(), endpoint: "https://example.test", tenant: "t", account: "a" }
+                search.Index.set_policy(id, search.Policy { enabled: true })?
+                search.Index.activate(scope)?
+                search.Index.upsert(scope, [search.Document {
+                    id: "m1", title: "needle in $id", body: "needle", parent_id: .None, kind: "message", navigation: "n",
+                    refreshed_at: std.sys.Clock.wall().ns / 1_000_000_000, payload: .None,
+                }])?
+            }
+            let all = found_needles(core.config.McpSettings.new())?
+            assert all.contains("needle in irc") && all.contains("needle in chat")
+            let one = found_needles(turned_off("chat"))?
+            assert one.contains("needle in irc") && !one.contains("needle in chat")
+        }
+    }
+}

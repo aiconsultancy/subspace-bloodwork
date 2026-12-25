@@ -1,0 +1,208 @@
+/// A read tool, a slow write tool and one client for the tests here.
+namespace mcp_server
+
+priv const MODERN: str = "2026-07-28"
+priv const LEGACY: str = "2025-11-25"
+
+@derive(std.Json)
+@std.Json(tag: "action", rename_all: "snake_case", deny_unknown_fields)
+priv enum EchoRequest {
+    Echo { text: str }
+}
+
+@derive(std.Json)
+@std.Json(tag: "action", rename_all: "snake_case", deny_unknown_fields)
+priv enum NoteOperation {
+    Note { body: str }
+}
+
+priv fn tool(board: str, name: str, title: str, access: agent_tools.Access) -> agent_tools.ToolSpec {
+    agent_tools.ToolSpec {
+        title: title.clone(),
+        access,
+        approval: if access is .Write { .PerCall } else { .NotNeeded },
+        ..agent_tools.fixture.read_tool(board, name)
+    }
+}
+
+/// Lets a test hold a write after its first operation.
+priv shareable service Gate {
+    fn pass()
+    fn wait()
+    fn open()
+    fn arrived() -> u64
+}
+
+priv struct GateState {
+    is_open: bool
+    arrived: u64 = 0
+}
+
+priv fn gate_state(is_open: bool) -> std.sync.Mutex<GateState> { std.sync.Mutex.new(GateState { is_open }) }
+
+priv layer OpenGate(is_open: bool): Gate {
+    let state: std.sync.Mutex<GateState> = gate_state(is_open)
+
+    fn pass() { state.with { mut s => s.arrived += 1 } }
+    fn wait() { while !state.with({ mut s => s.is_open }) { nap() } }
+    fn open() { state.with { mut s => s.is_open = true } }
+    fn arrived() -> u64 { state.with { mut s => s.arrived } }
+}
+
+priv fn nap() { let _ = std.sync.WaitFlag.new().wait_timeout(1_000_000) }
+
+/// The tools `echo_read` and `notes_write` of the board `test`.
+priv layer FixtureTools: agent_tools.Tools needs { agent_tools.Tools, agent_tools.Approval, agent_tools.CallMonitor, Gate } {
+    fn specs() -> Vec<agent_tools.ToolSpec> {
+        agent_tools.listed(agent_tools.Tools.specs(), [
+            tool("test", "echo_read", "Echo", .Read), tool("test", "notes_write", "Notes", .Write),
+        ])
+    }
+    fn call(name: str, invocation: agent_tools.Invocation) -> std.json.Value fails { agent_tools.Error } {
+        match name {
+            "echo_read" => agent_tools.read_call<EchoRequest>(invocation, { request =>
+                let EchoRequest.Echo { text } = request
+                agent_tools.schema.object_of([("text", agent_tools.schema.string(text))])
+            })?,
+            "notes_write" => write_notes(invocation)?,
+            _ => agent_tools.Tools.call(name, invocation)?,
+        }
+    }
+}
+
+/// Each note waits at the gate, so a test can act while a write runs.
+priv fn write_notes(invocation: agent_tools.Invocation) -> std.json.Value
+    needs { agent_tools.Approval, agent_tools.CallMonitor, Gate } fails { agent_tools.Error } {
+    agent_tools.write_batch<NoteOperation, bool>(
+        invocation,
+        { _operations => () },
+        { _operations => true },
+        { _operations, _prepared => "" },
+        { _operations => false },
+        { _index, operation, _prepared =>
+            Gate.pass()
+            Gate.wait()
+            let NoteOperation.Note { body } = operation
+            .Ok(agent_tools.schema.object_of([("body", agent_tools.schema.string(body))]))
+        },
+    )?
+}
+
+priv fn json(text: str) -> std.json.Value { std.json.Value.parse(text) ?? std.json.Value.Null }
+
+/// The value at `path`, whose parts are names and list positions.
+priv fn at(value: std.json.Value, path: str) -> std.json.Value {
+    let found = value.clone()
+    for part in path.split("/") {
+        let index: Option<u64> = try std.num.parse_u64(part)
+        let next: Option<std.json.Value> = match index {
+            .Some(i) if found.is_array() => match found.at_view(i) { .Some(item) => .Some(item.to_owned()), .None => .None },
+            _ => match found.get_view(part) { .Some(item) => .Some(item.to_owned()), .None => .None },
+        }
+        found = next ?? std.json.Value.Null
+    }
+    found
+}
+
+priv fn text_at(value: std.json.Value, path: str) -> str {
+    match at(value, path) { .Str { value: text } => text.clone(), _ => "" }
+}
+
+priv fn number_at(value: std.json.Value, path: str) -> f64 { at(value, path).as_f64() ?? -1.0 }
+
+/// `_meta` of a modern request, with `extra` members such as `,"progressToken":"a"`.
+priv fn meta(extra: str = "") -> str {
+    "\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"$MODERN\",\"io.modelcontextprotocol/clientCapabilities\":{},\"io.modelcontextprotocol/clientInfo\":{\"name\":\"protocol-test\",\"version\":\"1.0.0\"}$extra}"
+}
+
+/// A request whose params are the members `params`.
+priv fn request(id: u64, method: str, params: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"$method\",\"params\":{$params}}" }
+
+priv fn initialize(id: u64) -> str {
+    request(id, "initialize", "\"protocolVersion\":\"$LEGACY\",\"capabilities\":{},\"clientInfo\":{\"name\":\"legacy\",\"version\":\"1\"}")
+}
+
+priv const TWO_NOTES: str = r#""name":"notes_write","arguments":{"operations":[{"action":"note","body":"first"},{"action":"note","body":"second"}]}"#
+
+priv fn identity() -> Identity { Identity { name: "subspace", title: "Subspace", version: "0.1.0" } }
+
+/// What the server wrote.
+pub shareable service Received {
+    /// The next message, or none after ten seconds.
+    fn next() -> Option<str>
+}
+
+priv fn close_messages(move messages: std.sync.Channel<str>) { std.sync.Channel.release(move messages) }
+
+priv fn no_messages() -> std.sync.Channel<str> { std.sync.Channel.new<str>(0) }
+
+/// Keeps the messages of the server for the test.
+priv layer PipeOutput: ClientOutput, Received {
+    let messages: std.sync.Channel<str> = no_messages()
+    defer close_messages(move messages)
+
+    fn write(message: [u8]) -> bool { messages.send(std.text.from_utf8_lossy(message)) is .Ok(_) }
+    fn next() -> Option<str> { messages.recv_timeout(10_000_000_000).ok() }
+}
+
+/// The end of a client.
+pub struct Pipe {
+    steps: std.sync.Channel<Step>
+}
+
+priv fn bytes_of(text: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    out.push_str(text)
+    out
+}
+
+pub fn Pipe.new() -> Pipe { Pipe { steps: std.sync.Channel.new<Step>(STEP_LIMIT) } }
+
+pub fn Pipe.close(move pipe: Pipe) {
+    let Pipe { steps } = move pipe
+    std.sync.Channel.release(move steps)
+}
+
+pub fn Pipe.send(pipe: Pipe, message: str) { let _ = pipe.steps.send(.Line { bytes: bytes_of(message) }) }
+
+/// Each message up to the response to `id`.
+pub fn Pipe.until_response(_pipe: Pipe, id: u64) -> Vec<std.json.Value> needs { Received } {
+    let seen: Vec<std.json.Value> = []
+    while Received.next() is .Some(line) {
+        let message = json(line)
+        let is_last = number_at(message, "id") == id.to_f64()
+        seen.push(message)
+        if is_last { return seen }
+    }
+    []
+}
+
+pub fn Pipe.call(pipe: Pipe, id: u64, method: str, params: str) -> std.json.Value needs { Received } {
+    pipe.send(request(id, method, params))
+    pipe.last(id)
+}
+
+pub fn Pipe.last(pipe: Pipe, id: u64) -> std.json.Value needs { Received } {
+    let seen = pipe.until_response(id)
+    if seen.is_empty() { std.json.Value.Null } else { seen[seen.len() - 1].clone() }
+}
+
+/// Serves `server` to one client while `body` plays it, and answers with what `body` kept. `body` counts as a
+/// parallel task, so the asserts come after.
+priv fn with_client(server: ToolServer, body: |Pipe| -> Vec<std.json.Value> from { body }) -> Vec<std.json.Value> needs { ServerHost, ClientOutput } {
+    let pipe = Pipe.new()
+    let result = scope {
+        let serving = fork {
+            if (try new_session(server)) is .Ok(session) {
+                let own = session
+                let _ = serve_steps(server, mut own, pipe.steps)
+            }
+        }
+        let result = body(pipe)
+        let _ = pipe.steps.send(.End { failure: .None })
+        serving.join_ok()
+        result
+    }
+    pipe.close()
+    result
+}
