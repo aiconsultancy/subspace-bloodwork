@@ -20,7 +20,7 @@ The first word of a message chooses what it does:
 | Message | Effect |
 | --- | --- |
 | `write` | Asks to write a file, with short arguments |
-| `long` | Asks to run a command that is too long for the card, so it can only be denied |
+| `long` | Asks to run a long command. The card shows all of it |
 | `hidden` | Asks to run a command with a line break and a mark that turns the text around |
 | `fail` | A tool call that fails |
 | `stream KIB MS` | Streams so many KiB in pieces of 24 characters, with a pause between them |
@@ -64,8 +64,8 @@ These steps check the app with an installed OpenCode 2. They use your account an
 6. Send `Run the shell command: date`. A card must show the command. Press **Deny**. The agent must say that it
    did not run it.
 7. Send the same message again and press **Allow**. The tool row must become *Done*, and its details must show
-   the date. If the card has no **Allow**, its text was cut: OpenCode also sends a description and a folder, and
-   the engine cuts all of it at 120 characters. Write that down; it is a known gap.
+   the date. The card must show all that OpenCode sent. If it has no **Allow**, OpenCode offered no approval for
+   one time, or sent more than 256 KiB.
 8. Send `Run the shell command: sleep 60`, allow it, and press **Stop**. The turn must end in a few seconds.
 9. Send `Run the shell command: date`, and close the window while the card is open. Then
    `pgrep -af 'opencode acp'` must show no process of the app. Start the app again: the conversation must come

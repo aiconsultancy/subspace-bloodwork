@@ -16,7 +16,7 @@ test "flooded deltas cannot displace approvals or final events" {
     for _ in 0..1000 { queue.push_delta(tab(1), .Assistant, "x ".repeat(512)) }
     // Deltas of one kind join, so fill the rest with events of many chats.
     for chat in 0..1000 { queue.push_delta(tab(chat), .Assistant, "y ") }
-    queue.push(Event.in_chat(tab(1), .Approval { request_id: "one", summary: "exact write" }))
+    queue.push(Event.in_chat(tab(1), .Approval { request: ApprovalRequest.new("one", "exact write") }))
     queue.push(Event.in_chat(tab(1), .TurnDone))
     let events = queue.take()
     assert events.len() <= EVENT_LIMIT
@@ -69,9 +69,20 @@ test "every text of a tool row and an approval is redacted" {
         result: "opaque-service-credential",
     }
     queue.push(Event.in_chat(tab(1), .Entry { entry: TranscriptEntry { id: "1", entry: .Tool { call } } }))
-    queue.push(Event.in_chat(tab(1), .Approval { request_id: "r", summary: "Post opaque-service-credential" }))
+    let request = ApprovalRequest {
+        parts: [
+            .Arguments { json: "[\"opaque-service-credential\"]" }, .Text { text: "ghp_example4" }, .Other { json: "\"ghs_example5\"" },
+            .Change { path: "ghp_example6", before: .Some("opaque-service-credential"), after: "gho_example7" },
+            .Places { paths: ["/tmp/ghp_example8"] },
+        ],
+        options: [ApprovalOption { name: "Allow opaque-service-credential", kind: .AllowOnce }],
+        ..ApprovalRequest.new("r", "Post opaque-service-credential")
+    }
+    queue.push(Event.in_chat(tab(1), .Approval { request }))
     queue.push(.Error { message: "failed with gho_example2 and ghp_example3" })
-    let text = "${queue.take()}"
+    let taken = queue.take()
+    assert taken[1] is .Chat { event: .Approval { request: shown }, .. } && shown.is_masked && shown.is_complete
+    let text = "$taken"
     assert !text.contains("opaque-service-credential")
     assert !text.contains("example")
     assert text.contains("[redacted]")

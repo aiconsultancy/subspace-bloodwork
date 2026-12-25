@@ -23,7 +23,9 @@ priv enum Pending {
 priv struct PermissionAsk {
     request: std.json.Value
     generation: u64
-    options: std.json.Value
+    options: Vec<PermissionOption>
+    /// The tool call, with the fields that the agent sent before the request.
+    call: std.json.Value
     summary: str
 }
 
@@ -420,20 +422,23 @@ priv fn AcpChat.asked(mut c: AcpChat, id: std.json.Value, method: str, params: s
     }
     let generation = std.sync.next_unique_id()
     c.permissions.push(OpenPermission { request: id.clone(), generation })
+    let call = c.transcript.described_call(at_path(params, ["toolCall"]) ?? std.json.Value.Null)
     .Some(PermissionAsk {
         request: id.clone(),
         generation,
-        options: at_path(params, ["options"]) ?? std.json.Value.Null,
-        summary: permission_summary(c.agent, params),
+        options: read_permission_options(at_path(params, ["options"]) ?? std.json.Value.Null),
+        summary: permission_summary(c.agent, object([("toolCall", call.clone())])),
+        call,
     })
 }
 
-/// Replies to one request. An answer to a request that already has a reply is dropped.
-pub fn AcpChat.answer_permission(mut c: AcpChat, ask: PermissionAsk, allowed: bool) needs { AgentProcesses } fails { ChatError } {
+/// Replies to one request with `chosen`, an option of the agent, or as cancelled. An answer to a request that already
+/// has a reply is dropped.
+pub fn AcpChat.answer_permission(mut c: AcpChat, ask: PermissionAsk, chosen: Option<str>) needs { AgentProcesses } fails { ChatError } {
     let wanted = OpenPermission { request: ask.request.clone(), generation: ask.generation }
     let .Some(at) = c.permissions.find_index({ open => open == wanted }) else { return }
     let _ = c.permissions.remove(at) catch { std.NotFound { .. } => return }
-    let option: Option<str> = if c.cancelled { .None } else { permission_option(ask.options, allowed) }
+    let option: Option<str> = if c.cancelled { .None } else { chosen.clone() }
     c.write(rpc_reply(ask.request, permission_outcome(option)))?
 }
 

@@ -38,12 +38,15 @@ test "initialize answers report protocol and capabilities" {
 }
 
 test "approval answers pick one time options first" {
-    let options = fake_json(
+    let options = read_permission_options(fake_json(
         r#"[{"optionId":"always","kind":"allow_always"},{"optionId":"once","kind":"allow_once"},{"optionId":"never","kind":"reject_always"}]"#,
-    )
-    assert permission_option(options, true) == .Some("once")
-    assert permission_option(options, false) == .Some("never")
-    assert permission_option(fake_json("[]"), true) is .None
+    ))
+    assert permission_option(options.view_of(), true) == .Some("once")
+    assert permission_option(options.view_of(), false) == .Some("never")
+    assert permission_option([], true) is .None
+    // In Rust a single yes then becomes the lasting one.
+    let standing = read_permission_options(fake_json(r#"[{"optionId":"always","kind":"allow_always"}]"#))
+    assert permission_option(standing.view_of(), true) is .None
     assert permission_outcome(.Some("once")).encode() == r#"{"outcome":{"outcome":"selected","optionId":"once"}}"#
     assert permission_outcome(.None).encode() == r#"{"outcome":{"outcome":"cancelled"}}"#
     let params = fake_json(r#"{"toolCall":{"title":"Run tests","rawInput":{"command":"make test"}}}"#)

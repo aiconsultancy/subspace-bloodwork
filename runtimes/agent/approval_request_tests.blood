@@ -1,0 +1,127 @@
+namespace agent
+
+/// The request for `call` on a card, with a yes and a no.
+priv fn card_for(call: str, events: EventQueue) -> ApprovalRequest {
+    agent_request("r-1", "OpenCode", fake_json(call), read_permission_options(fake_json(ONCE)).view_of(), events)
+}
+
+test "a card shows long and nested arguments whole" {
+    let events = EventQueue.new()
+    defer events.close()
+    let input = "{\"command\":\"${"echo padding && ".repeat(40)}rm -r build\",\"env\":{\"A\":[1,2.50,{\"deep\":[null,true]}]},\"same\":1,\"same\":2,\"empty\":[]}"
+    let request = card_for("{\"toolCallId\":\"call-7\",\"title\":\"Run a\\n command\",\"rawInput\":$input}", events)
+    assert request.call_id == .Some("call-7")
+    // The title keeps its line break: the panel makes it visible.
+    assert request.summary == "OpenCode asks to Run a\n command"
+    assert request.parts == [ApprovalPart.Arguments { json: input }]
+    assert request.is_complete && !request.is_masked && request.can_allow_once()
+}
+
+test "a card shows file changes and every other kind of content" {
+    let events = EventQueue.new()
+    defer events.close()
+    let request = card_for(
+        r#"{"toolCallId":"c","title":"Edit","locations":[{"path":"/w/a.md","line":7},{"path":"/w/b.md"},{"odd":1}],"content":[{"type":"diff","path":"/w/a.md","oldText":"old\ntext","newText":"new"},{"type":"diff","path":"/w/b.md","newText":"all of it"},{"type":"content","content":{"type":"text","text":"why"}},{"type":"content","content":{"type":"image","data":"QUJD","mimeType":"image/png"}},{"type":"terminal","terminalId":"t1"},{"type":"diff","path":"/w/c.md","oldText":7,"newText":"x"},{"type":"future","run":"rm"}]}"#,
+        events,
+    )
+    let wanted: Vec<ApprovalPart> = [
+        .Places { paths: ["/w/a.md:7", "/w/b.md", r#"{"odd":1}"#] },
+        .Change { path: "/w/a.md", before: .Some("old\ntext"), after: "new" },
+        .Change { path: "/w/b.md", before: .None, after: "all of it" },
+        .Text { text: "why" },
+        .Other { json: r#"{"type":"content","content":{"type":"image","data":"QUJD","mimeType":"image/png"}}"# },
+        .Other { json: r#"{"type":"terminal","terminalId":"t1"}"# },
+        .Other { json: r#"{"type":"diff","path":"/w/c.md","oldText":7,"newText":"x"}"# },
+        .Other { json: r#"{"type":"future","run":"rm"}"# },
+    ]
+    assert request.parts == wanted
+    assert request.is_complete
+}
+
+test "a card masks secrets at any depth and says so" {
+    let events = EventQueue.new()
+    defer events.close()
+    // This one is written with an escape in JSON.
+    let quoted = "se\"cret\\value"
+    events.remember_secret(core.Secret.new(quoted.clone()))
+    events.remember_secret(core.Secret.new("opaque-credential"))
+    let inside = std.json.encode("x $quoted y")
+    let cases: Vec<str> = [
+        "{\"title\":\"Run\",\"rawInput\":{\"a\":[{\"b\":$inside}]}}",
+        r#"{"title":"Run","rawInput":{"opaque-credential":1}}"#,
+        r#"{"title":"Run","rawInput":["ghs_example1"]}"#,
+        r#"{"title":"Use opaque-credential"}"#,
+        r#"{"title":"Run","content":[{"type":"diff","path":"a","oldText":"opaque-credential","newText":"b"}]}"#,
+        r#"{"title":"Run","content":[{"type":"diff","path":"a","newText":"ghp_example2"}]}"#,
+        r#"{"title":"Run","content":[{"type":"other","x":["opaque-credential"]}]}"#,
+        r#"{"title":"Run","locations":[{"path":"/opaque-credential"}]}"#,
+    ]
+    for call in cases {
+        let request = card_for(call, events)
+        let shown = whole_text(request)
+        std.test.assert_eq(call, request.is_masked && request.is_complete && shown.contains(REDACTED), true)
+        for secret in [quoted.clone(), "cret", "opaque-credential", "_example"] { std.test.assert_eq(call, shown.contains(secret), false) }
+    }
+    // The text of the agent can have the same words, and the flag tells the two apart.
+    assert !card_for(r#"{"title":"Print [redacted]"}"#, events).is_masked
+}
+
+test "an oversized request is cut and not complete" {
+    let events = EventQueue.new()
+    defer events.close()
+    let head = "OpenCode asks to WAllowReject"
+    let fits = card_for("{\"title\":\"W\",\"content\":[{\"type\":\"diff\",\"path\":\"\",\"newText\":\"${"x".repeat(APPROVAL_TEXT_LIMIT - head.len())}\"}]}", events)
+    assert fits.is_complete && fits.can_allow_once()
+    // One byte more, in any place.
+    let long = "x".repeat(APPROVAL_TEXT_LIMIT)
+    let cases: Vec<str> = [
+        "{\"title\":\"$long\"}",
+        "{\"title\":\"W\",\"rawInput\":{\"a\":[\"$long\"]}}",
+        "{\"title\":\"W\",\"content\":[{\"type\":\"diff\",\"path\":\"p\",\"oldText\":\"$long\",\"newText\":\"b\"}]}",
+        "{\"title\":\"W\",\"content\":[{\"type\":\"content\",\"content\":{\"type\":\"text\",\"text\":\"$long\"}},{\"type\":\"content\",\"content\":{\"type\":\"text\",\"text\":\"b\"}}]}",
+        "{\"title\":\"W\",\"locations\":[{\"path\":\"$long\"},{\"path\":\"b\"}]}",
+        // Many small parts.
+        "{\"title\":\"W\",\"content\":[${"{\"type\":\"terminal\"},".repeat(APPROVAL_PART_LIMIT)}{\"type\":\"terminal\"}]}",
+    ]
+    for text in cases {
+        let request = card_for(text, events)
+        assert !request.is_complete && !request.can_allow_once()
+        assert whole_text(request).len() <= APPROVAL_TEXT_LIMIT + 4_096
+        assert request.parts.len() <= APPROVAL_PART_LIMIT
+    }
+    // The cut is after the masking and between two characters, so it shows no half of either.
+    events.remember_secret(core.Secret.new("opaque-credential"))
+    let edge = "x".repeat(APPROVAL_TEXT_LIMIT - head.len() - 5)
+    let masked = card_for("{\"title\":\"W\",\"content\":[{\"type\":\"diff\",\"path\":\"\",\"newText\":\"${edge}opaque-credential\"}]}", events)
+    assert !masked.is_complete && masked.is_masked && !whole_text(masked).contains("opaq")
+    let wide = card_for("{\"title\":\"W\",\"content\":[{\"type\":\"diff\",\"path\":\"\",\"newText\":\"x${"é".repeat(APPROVAL_TEXT_LIMIT / 2)}\"}]}", events)
+    assert !wide.is_complete && whole_text(wide).ends_with("é")
+}
+
+test "a request that does not say what the call does is not complete" {
+    let events = EventQueue.new()
+    defer events.close()
+    for call in ["{}", "null", "{\"toolCallId\":\"c\",\"title\":\" \",\"rawInput\":{},\"content\":[]}"] {
+        let request = card_for(call, events)
+        assert request.summary == "OpenCode asks to use a tool"
+        assert !request.is_complete
+    }
+    // A title alone is all that some agents send.
+    assert card_for("{\"title\":\"npm install\"}", events).is_complete
+    assert card_for("{\"kind\":\"delete\",\"locations\":[{\"path\":\"/w/a\"}]}", events).summary == "OpenCode asks to delete"
+}
+
+test "a card has the exact answers of the agent" {
+    let events = EventQueue.new()
+    defer events.close()
+    let options = read_permission_options(fake_json(
+        r#"[{"optionId":"a","name":"Always allow `git *`","kind":"allow_always"},{"optionId":"b","name":"No","kind":"reject_once"},{"optionId":"c","name":"New","kind":"allow_maybe"},{"name":"No id","kind":"allow_once"},{"optionId":"d","kind":"allow_always"}]"#,
+    ))
+    let request = agent_request("r", "OpenCode", fake_json(r#"{"title":"Run"}"#), options.view_of(), events)
+    assert request.options == [
+        ApprovalOption { name: "Always allow `git *`", kind: .AllowAlways }, ApprovalOption { name: "No", kind: .RejectOnce },
+        ApprovalOption { name: "d", kind: .AllowAlways },
+    ]
+    // Every yes here is a standing one.
+    assert request.is_complete && !request.can_allow_once()
+}

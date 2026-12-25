@@ -118,18 +118,39 @@ priv fn read_capabilities(result: std.json.Value) -> Capabilities fails { ChatEr
     }
 }
 
-/// The option for a yes or a no: the one-time choice when there is one, else the lasting one. `.None` is
-/// answered as cancelled.
-priv fn permission_option(options: std.json.Value, allow: bool) -> Option<str> {
-    let kinds: [str; 2] = if allow { ["allow_once", "allow_always"] } else { ["reject_once", "reject_always"] }
-    let .List { items } = options else { return .None }
-    for kind in kinds {
-        for i in 0..items.len() {
-            if text_at(items.get(i), ["kind"]) == .Some(kind.clone()) {
-                if text_at(items.get(i), ["optionId"]) is .Some(id) { return .Some(id) }
-            }
+/// One answer that the agent takes.
+@derive(Eq)
+priv struct PermissionOption {
+    id: str
+    name: str
+    kind: ApprovalKind
+}
+
+/// The options that this app can offer. One without an id, or of a kind that is not known, is left out: nobody can say
+/// if it allows something.
+priv fn read_permission_options(options: std.json.Value) -> Vec<PermissionOption> {
+    let out: Vec<PermissionOption> = []
+    let .List { items } = options else { return out }
+    for i in 0..items.len() {
+        let kind: Option<ApprovalKind> = match text_at(items.get(i), ["kind"]) ?? "" {
+            "allow_once" => .Some(.AllowOnce),
+            "allow_always" => .Some(.AllowAlways),
+            "reject_once" => .Some(.RejectOnce),
+            "reject_always" => .Some(.RejectAlways),
+            _ => .None,
+        }
+        if text_at(items.get(i), ["optionId"]) is .Some(id) && kind is .Some(known) {
+            out.push(PermissionOption { name: filled_text_at(items.get(i), ["name"]) ?? id.clone(), id, kind: known })
         }
     }
+    out
+}
+
+/// The option for a yes or a no. A yes is only ever the one-time choice. A no can be the lasting one, when the agent
+/// has no other, because it runs nothing. `.None` is answered as cancelled.
+priv fn permission_option(options: [PermissionOption], allow: bool) -> Option<str> {
+    let kinds: Vec<ApprovalKind> = if allow { [.AllowOnce] } else { [.RejectOnce, .RejectAlways] }
+    for kind in kinds { for option in options { if option.kind == kind { return .Some(option.id.clone()) } } }
     .None
 }
 
@@ -141,7 +162,8 @@ priv fn permission_outcome(option: Option<str>) -> std.json.Value {
     object([("outcome", outcome)])
 }
 
-/// The text of the approval card for one `session/request_permission`.
+/// One line for `session/request_permission`, as Rust shows it. Here it only decides if the request is refused
+/// without a card. The card shows an [[ApprovalRequest]].
 priv fn permission_summary(agent: str, params: std.json.Value) -> str {
     let title = one_line(filled_text_at(params, ["toolCall", "title"]) ?? "use a tool", SUMMARY_TITLE_LIMIT)
     let detail = argument_summary(at_path(params, ["toolCall", "rawInput"]) ?? std.json.Value.Null)

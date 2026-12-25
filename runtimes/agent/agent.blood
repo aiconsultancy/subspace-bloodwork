@@ -165,8 +165,11 @@ pub enum Command {
     DeleteSession { session: str }
     /// Writes a chat's transcript to `path` as Markdown.
     ExportSession { session: str, path: str }
-    /// The answer to one [[ChatEvent.Approval]].
+    /// The answer to one [[ChatEvent.Approval]]. A yes allows this one action. When the request is not complete, or its
+    /// asker offers no one-time yes, it counts as a no, and the chat gets a [[ChatEvent.Error]].
     Approve { request_id: str, allow: bool }
+    /// The answer at `option` in [[ApprovalRequest.options]], for a choice that the person made with its words in view.
+    Choose { request_id: str, option: u64 }
     ListSessions
     /// Publishes the model list again.
     Refresh
@@ -191,10 +194,16 @@ pub enum ChatEvent {
     SelectedModel { model: str, effort: Option<str> }
     /// A model that the person chose and the agent confirmed.
     ModelConfirmed { model: str }
-    Approval { request_id: str, summary: str }
+    /// Something waits for the person. [[Command.Approve]] or [[Command.Choose]] answers it.
+    Approval { request: ApprovalRequest }
+    /// A request does not wait any more, and was refused. It also comes for a request that the person answered too late.
+    ApprovalClosed { request_id: str, reason: ApprovalEnd }
     Usage { usage: Usage }
     /// The chat's display name.
     Title { title: str }
+    /// The agent of this chat ended or did not start, and the runtime dropped the chat. [[ChatEvent.Error]] comes before
+    /// it and says why. Every command for the chat fails until [[Command.OpenChat]] opens it again.
+    Ended
 }
 
 /// A tab that the runtime opened again.

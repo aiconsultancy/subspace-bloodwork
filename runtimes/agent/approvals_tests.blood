@@ -86,3 +86,52 @@ test "credential like operations are not offered for approval" {
         assert !ChatApprovals.ask(tab(1), "write")?
     }
 }
+
+/// How [[ask_at]] ends: its answer, and the events after the card.
+priv fn unanswered(end_it: (std.sync.Mutex<Desk>, str) -> (), summary: str, timeout_ns: u64) -> (bool, Vec<Event>) needs { std.tasks.Tasks } {
+    let events = std.sync.Shared.new(EventQueue.new())
+    let desk = std.sync.Mutex.new(Desk { events: .Some(events.share()), calls: Vec.new_linear<WaitingCall>() })
+    let allowed = scope {
+        let waiting = fork { (ask_at(desk, tab(4), summary, timeout_ns) ?? true) }
+        let (id, _) = events.with { q => next_card(q) }
+        end_it(desk, id)
+        waiting.join_ok()
+    }
+    let after = events.with { q => q.take() }
+    close_desk(move desk)
+    release_events(.Some(move events))
+    (allowed, after)
+}
+
+priv fn withdraw(desk: std.sync.Mutex<Desk>, id: str) {
+    match move desk.with({ mut d => take_call(mut d, { call => call.id == id }) }) {
+        .Some((reply, _)) => std.sync.Sink.release(move reply),
+        .None => (),
+    }
+}
+
+test "a tool call of the app that nobody answers tells the panel why it ended" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (expired, late) = unanswered({ _desk, _id => () }, "write", 20_000_000)
+        assert !expired
+        assert closed_cards(late.view_of()).len() == 1 && closed_cards(late.view_of())[0].1 is .Expired
+        let (withdrawn, gone) = unanswered({ desk, id => withdraw(desk, id) }, "write", 10_000_000_000)
+        assert !withdrawn
+        assert closed_cards(gone.view_of()).len() == 1 && closed_cards(gone.view_of())[0].1 is .Withdrawn
+    }
+}
+
+test "a yes to an oversized tool call of the app is a no" {
+    provide { ChatApprovals.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let events = std.sync.Shared.new(EventQueue.new())
+        defer release_events(.Some(move events))
+        ChatApprovals.attach(events.share())
+        for extra in 0..2u64 {
+            let summary = "x".repeat(APPROVAL_TEXT_LIMIT + extra)
+            let (shown, allowed) = events.with { q => asked(3, summary, q, { id => ChatApprovals.answer(id, true) }) }
+            assert shown.len() == APPROVAL_TEXT_LIMIT
+            assert allowed == (extra == 0)
+        }
+        ChatApprovals.detach()
+    }
+}
