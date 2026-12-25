@@ -92,7 +92,7 @@ test "an oversized request is cut and not complete" {
     // The cut is after the masking and between two characters, so it shows no half of either.
     events.remember_secret(core.Secret.new("opaque-credential"))
     let edge = "x".repeat(APPROVAL_TEXT_LIMIT - head.len() - 5)
-    let masked = card_for("{\"title\":\"W\",\"rawInput\":\"${edge}opaque-credential\"}", events)
+    let masked = card_for("{\"title\":\"W\",\"content\":[{\"type\":\"diff\",\"path\":\"\",\"newText\":\"${edge}opaque-credential\"}]}", events)
     assert !masked.is_complete && masked.is_masked && !whole_text(masked).contains("opaq")
     let wide = card_for("{\"title\":\"W\",\"content\":[{\"type\":\"diff\",\"path\":\"\",\"newText\":\"x${"é".repeat(APPROVAL_TEXT_LIMIT / 2)}\"}]}", events)
     assert !wide.is_complete && whole_text(wide).ends_with("é")
