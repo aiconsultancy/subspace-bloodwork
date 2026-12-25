@@ -1,0 +1,111 @@
+/// The HTTP server that a person turns on in Settings, or starts with `mcp --http`.
+namespace mcp_server
+
+/// Why the server cannot listen. It never chooses another port.
+@derive(Eq)
+pub enum BindError {
+    AddressInUse { address: std.sys.SocketAddr }
+    Other { address: std.sys.SocketAddr, reason: str }
+}
+
+impl std.Show for BindError {
+    fn show(e: Self, mut out: str) {
+        match e {
+            .AddressInUse { address } => out.push("Cannot listen on ${address.text()}: the address is in use"),
+            .Other { address, reason } => out.push("Cannot listen on ${address.text()}: $reason"),
+        }
+    }
+}
+
+/// A server that listens and does not answer yet. Give it to [[serve_http]].
+pub struct BoundHttp {
+    priv listener: http.BoundServer
+    priv handle: http.ServerHandle
+    priv traffic: Traffic
+    priv options: HttpOptions
+    priv address: std.sys.SocketAddr
+}
+
+/// Stops a server from another task.
+pub struct HttpControl {
+    priv handle: http.ServerHandle
+    priv steps: std.sync.Sink<Step>
+}
+
+pub fn bind_http(options: HttpOptions) -> BoundHttp needs { std.sys.Net } fails { BindError } {
+    let listener = std.sys.Net.listen(options.bind, std.sys.ListenOptions {}) catch { error => fail bind_error(options.bind, error) }
+    let port = match try std.sys.Net.local_port(listener) {
+        .Ok(port) => port,
+        .Err(error) => {
+            std.sys.Net.close_quiet(move listener)
+            fail bind_error(options.bind, error)
+        },
+    }
+    let bits = match options.bind.ip() { .V4(v4) => v4.bits(), .V6(_) => 0 }
+    let config = http.ServerConfig { addr: bits, port, config: http_config(), max_conns: MAX_CONNECTIONS, drain_ms: DRAIN_MS }
+    let (bound, handle) = http.BoundServer.from_listener(move listener, http.BoundAddr.Tcp { addr: bits, port }, config)
+    BoundHttp { listener: move bound, handle: move handle, traffic: new_traffic(), options: options.clone(), address: options.bind.with_port(port) }
+}
+
+priv fn bind_error(address: std.sys.SocketAddr, error: std.sys.IoError) -> BindError {
+    if error.kind is .AddrInUse { .AddressInUse { address } } else { .Other { address, reason: error.kind.message() } }
+}
+
+/// Where it listens, with the port that the system chose for port 0.
+pub fn BoundHttp.address(bound: BoundHttp) -> std.sys.SocketAddr { bound.address }
+
+pub fn BoundHttp.control(bound: BoundHttp) -> HttpControl {
+    HttpControl { handle: bound.handle.share(), steps: bound.traffic.steps.sink() }
+}
+
+/// Stops listening and cancels each call. A write finishes the operation that runs. The address is free when
+/// [[serve_http]] returns. More than one call does nothing more.
+pub fn HttpControl.stop(control: HttpControl) {
+    control.handle.shutdown()
+    let _ = control.steps.send(.End { failure: .None })
+}
+
+pub fn HttpControl.close(move control: HttpControl) {
+    let HttpControl { handle, steps } = move control
+    http.ServerHandle.release(move handle)
+    std.sync.Sink.release(move steps)
+}
+
+/// Serves until [[HttpControl.stop]]. Answers with the failure that ended it.
+pub fn serve_http(server: ToolServer, move bound: BoundHttp) -> Option<str> needs { ServerHost, HttpHost } {
+    let BoundHttp { listener, handle, traffic, options, .. } = move bound
+    let policy = name_policy(options.bind.ip(), options.hosts.view_of(), options.origins.view_of())
+    let failure = provide { TokenGatekeeper(options.token.clone()) } { run_endpoint(server, move listener, handle, traffic, policy) }
+    http.ServerHandle.release(move handle)
+    close_traffic(move traffic)
+    failure
+}
+
+/// As [[serve_http]], until one of `signals` arrives.
+priv fn serve_http_on_signals(server: ToolServer, move bound: BoundHttp, signals: std.sys.SignalWatcher) -> Option<str>
+    needs { ServerHost, HttpHost, std.sys.Signals } {
+    let BoundHttp { listener, handle, traffic, options, .. } = move bound
+    let policy = name_policy(options.bind.ip(), options.hosts.view_of(), options.origins.view_of())
+    let failure = provide { TokenGatekeeper(options.token.clone()) } {
+        scope {
+            let calls = fork { serve_calls(server, traffic, handle) }
+            let failure: Option<str> = provide {
+                http.WorkerLane.None, http.SseHub.None, http.PipeLane.None, http.Ticker.None, McpExchange(server, traffic, policy),
+            } {
+                try {
+                    http.BoundServer.run_on_signals(move listener, signals)?
+                    .None
+                } catch {
+                    std.sys.IoError { kind, .. } => .Some("the connections failed: ${kind.message()}"),
+                    route => .Some("the endpoint has a wrong route: $route"),
+                }
+            }
+            let _ = traffic.steps.send(.End { failure: .None })
+            calls.join_ok()
+            failure
+        }
+    }
+    http.ServerHandle.release(move handle)
+    close_traffic(move traffic)
+    failure
+}
