@@ -1,0 +1,12 @@
+/// Helpers shared by the contracts in this package.
+namespace contracts.internal
+
+/// The first `limit` distinct items, in order.
+pub fn first_distinct(items: [str], limit: u64) -> Vec<str> {
+    let distinct: Vec<str> = []
+    for item in items {
+        if distinct.len() == limit { break }
+        if !distinct.contains(item) { distinct.push(item.clone()) }
+    }
+    distinct
+}

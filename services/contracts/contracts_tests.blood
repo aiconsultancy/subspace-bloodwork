@@ -1,0 +1,35 @@
+namespace contracts
+
+@derive(Copy)
+priv struct Ping {}
+
+impl Event for Ping {
+    fn key() -> MessageKey { Contract { name: "Odd_name", version: 0 }.event("ping") }
+}
+
+priv fn event_key<E: Event>() -> MessageKey { E.key() }
+
+priv fn request_key<R: Request<Answer>, Answer>() -> MessageKey { Request.key<R>() }
+
+test "keys name the contract version and message" {
+    let changed = event_key<issues.Changed>()
+    assert changed.label() == "issues@1/changed"
+    assert changed.kind == .Event
+    let resolve = issues.Resolve.key()
+    assert resolve == MessageKey { contract: Contract { name: "issues", version: 1 }, message: "resolve", kind: .Request }
+    assert resolve != issues.CurrentScope.key()
+    assert changed.is_valid() && resolve.is_valid()
+}
+
+test "a generic caller learns the answer type from the request" {
+    assert request_key<issues.Resolve, Vec<issues.Resolution>>().label() == "issues@1/resolve"
+}
+
+test "malformed names and version zero are invalid" {
+    assert !Ping.key().is_valid()
+    assert !Contract { name: "issues", version: 0 }.event("ping").is_valid()
+    assert !is_name("")
+    assert !is_name("1st")
+    assert !is_name("Odd_name")
+    assert is_name("current-scope")
+}

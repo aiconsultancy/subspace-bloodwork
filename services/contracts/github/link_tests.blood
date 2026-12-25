@@ -1,0 +1,125 @@
+namespace contracts.github
+
+test "canonical links keep the repository identity and positive number" {
+    let link = PullRequestLink.parse("https://github.com/Octo-Org/repo_name.rs/pull/0042").get()?
+    assert link.repo() == "Octo-Org/repo_name.rs"
+    assert link.number() == 42
+    assert link.key() == "Octo-Org/repo_name.rs#42"
+    assert link.url() == "https://github.com/Octo-Org/repo_name.rs/pull/42"
+    let longest = "https://github.com/${"a".repeat(39)}/${"r".repeat(100)}/pull/999999999"
+    assert PullRequestLink.parse(longest).is_some()
+    assert PullRequestLink.parse("https://github.com/o/.github/pull/1").is_some()
+}
+
+test "unrelated or ambiguous urls are refused without normalisation" {
+    for url in [
+        "http://github.com/o/r/pull/1",
+        "https://www.github.com/o/r/pull/1",
+        "https://github.com.evil.test/o/r/pull/1",
+        "https://github.example.test/o/r/pull/1",
+        "https://user@github.com/o/r/pull/1",
+        "https://user:pass@github.com/o/r/pull/1",
+        "https://@github.com/o/r/pull/1",
+        "https://github.com:443/o/r/pull/1",
+        "https://github.com:8443/o/r/pull/1",
+        "//github.com/o/r/pull/1",
+        "https://github.com/o/r/issues/1",
+        "https://github.com/o/r/pulls/1",
+        "https://github.com/o/r/pull/1/files",
+        "https://github.com/o/r/pull/1/",
+        "https://github.com/o/r/pull/1?account=other",
+        "https://github.com/o/r/pull/1?",
+        "https://github.com/o/r/pull/1#discussion",
+        "https://github.com/o/r/pull/1#",
+        "https://github.com/o/r/pull/0",
+        "https://github.com/o/r/pull/-1",
+        "https://github.com/o/r/pull/+1",
+        "https://github.com/o/r/pull/1.0",
+        "https://github.com/o/r/pull/1000000000",
+        "https://github.com/o/r/pull/4294967296",
+        "https://github.com/o/r/pull/99999999999999999999",
+        "https://github.com/o/r/pull/",
+        "https://github.com/o/r/pull/١",
+        " https://github.com/o/r/pull/1",
+        "https://github.com/o/r/pull/1\n",
+        "https://github.com/o/r/pull/%31",
+        "https://github.com/o/r/pull/1\t",
+        "https://github.com/o/%72/pull/1",
+        "https://github.com/o/r/../r/pull/1",
+        "https://github.com/o/r/%2e%2e/r/pull/1",
+        "https://github.com/o/r\\pull/1",
+    ] {
+        assert PullRequestLink.parse(url) == .None
+    }
+}
+
+test "owner and repository names are checked" {
+    for name in [
+        "/r", "-owner/r", "owner-/r", "two--hyphens/r", "owner.name/r", "owner_name/r", "ow ner/r", "octö/r",
+        "o/", "o/.", "o/..", "o/r%2fr", "o/r name", "o/répo", "o/r@name",
+    ] {
+        assert PullRequestLink.parse("https://github.com/$name/pull/1") == .None
+    }
+    assert PullRequestLink.parse("https://github.com/${"o".repeat(40)}/r/pull/1") == .None
+    assert PullRequestLink.parse("https://github.com/o/${"r".repeat(101)}/pull/1") == .None
+}
+
+test "suffixed pull request urls resolve to the canonical identity" {
+    for suffix in [
+        "", "/", "/files", "/files/", "/commits", "?w=1", "/files?diff=split#diff-abc", "#discussion_r1234",
+        "#issuecomment-99",
+    ] {
+        let link = PullRequestLink.parse_lenient("https://github.com/example-org/subspace/pull/37$suffix").get()?
+        assert link.key() == "example-org/subspace#37"
+        assert link.url() == "https://github.com/example-org/subspace/pull/37"
+    }
+}
+
+test "lenient parsing still refuses other hosts paths and escapes" {
+    for url in [
+        "http://github.com/o/r/pull/1",
+        "https://github.com.evil.test/o/r/pull/1",
+        "https://github.com/o/r/issues/1",
+        "https://github.com/o/r/pull/1/checks",
+        "https://github.com/o/r/pull/1/files/extra",
+        "https://github.com/o/r/pull/1/files/commits",
+        "https://github.com/o/r/pull/0",
+        "https://github.com/o/r/pull/%31",
+        "https://github.com/o/r/../r/pull/1",
+        "https://github.com/o/r/pull/1//",
+        "https://github.com/o/r/pull/?x=1",
+        "https://user@github.com/o/r/pull/1",
+    ] {
+        assert PullRequestLink.parse_lenient(url) == .None
+    }
+}
+
+test "marker keys are owner repository and number" {
+    let link = PullRequestLink.from_key("example-org/subspace#37")
+    assert link.is_some()
+    assert link == PullRequestLink.parse("https://github.com/example-org/subspace/pull/37")
+    for key in [
+        "subspace#37",
+        "example-org/subspace",
+        "example-org/subspace#",
+        "example-org/subspace#0",
+        "example-org/subspace#x",
+        "example-org/sub/space#1",
+        "-example/subspace#1",
+        "example-org/subspace#1 ",
+        "/subspace#1",
+    ] {
+        assert PullRequestLink.from_key(key) == .None
+    }
+}
+
+test "the strict parser keeps refusing suffixes" {
+    for url in [
+        "https://github.com/o/r/pull/1/files",
+        "https://github.com/o/r/pull/1?x=1",
+        "https://github.com/o/r/pull/1#discussion_r1",
+        "https://github.com/o/r/pull/1/",
+    ] {
+        assert PullRequestLink.parse(url) == .None
+    }
+}

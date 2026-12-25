@@ -1,0 +1,109 @@
+/// The `issues` contract: recognising issue references in text and resolving
+/// them to short summaries, between a board that holds an issue tracker session
+/// (the responder) and boards that show text mentioning issues.
+///
+/// The responder answers every request at once from memory. A reference that it
+/// has not resolved yet is `ResolutionState.Pending`: the responder starts the
+/// read itself and publishes [[Changed]] when it lands. It also publishes
+/// [[Changed]] when it starts and stops, and whenever the scope changes
+/// (availability, API origin or project keys). Subscribers keep nothing across
+/// a [[Changed]]: they ask again for the scope and for the references they
+/// show. When no board responds, as when the Issues board is disabled, the
+/// requests are unavailable and references show as plain text.
+///
+/// Summaries are issue content, so these types do not derive `Show`: nothing
+/// logs them by accident. No message carries credentials.
+namespace contracts.issues
+
+pub const CONTRACT: contracts.Contract = contracts.Contract { name: "issues", version: 1 }
+
+/// At most this many identifiers in one [[Resolve]], as in a batch read.
+pub const MAX_RESOLVE: u64 = 50
+
+/// The scope changed or pending resolutions finished: ask again.
+@derive(Copy, Eq)
+pub struct Changed {}
+
+impl contracts.Event for Changed {
+    fn key() -> contracts.MessageKey { CONTRACT.event("changed") }
+}
+
+/// Asks for the scope in which issue references are recognised now. The answer
+/// is `.None` while the responder is unavailable, and then nothing is
+/// recognised.
+@derive(Copy, Eq)
+pub struct CurrentScope {}
+
+impl contracts.Request<Option<IssueScope>> for CurrentScope {
+    fn key() -> contracts.MessageKey { CONTRACT.request("current-scope") }
+}
+
+/// Asks for summaries of issue identifiers, such as `SUB-827`, in one profile.
+/// The answer has one [[Resolution]] per identifier, in order. A profile that
+/// is not the responder's current one resolves as unavailable, never as another
+/// profile's issue.
+@derive(Eq)
+pub struct Resolve {
+    priv profile_id: str
+    priv identifiers: Vec<str>
+}
+
+impl contracts.Request<Vec<Resolution>> for Resolve {
+    fn key() -> contracts.MessageKey { CONTRACT.request("resolve") }
+}
+
+/// Keeps the first [[MAX_RESOLVE]] distinct identifiers, in order.
+pub fn Resolve.new(profile_id: str, identifiers: [str]) -> Resolve {
+    Resolve {
+        profile_id: profile_id.clone(),
+        identifiers: contracts.internal.first_distinct(identifiers, MAX_RESOLVE),
+    }
+}
+
+pub fn Resolve.profile_id(request: Resolve) -> view str { request.profile_id }
+
+pub fn Resolve.identifiers(request: Resolve) -> [str] { request.identifiers }
+
+/// Asks the responder to read issue identifiers again, because the asker has
+/// just changed them in the tracker, such as Channels after a tracker command.
+/// The responder forgets what it holds for each identifier in the named profile
+/// and starts a fresh read, as [[Resolve]] does for one it has never seen;
+/// [[Changed]] follows when the reads land. A profile that is not the
+/// responder's current one changes nothing. The limits are those of
+/// [[Resolve]].
+@derive(Eq)
+pub struct Refresh {
+    priv batch: Resolve
+}
+
+impl contracts.Request<()> for Refresh {
+    fn key() -> contracts.MessageKey { CONTRACT.request("refresh") }
+}
+
+pub fn Refresh.new(profile_id: str, identifiers: [str]) -> Refresh {
+    Refresh { batch: Resolve.new(profile_id, identifiers) }
+}
+
+pub fn Refresh.profile_id(request: Refresh) -> view str { request.batch.profile_id }
+
+pub fn Refresh.identifiers(request: Refresh) -> [str] { request.batch.identifiers }
+
+/// What the responder knows about one identifier.
+@derive(Eq)
+pub struct Resolution {
+    pub identifier: str
+    pub state: ResolutionState
+}
+
+@derive(Eq)
+pub enum ResolutionState {
+    Available(IssueSummary)
+    /// The issue cannot be shown with this profile. This never says whether it
+    /// exists.
+    Unavailable
+    /// A read has started; [[Changed]] follows when it lands.
+    Pending
+    SignedOut
+    /// The read failed for another reason, such as the network.
+    Failed
+}

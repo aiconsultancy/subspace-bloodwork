@@ -1,0 +1,77 @@
+/// Board-to-board contracts. A contract is an interface that no board owns: a
+/// stable name, a version and the typed messages that boards exchange through
+/// it. A board that publishes or answers a contract and a board that listens to
+/// it or asks it both depend on this package, never on each other, so either
+/// can be absent or disabled.
+///
+/// Two kinds of message exist. An [[Event]] announces that something happened
+/// and expects no answer. A [[Request]] asks the one board that responds to the
+/// contract for an immediate answer from the state it holds. Messages carry
+/// identities and small summaries, never credentials or bulk content.
+///
+/// The broker that routes messages, and the declarations that boards make at
+/// registration, live in board-kit.
+namespace contracts
+
+/// A named, versioned interface between boards.
+@derive(Eq, Hash, Show)
+pub struct Contract {
+    /// Stable lower-case name, such as `issues`: ASCII letters, digits and
+    /// hyphens, starting with a letter.
+    pub name: str
+    /// Starts at 1. A breaking change is a new version with its own types.
+    pub version: u32
+}
+
+/// A notification that something happened. The broker delivers it at most once
+/// to every running board that subscribes to it, with no answer and no replay.
+pub trait Event {
+    fn key() -> MessageKey from {};
+}
+
+/// A question that the contract's one responder answers with an `Answer`.
+pub trait Request<Answer> {
+    fn key() -> MessageKey from {};
+}
+
+/// Whether a message is an [[Event]] or a [[Request]].
+@derive(Copy, Eq, Hash, Show)
+pub enum MessageKind {
+    Event
+    Request
+}
+
+/// The identity of one message type.
+@derive(Eq, Hash, Show)
+pub struct MessageKey {
+    pub contract: Contract
+    /// The message's name within its contract, such as `changed`.
+    pub message: str
+    pub kind: MessageKind
+}
+
+pub fn Contract.event(contract: Contract, message: str) -> MessageKey {
+    MessageKey { contract: contract.clone(), message: message.clone(), kind: .Event }
+}
+
+pub fn Contract.request(contract: Contract, message: str) -> MessageKey {
+    MessageKey { contract: contract.clone(), message: message.clone(), kind: .Request }
+}
+
+/// `issues@1/resolve`: the contract, its version and the message, as logs,
+/// errors and the documented inventory show it.
+pub fn MessageKey.label(key: MessageKey) -> str {
+    "${key.contract.name}@${key.contract.version}/${key.message}"
+}
+
+/// Whether the contract and message names are well formed and the version is at
+/// least 1.
+pub fn MessageKey.is_valid(key: MessageKey) -> bool {
+    key.contract.version >= 1 && is_name(key.contract.name) && is_name(key.message)
+}
+
+priv fn is_name(name: str) -> bool {
+    let bytes: [u8] = name
+    !bytes.is_empty() && std.text.is_ascii_lower(bytes[0])
+        && bytes.all { b => std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) || b == '-' }
+}

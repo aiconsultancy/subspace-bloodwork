@@ -1,0 +1,131 @@
+namespace contracts.issues
+
+priv fn numbered(count: u64) -> Vec<str> {
+    Vec.from_fn(count) { i => "TST-${i % 60 + 1}" }
+}
+
+test "resolve keeps the first distinct identifiers up to the batch limit" {
+    let request = Resolve.new("subspace-api", ["TST-2", "TST-1", "TST-2"])
+    assert request.identifiers() == ["TST-2", "TST-1"]
+    assert request.profile_id() == "subspace-api"
+    let capped = Resolve.new("subspace-api", numbered(80))
+    assert capped.identifiers().len() == MAX_RESOLVE
+    assert capped.identifiers()[0] == "TST-1"
+}
+
+test "refresh is its own request with the same limits as resolve" {
+    assert Refresh.key().label() == "issues@1/refresh"
+    assert Refresh.key().is_valid()
+    assert Refresh.key() != Resolve.key()
+    let request = Refresh.new("subspace-api", ["NAV-2", "NAV-2", "NAV-7"])
+    assert request.identifiers() == ["NAV-2", "NAV-7"]
+    assert request.profile_id() == "subspace-api"
+    assert Refresh.new("subspace-api", numbered(80)).identifiers().len() == MAX_RESOLVE
+}
+
+priv fn summary() -> IssueSummary {
+    IssueSummary {
+        identifier: "SUB-28",
+        title: "Fixture issue",
+        url: "https://example.test/SUB-28",
+        state: IssueState { name: "In progress", kind: .Started },
+    }
+}
+
+test "older callers keep optional facts absent" {
+    let issue = IssueSummary { assignee: .Some("Rosa Fixture"), ..summary() }
+    assert issue.assignee == .Some("Rosa Fixture")
+    assert !issue.tracker && !issue.archived
+    assert issue.summary.is_none() && issue.priority.is_none() && issue.owner.is_none()
+    assert issue.assignee_id.is_none() && issue.assignee_kind.is_none() && issue.assignee_rank.is_none()
+    assert issue.progress.is_none() && issue.pull_requests.is_none() && issue.due_date.is_none()
+    assert issue.latest_activity.is_none() && issue.ready_for_agents.is_none()
+}
+
+test "summaries and scopes build without struct literals" {
+    let summary = IssueSummary {
+        identifier: "TST-827",
+        title: "Fix it",
+        url: "https://app.example/issues/TST-827",
+        state: IssueState { name: "In Progress", kind: .Started },
+        tracker: true,
+        assignee: .Some("Jo Fixture"),
+    }
+    assert summary.state.kind == .Started
+    assert summary.assignee == .Some("Jo Fixture")
+    assert summary.tracker && !summary.archived
+    let resolution = Resolution { identifier: "TST-827", state: .Available(move summary) }
+    assert resolution.state is .Available
+    let scope = IssueScope {
+        profile_id: "subspace-api",
+        profile_name: "Subspace API",
+        api_origin: "https://app.example",
+        project_keys: ["TST", "OPS"],
+    }
+    assert scope.project_keys == ["TST", "OPS"]
+    assert scope.profile_id == "subspace-api"
+    assert scope.profile_name == "Subspace API"
+    assert scope.api_origin == "https://app.example"
+}
+
+priv fn all_facts() -> IssueSummary {
+    IssueSummary {
+        priority: .Some(2),
+        owner: .Some(IssuePerson { id: "human", name: "Rosa Fixture", kind: "human" }),
+        assignee: .Some("andromeda"),
+        assignee_id: .Some("agent"),
+        assignee_kind: .Some("agent"),
+        assignee_rank: .Some("captain"),
+        progress: .Some(IssueProgress.new(3, 7)),
+        pull_requests: .Some(PullRequestSummary { total: 5, open: 1, closed: 0, merged: 4, checks: .Some("success") }),
+        due_date: .Some("2026-11-20"),
+        latest_activity: .Some(LatestActivity {
+            kind: "comment.created",
+            occurred_at: "2026-11-16T12:00:00Z",
+            actor: .Some("Rosa Fixture"),
+        }),
+        ready_for_agents: .Some(true),
+        ..summary()
+    }
+}
+
+test "all additive builders preserve their facts" {
+    let issue = all_facts()
+    assert issue.priority == .Some(2)
+    assert issue.ready_for_agents == .Some(true)
+    assert issue.owner.get()?.id == "human"
+    assert issue.assignee_id == .Some("agent")
+    assert issue.assignee_kind == .Some("agent")
+    assert issue.assignee_rank == .Some("captain")
+    let progress = issue.progress.get()?
+    assert progress.done() == 3 && progress.total() == 7
+    let prs = issue.pull_requests.get()?
+    assert prs.total == 5 && prs.open == 1 && prs.closed == 0 && prs.merged == 4
+    assert prs.checks == .Some("success")
+    assert issue.due_date == .Some("2026-11-20")
+    let activity = issue.latest_activity.get()?
+    assert activity.kind == "comment.created"
+    assert activity.occurred_at == "2026-11-16T12:00:00Z"
+    assert activity.actor == .Some("Rosa Fixture")
+}
+
+test "facts can be removed and progress is bounded" {
+    let issue = IssueSummary {
+        priority: .None,
+        owner: .None,
+        assignee_id: .None,
+        assignee_kind: .None,
+        assignee_rank: .None,
+        progress: .None,
+        pull_requests: .None,
+        due_date: .None,
+        latest_activity: .None,
+        ready_for_agents: .None,
+        ..all_facts()
+    }
+    assert issue == IssueSummary { assignee: .Some("andromeda"), ..summary() }
+    let not_ready = IssueSummary { ready_for_agents: .Some(false), ..summary() }
+    assert not_ready.ready_for_agents == .Some(false)
+    assert not_ready != summary()
+    assert IssueProgress.new(9, 7).done() == 7
+}

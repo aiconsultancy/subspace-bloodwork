@@ -1,0 +1,66 @@
+namespace contracts.github
+
+/// Where a pull request stands.
+@derive(Copy, Eq, Show)
+pub enum PullRequestStatus {
+    Open
+    Draft
+    Merged
+    Closed
+}
+
+/// The review decision GitHub reports.
+@derive(Copy, Eq, Show)
+pub enum ReviewStatus {
+    Approved
+    ChangesRequested
+    ReviewRequired
+}
+
+/// The combined state of the head commit's checks.
+@derive(Copy, Eq, Show)
+pub enum CheckStatus {
+    Success
+    Failure
+    Pending
+}
+
+/// How many of the head commit's checks passed, out of how many, such as 4 of
+/// 5. `passed` is never more than `total`.
+@derive(Copy, Eq, Show)
+pub struct CheckCounts {
+    priv passed: u32
+    priv total: u32
+}
+
+pub fn CheckCounts.new(passed: u32, total: u32) -> CheckCounts {
+    CheckCounts { passed: std.num.min(passed, total), total }
+}
+
+pub fn CheckCounts.passed(counts: CheckCounts) -> u32 { counts.passed }
+
+pub fn CheckCounts.total(counts: CheckCounts) -> u32 { counts.total }
+
+/// A short pull request summary for a reference's hover card, held only in
+/// memory for this account. An optional fact is `.None` when the responder has
+/// not read it.
+@derive(Eq)
+pub struct PullRequestDetails {
+    /// The canonical `owner/repository#number`.
+    pub key: str
+    pub title: str
+    /// The canonical pull request URL.
+    pub url: str
+    pub status: PullRequestStatus
+    /// The author's login.
+    pub author: Option<str> = .None
+    pub review: Option<ReviewStatus> = .None
+    pub checks: Option<CheckStatus> = .None
+    pub check_counts: Option<CheckCounts> = .None
+    /// When it last changed, as RFC 3339.
+    pub updated_at: Option<str> = .None
+    pub head_ref: Option<str> = .None
+    pub base_ref: Option<str> = .None
+    pub additions: Option<u32> = .None
+    pub deletions: Option<u32> = .None
+}
