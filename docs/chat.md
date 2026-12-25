@@ -20,14 +20,33 @@ The first word of a message chooses what it does:
 | Message | Effect |
 | --- | --- |
 | `write` | Asks to write a file, with short arguments |
-| `long` | Asks to run a long command. The card shows all of it |
+| `long` | Asks to run a script of 62 lines. The last line deletes a folder |
+| `nested` | Asks with lists and objects in the arguments, and a file change |
+| `masked` | Asks with a made-up GitHub token in the arguments, which the engine masks |
+| `title` | Asks with only the title `npm install` |
+| `always` | Offers only a standing yes and a no |
 | `hidden` | Asks to run a command with a line break and a mark that turns the text around |
+| `huge` | Asks with 320 KB of text, which is more than the engine takes. It can only be denied |
 | `fail` | A tool call that fails |
 | `stream KIB MS` | Streams so many KiB in pieces of 24 characters, with a pause between them |
 | `wait` | Works until you press Stop |
 | `ignore` | Does not react to Stop. The engine then replaces the agent |
 | `crash` | The agent ends |
 | anything else | A Markdown answer |
+
+## The approval card
+
+![A card with arguments, a file change and three answers](images/chat-card.png)
+
+- The card shows all that the agent sent. A line under the text says if there is more below, and about how much.
+- *Deny* works at once. *Allow once* works after 0.7 seconds.
+- *Always allow…* gives a standing permission. It first opens a question, and you answer that with a second press.
+- The text in quotation marks beside a button is what the agent calls this answer.
+- A yellow line tells you what you cannot see: a masked secret, a part that is missing, or an agent that sent only
+  a title.
+- After five minutes without an answer, the request is refused and the chat says so.
+
+The card shows what the agent *says* that it will do. It cannot check that the agent does only that.
 
 ## Use a real agent
 
@@ -61,16 +80,25 @@ These steps check the app with an installed OpenCode 2. They use your account an
    *OpenCode is ready*.
 5. Send `Explain in five sentences what a mutex is.` The text must arrive in pieces. Type in the field while it
    does: the letters must appear at once.
-6. Send `Run the shell command: date`. A card must show the command. Press **Deny**. The agent must say that it
-   did not run it.
-7. Send the same message again and press **Allow**. The tool row must become *Done*, and its details must show
-   the date. The card must show all that OpenCode sent. If it has no **Allow**, OpenCode offered no approval for
-   one time, or sent more than 256 KiB.
-8. Send `Run the shell command: sleep 60`, allow it, and press **Stop**. The turn must end in a few seconds.
-9. Send `Run the shell command: date`, and close the window while the card is open. Then
-   `pgrep -af 'opencode acp'` must show no process of the app. Start the app again: the conversation must come
-   back, and the command must not have run.
-10. Start the app with an empty path: `env PATH=/nonexistent ./target/demo --space chat`. It must say that
+6. Send `Run the shell command: date`. A card must show the command as an argument, and three answers with the words
+   of OpenCode beside them: *Reject*, *Allow once* and *Always allow*. Press **Deny**. The agent must say that it did
+   not run it.
+7. Send the same message again and press **Allow once**. The tool row must become *Done*, and its details must show
+   the date. Send it one more time: OpenCode must ask again.
+8. Press **Always allow…** on that card. A question must open, and nothing may run yet. Press **Back**, then **Deny**.
+   Do not confirm a standing yes in this check: OpenCode saves it for the folder.
+9. Send `Create the file notes.txt with 60 numbered lines, then change line 30.` Each card must show a file change. The
+   first one has more text than fits: the line under the text must say *More below*, and *This is the end of the
+   request* when you scrolled down. The second one must show one removed and one added line.
+10. Compare the card with what happened. The command, the path and the lines in the tool row must be those of the
+    card. If a card says that it is not complete, or that the agent sent only a title, write down for which action.
+11. Send `Run the shell command: sleep 60`, allow it once, and press **Stop**. The turn must end in a few seconds.
+12. Send `Run the shell command: date`, and close the window while the card is open. Then
+    `pgrep -af 'opencode acp'` must show no process of the app. Start the app again: the conversation must come
+    back, and the command must not have run.
+13. End the agent from another terminal with `pkill -f 'opencode acp'`, if no other program uses it. The status line
+    must say *OpenCode is not running*. Press **Reconnect**: it must become ready again.
+14. Start the app with an empty path: `env PATH=/nonexistent ./target/demo --space chat`. It must say that
     OpenCode was not found.
 
 To undo the check, choose *Off* on the page *Chat* and remove `opencode.json` from the folder in step 2.

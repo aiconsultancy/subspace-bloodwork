@@ -1,0 +1,103 @@
+/// The requests of the scripted agent: what it asks for with each word, as the members of an ACP tool call. A capture
+/// shows the same ones through [[staged_request]].
+namespace demo
+
+priv struct Ask {
+    title: str
+    /// The arguments as JSON, or empty when the agent sends none.
+    input: str = ""
+    /// The items of `content` as JSON, without the brackets.
+    content: str = ""
+    places: Vec<str> = []
+    options: Vec<(str, str, agent.ApprovalKind)>
+}
+
+/// The answers that OpenCode offers.
+priv fn usual_options() -> Vec<(str, str, agent.ApprovalKind)> {
+    [("once", "Allow once", .AllowOnce), ("always", "Always allow", .AllowAlways), ("reject", "Reject", .RejectOnce)]
+}
+
+priv const PLAN: str = "{\"plan\":{\"steps\":[{\"run\":\"make\",\"env\":{\"JOBS\":4,\"CLEAN\":true}},{\"run\":\"make install\",\"args\":[\"--prefix\",\"/opt/app\"]}],\"dryRun\":false},\"tags\":[\"nightly\",null],\"count\":\"7\"}"
+
+/// What the agent asks for with `word`.
+priv fn ask_for(word: str) -> Option<Ask> {
+    match word {
+        "write" => .Some(Ask { title: "Write notes.md", input: "{\"path\":\"notes.md\",\"text\":\"Ferritin, sample B\"}", options: usual_options() })
+        "long" => .Some(Ask { title: "Run a script", input: "{\"command\":${std.json.encode(long_script())},\"workdir\":\"/work/app\"}", options: usual_options() })
+        "nested" => .Some(Ask {
+            title: "Install the app"
+            input: PLAN
+            content: "{\"type\":\"diff\",\"path\":\"/work/app/config.toml\",\"oldText\":${std.json.encode(config_text(8000))},\"newText\":${std.json.encode(config_text(8080))}}"
+            places: ["/work/app/config.toml"]
+            options: usual_options()
+        })
+        "masked" => .Some(Ask {
+            title: "Run ./deploy.sh"
+            input: "{\"command\":\"./deploy.sh\",\"env\":{\"REGION\":\"eu-west-1\",\"DEPLOY_TOKEN\":\"${made_up_token()}\"}}"
+            options: usual_options()
+        })
+        "title" => .Some(Ask { title: "npm install", options: usual_options() })
+        "always" => .Some(Ask {
+            title: "Read /etc/hosts", input: "{\"path\":\"/etc/hosts\"}"
+            options: [("always", "Yes, and do not ask again in this folder", .AllowAlways), ("reject", "No", .RejectOnce)]
+        })
+        "hidden" => .Some(Ask { title: "Run a command", input: "{\"command\":${std.json.encode("ls \u{202e}gnp.x\nrm -r build")}}", options: usual_options() })
+        // More than the engine takes for one request.
+        "huge" => .Some(Ask { title: "Write data.txt", input: "{\"path\":\"data.txt\",\"text\":${std.json.encode("0123456789abcde\n".repeat(20_000))}}", options: usual_options() })
+        _ => .None
+    }
+}
+
+/// A script whose last line is the one that matters.
+priv fn long_script() -> str {
+    let out = "set -eu\n"
+    for i in 1..61u64 { out.push("echo \"step $i of 60\" && ./tools/check --part $i --report reports/part-$i.txt\n") }
+    out.push("rm -r build")
+    out
+}
+
+priv fn config_text(port: u64) -> str {
+    let out = "# The settings of the app\n[server]\nhost = \"127.0.0.1\"\nport = $port\n\n[assays]\n"
+    for i in 1..25u64 { out.push("assay_$i = \"T-${100 + i}\"\n") }
+    out.push("retries = ${if port == 8000 { 3 } else { 5 }}\n")
+    out
+}
+
+/// It has the form of a GitHub token, and is none.
+priv fn made_up_token() -> str { "ghp_${"0".repeat(36)}" }
+
+priv fn kind_id(kind: agent.ApprovalKind) -> str {
+    match kind { .AllowOnce => "allow_once", .AllowAlways => "allow_always", .RejectOnce => "reject_once", .RejectAlways => "reject_always" }
+}
+
+/// The members of the tool call, for the scripted agent.
+priv fn Ask.call(ask: Ask, id: str) -> str {
+    let out = "\"toolCallId\":\"$id\",\"title\":${std.json.encode(ask.title)}"
+    if ask.input != "" { out.push(",\"rawInput\":${ask.input}") }
+    if !ask.places.is_empty() { out.push(",\"locations\":[${std.text.join([("{\"path\":${std.json.encode(place)}}") for place in ask.places], ",")}]") }
+    if ask.content != "" { out.push(",\"content\":[${ask.content}]") }
+    out
+}
+
+priv fn Ask.answers(ask: Ask) -> str {
+    let out: Vec<str> = ["{\"optionId\":\"${o.0}\",\"name\":${std.json.encode(o.1)},\"kind\":\"${kind_id(o.2)}\"}" for o in ask.options]
+    std.text.join(out, ",")
+}
+
+/// The request as the engine gives it to the panel, for a capture.
+priv fn staged_request(word: str) -> Option<agent.ApprovalRequest> {
+    let ask = ask_for(word)?
+    let is_masked = ask.input.contains(made_up_token())
+    let parts: Vec<agent.ApprovalPart> = []
+    if ask.input != "" { parts.push(.Arguments { json: ask.input.replace(made_up_token(), "[redacted]") }) }
+    if !ask.places.is_empty() { parts.push(.Places { paths: ask.places.clone() }) }
+    if word == "nested" { parts.push(.Change { path: ask.places[0].clone(), before: .Some(config_text(8000)), after: config_text(8080) }) }
+    .Some(agent.ApprovalRequest {
+        request_id: "staged-$word"
+        call_id: .Some("c1")
+        summary: "ACP agent asks to ${ask.title}"
+        parts
+        is_masked
+        options: [agent.ApprovalOption { name: o.1.clone(), kind: o.2 } for o in ask.options]
+    })
+}

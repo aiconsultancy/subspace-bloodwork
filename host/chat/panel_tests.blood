@@ -68,13 +68,38 @@ test "every end clears the open requests" {
     assert lost.cards.is_empty() && lost.run is .Disconnected
 }
 
+/// The answers of [[agent.ApprovalRequest.new]].
+priv const YES: u64 = 0
+priv const NO: u64 = 1
+
+priv fn choose(id: str, option: u64) -> Msg { .Choose { id: id.clone(), option } }
+priv fn chosen(id: str, option: u64) -> Request { .Send { command: .Choose { request_id: id.clone(), option } } }
+
+/// Three answers, as OpenCode offers them.
+priv fn usual(id: str) -> agent.ApprovalRequest {
+    agent.ApprovalRequest {
+        call_id: .Some("c1")
+        options: [
+            agent.ApprovalOption { name: "Allow once", kind: .AllowOnce }
+            agent.ApprovalOption { name: "Always allow", kind: .AllowAlways }
+            agent.ApprovalOption { name: "Reject", kind: .RejectOnce }
+        ]
+        ..agent.ApprovalRequest.new(id, "OpenCode asks to npm install")
+    }
+}
+
 test "resolving one callback preserves other pending requests" {
     let p = ready_panel()
     p.hear(approval("write:1"))
     p.hear(approval("write:2"))
-    p.tell(.Answer { id: "write:1", allow: false })
-    assert p.accept() == [Request.Send { command: .Approve { request_id: "write:1", allow: false } }]
-    assert p.cards.len() == 1 && p.cards[0].id == "write:2"
+    p.tell(choose("write:1", NO))
+    assert p.accept() == [chosen("write:1", NO)]
+    assert p.cards.len() == 1 && p.cards[0].request.request_id == "write:2"
+}
+
+/// Whether the panel asked for anything that allows an action.
+priv fn Panel.allows(p: Panel) -> bool {
+    p.requests.any { request => request is .Send { command: .Approve { allow: true, .. } | .Choose { .. } } }
 }
 
 test "nothing but the answer of the person allows an action" {
@@ -89,49 +114,104 @@ test "nothing but the answer of the person allows an action" {
     p.tell(.Typed { text: "yes" })
     p.tell(.Submit)
     p.tell(.Toggle { id: "write:1" })
-    p.tell(.Expire { id: "write:1" })
-    p.hear(approval("write:2"))
+    p.tell(.Page { down: true })
+    p.hear(.ApprovalClosed { request_id: "write:1", reason: .Expired })
+    p.hear(.Approval { request: usual("write:2") })
+    p.tell(.Arm { id: "write:2" })
+    p.tell(.Standing { id: "write:2", option: .Some(1) })
+    p.tell(.ArmStanding { id: "write:2", option: 1 })
+    p.tell(.Standing { id: "write:2", option: .None })
     p.tell(.Stop)
     p.hear(.TurnDone)
     p.hear(approval("write:3"))
+    p.tell(.Refuse { id: "write:3" })
     p.tell(.Stopped)
     p.tell(.Reconnect)
-    for request in p.requests { assert !(request is .Send { command: .Approve { .. } }) }
+    assert !p.allows()
 }
 
 test "Allow does nothing before the card was on screen for a moment" {
     let p = ready_panel()
     p.hear(approval("write:1"))
-    p.tell(.Answer { id: "write:1", allow: true })
+    p.tell(choose("write:1", YES))
     assert p.requests.is_empty()
-    // Deny needs no wait.
-    p.hear(approval("write:2"))
-    p.tell(.Answer { id: "write:2", allow: false })
-    assert p.accept().len() == 1
     p.tell(.Arm { id: "write:1" })
-    p.tell(.Answer { id: "write:1", allow: true })
-    assert p.accept() == [Request.Send { command: .Approve { request_id: "write:1", allow: true } }]
+    p.tell(choose("write:1", YES))
+    assert p.accept() == [chosen("write:1", YES)]
     // The second click of a double click finds no card.
-    p.tell(.Answer { id: "write:1", allow: true })
+    p.tell(choose("write:1", YES))
+    assert p.requests.is_empty()
+    // A no needs no wait.
+    p.hear(approval("write:2"))
+    p.tell(choose("write:2", NO))
+    assert p.accept() == [chosen("write:2", NO)]
+}
+
+test "a card that waits behind another one is not on screen" {
+    let p = ready_panel()
+    p.hear(approval("write:1"))
+    p.hear(approval("write:2"))
+    for id in ["write:1", "write:2"] { p.tell(.Arm { id: id.clone() }) }
+    p.tell(choose("write:2", YES))
+    p.tell(choose("write:2", NO))
+    assert p.requests.is_empty()
+    p.tell(choose("write:1", YES))
+    assert p.accept().len() == 1
+    p.tell(choose("write:2", YES))
     assert p.requests.is_empty()
 }
 
-test "a request whose text is cut can only be denied" {
+test "a request that is not complete can only be denied" {
     let p = ready_panel()
-    p.hear(.Approval { request: agent.ApprovalRequest { is_complete: false, ..agent.ApprovalRequest.new("run:1", "OpenCode asks to Run a command") } })
+    p.hear(.Approval { request: agent.ApprovalRequest { is_complete: false, ..usual("run:1") } })
     p.tell(.Arm { id: "run:1" })
-    assert p.cards[0].cut && !p.cards[0].can_allow()
-    p.tell(.Answer { id: "run:1", allow: true })
+    p.tell(choose("run:1", 0))
+    p.tell(.Standing { id: "run:1", option: .Some(1) })
+    p.tell(.ArmStanding { id: "run:1", option: 1 })
+    p.tell(choose("run:1", 1))
+    p.tell(choose("run:1", 3))
     assert p.requests.is_empty()
-    p.tell(.Answer { id: "run:1", allow: false })
-    assert p.requests.len() == 1
+    assert p.cards[0].notices()[0].0.contains("is not complete")
+    p.tell(choose("run:1", 2))
+    assert p.requests == [chosen("run:1", 2)]
+}
+
+test "a standing yes needs its own question, and a second answer after a moment" {
+    let p = ready_panel()
+    p.hear(.Approval { request: usual("run:1") })
+    p.tell(.Arm { id: "run:1" })
+    p.tell(choose("run:1", 1))
+    assert p.requests.is_empty()
+    p.tell(.Standing { id: "run:1", option: .Some(1) })
+    p.tell(choose("run:1", 1))
+    assert p.requests.is_empty()
+    // The wait of a question that was taken back does not count for the next one.
+    p.tell(.Standing { id: "run:1", option: .None })
+    p.tell(.ArmStanding { id: "run:1", option: 1 })
+    p.tell(.Standing { id: "run:1", option: .Some(1) })
+    p.tell(choose("run:1", 1))
+    assert p.requests.is_empty()
+    p.tell(.ArmStanding { id: "run:1", option: 1 })
+    p.tell(choose("run:1", 1))
+    assert p.requests == [chosen("run:1", 1)]
+}
+
+test "a card says what the person cannot see" {
+    let notes = { move r => [n.0.clone() for n in Card.new(r).notices()] }
+    let title_only = usual("r")
+    let full = agent.ApprovalRequest { parts: [.Text { text: "Why" }], ..usual("r") }
+    assert notes(title_only.clone()) == ["The agent sent only this title, and no details of what it will do."]
+    assert notes(agent.ApprovalRequest { call_id: .None, ..title_only }) == ["The request has only this text, and no details."]
+    assert notes(full.clone()) == Vec.new<str>()
+    assert notes(agent.ApprovalRequest { is_masked: true, ..full.clone() }) == ["A secret in this request is masked. You do not see the text behind [redacted]."]
+    assert notes(agent.ApprovalRequest { options: [agent.ApprovalOption { name: "Always", kind: .AllowAlways }], ..full }) == ["The agent offers no approval for this one time."]
 }
 
 test "an answer that the engine did not take leaves the card" {
     let p = ready_panel()
     p.hear(approval("write:1"))
     p.tell(.Arm { id: "write:1" })
-    p.tell(.Answer { id: "write:1", allow: true })
+    p.tell(choose("write:1", YES))
     for request in std.mem.take(mut p.requests) {
         if request is .Send { command } { p.tell(.Delivered { command: command.clone(), error: .Some("OpenCode's command queue is full or closed. Try again.") }) }
     }
@@ -139,14 +219,33 @@ test "an answer that the engine did not take leaves the card" {
     assert p.error == .Some("OpenCode's command queue is full or closed. Try again.")
 }
 
-test "a request without an answer goes away and says that it was refused" {
+test "a request that ended without an answer goes away and says why" {
     let p = ready_panel()
-    p.hear(approval("write:1"))
-    p.tell(.Expire { id: "write:1" })
-    assert p.cards.is_empty()
-    assert p.rows[0].text.source.contains("it was refused")
-    p.tell(.Expire { id: "write:1" })
-    assert p.rows.len() == 1
+    for (reason, said) in [(agent.ApprovalEnd.Expired, "Nobody answered a request for five minutes, so it was refused."), (.Withdrawn, "A request ended before an answer, so it was refused.")] {
+        p.rows = []
+        p.hear(approval("write:1"))
+        p.hear(.ApprovalClosed { request_id: "write:1", reason })
+        assert p.cards.is_empty()
+        assert p.rows[0].text.source == said
+        // Of a request that is not here, there is nothing to say.
+        p.hear(.ApprovalClosed { request_id: "write:1", reason })
+        assert p.rows.len() == 1
+    }
+}
+
+test "a yes that came too late says that the request was refused" {
+    let p = ready_panel()
+    for (option, count) in [(YES, 1u64), (NO, 0)] {
+        p.rows = []
+        p.hear(approval("write:1"))
+        p.tell(.Arm { id: "write:1" })
+        p.tell(choose("write:1", option))
+        assert p.accept().len() == 1 && p.cards.is_empty()
+        p.hear(.ApprovalClosed { request_id: "write:1", reason: .Expired })
+        assert p.rows.len() == count
+        if count == 1 { assert p.rows[0].text.source == "Your approval came too late, so the request was refused." }
+        p.hear(.TurnDone)
+    }
 }
 
 test "a request shows its hidden characters" {
@@ -226,6 +325,7 @@ test "an agent that ends while it starts leaves its reason and Reconnect" {
     p.connect()
     p.requests = []
     p.hear(.Error { message: "OpenCode exited unexpectedly." })
+    p.hear(.Ended)
     p.hear(.TurnDone)
     assert p.run is .Disconnected && p.error == .Some("OpenCode exited unexpectedly.")
     p.tell(.Reconnect)
@@ -257,16 +357,48 @@ test "text without a complete row stays when the next turn has one" {
     assert [r.text.source.clone() for r in p.rows] == ["Half a thought", "Half an answer", "The next answer"]
 }
 
-test "Reconnect does nothing during a turn or without an error" {
+test "Reconnect works only when the chat is lost" {
     let p = ready_panel()
     p.tell(.Reconnect)
     p.hear(.Delta { kind: .Assistant, text: "Hello " })
     p.hear(.Error { message: "refused" })
     p.tell(.Reconnect)
-    assert p.requests.is_empty()
     p.hear(.TurnDone)
     p.tell(.Reconnect)
+    assert p.requests.is_empty()
+    p.hear(.Ended)
+    p.tell(.Reconnect)
     assert p.requests == [Request.Connect]
+}
+
+test "the status says ready only when the agent is" {
+    let p = Panel.new(acp_config())
+    let ready = "OpenCode is ready"
+    assert p.status() == "OpenCode is starting"
+    p.hear(.Ready { session_id: "s-1" })
+    assert p.status() == ready
+    // Stop: the engine can replace the agent, and the new one says when it is ready.
+    p.hear(.Delta { kind: .Assistant, text: "Hello " })
+    p.tell(.Stop)
+    p.hear(.TurnDone)
+    assert p.status() == "OpenCode stopped"
+    p.hear(.Ready { session_id: "s-1" })
+    assert p.status() == ready
+    p.hear(.Error { message: "OpenCode did not restart." })
+    assert p.status() == "OpenCode reported a problem"
+    p.error = .None
+    // The agent ended: the engine drops the chat, and then ends the turn.
+    p.hear(.Delta { kind: .Assistant, text: "Hello " })
+    p.hear(approval("write:1"))
+    assert p.status() == "OpenCode waits for your answer"
+    p.hear(.ApprovalClosed { request_id: "write:1", reason: .Withdrawn })
+    p.hear(.Error { message: "OpenCode exited unexpectedly." })
+    p.hear(.Ended)
+    assert p.status() == "OpenCode is not running"
+    p.hear(.TurnDone)
+    assert p.status() == "OpenCode is not running" && p.can_reconnect() && !p.can_send()
+    p.tell(.Reconnect)
+    assert p.status() == "OpenCode is starting"
 }
 
 test "the panel follows the chat that the engine restores, and closes the others" {

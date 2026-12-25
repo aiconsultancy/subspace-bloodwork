@@ -6,11 +6,11 @@ use it, how fast it is, and how to check it with a real agent.
 
 ```blood
 chat.with_line(agent.AcpSetup { config, version }) { line =>
-    shell.run_attended(app, store) { mut spaces, scene =>
-        let (msgs, again_ms) = line.attend(mut spaces.chat, scene)
-        shell.Attention { msgs: [SpaceMsg.Chat(m.clone()) for m in msgs], again_ms }
+    shell.run_attended(app, store, .Some(line.news())) { mut spaces, scene =>
+        let msgs = line.attend(mut spaces.chat, scene)
+        [SpaceMsg.Chat(m.clone()) for m in msgs]
     }
-}
+}?
 ```
 
 | File | Holds |
@@ -18,39 +18,63 @@ chat.with_line(agent.AcpSetup { config, version }) { line =>
 | `panel.blood` | The state of the conversation and each rule for it. No effects |
 | `transcript.blood` | How streamed text and complete rows become the rows on screen |
 | `reply.blood` | Markdown as blocks. A finished block is read one time |
-| `sight.blood` | Which parts of a long transcript are drawn |
+| `sight.blood` | Which parts of a long text are drawn, and how much of a request is out of view |
+| `request.blood` | An approval request as pieces to draw |
 | `view.blood` | The panel as a `dashboard.Space` |
+| `card_view.blood` | The approval card |
 | `line.blood` | The engine on its own task, and the messages between it and the panel |
 
 `demo.main` puts `provide { std.sys.Env.Snapshot }` around `with_line`, because the engine reads the
 environment on its own task.
 
+There is no timer. `line.news()` is a file descriptor that becomes readable when the engine has events; the window
+watches it. One `agent.Bell` serves the window for its whole life, also after Reconnect.
+
 ## Approvals
 
-The engine sends the whole request with a flag that says if it is complete. The panel follows these rules:
+The card shows all that the engine got from the agent: the title, each argument with nested lists and objects, file
+changes line by line, other text, and paths.
 
-- Only a press on **Allow** allows an action. No other message, timer or event does. A window that
+What the person can trust:
+
+- Only a press on an answer of the card allows an action. No other message, timer or event does. A window that
   closes, an engine that stops, Stop, and the end of a turn refuse what waits.
-- Deny comes first, and a card never takes the focus. Enter in the message field does not answer it.
-- Allow works 0.7 seconds after the card appears, so a click that was meant for something else does
-  nothing.
-- A character that does not show, a line break, and a mark that turns the direction of text appear as
-  codes, such as `\u{202e}`. The row of the tool call shows them in the same way.
-- A request that is not complete, or whose agent offers no approval for one time, has no Allow.
-- After five minutes the engine refuses a request, and the card goes away.
+- A no comes first and works at once. A card never takes the focus. Enter in the message field does not answer it.
+- **Allow once** works 0.7 seconds after the card comes on screen. A card that waits behind another one starts its
+  wait when it is the visible one.
+- **Always allow…** looks different, says that it is not only for this time, and does nothing by itself. It opens a
+  question with *Back* and *Yes, always allow*, which again waits 0.7 seconds.
+- Each answer shows the words of the agent beside the words of the app. The words of the app come from the kind of
+  the answer, so an agent cannot present a standing yes as "Allow once".
+- A request that is not complete can only be denied. The engine checks this too.
 
-The card shows the parts of a request as plain lines, with arguments as JSON. These parts of the interface of
-`runtimes/agent` are not used yet: the choices of the agent besides one yes and one no, the flag for masked text, and
-the events for a card and a chat that ended. Allow also works before the person has scrolled to the end of a long
-request.
+What the text shows:
+
+- The words of the app and the text of the agent have different places. A name, a value or a line of a file cannot
+  leave its place, also not with spaces or line breaks.
+- A line under the text always says if there is more, and about how many lines. Before the panel measured the text, the
+  line says that there can be more.
+- A character that does not show, white space that is not a plain space, and a mark that turns the direction of text
+  appear as codes, such as `\u{202e}`. A tab is an arrow. Line breaks of a value stay line breaks.
+- A note says what a text cannot show: an empty text, white space at its end, a text that reads like a number, a
+  missing line break at the end of a file, one line that goes on in the next piece.
+- A run of more than eight unchanged lines is folded, with its length on the button that shows it.
+- When a secret is masked, the card says so. In a file change, a masked line that looks the same before and after is
+  marked *Can differ*.
+- When the agent sent only a title, the card says that there are no details.
+
+The card cannot know if the agent does only what it says. Allow also works before the person scrolled to the end; the
+line about the rest is then yellow.
 
 ## Differences from Rust
 
 - The panel is a Space in the switcher. In Rust it is a side panel with a width that the person changes.
 - There is one chat. When the engine restores several tabs, the panel shows the active one and closes the
   others in the engine. They stay in the library of the engine.
-- Reconnect also shows when the engine still runs and the last turn left an error. The engine drops a chat
-  whose agent ended, and sends no event that says so.
+- The panel says when a request expired or was withdrawn, when a yes came too late, and when the engine dropped the
+  chat because its agent ended. Rust has no such events.
+- After Stop the status line says that the agent stopped, until its next answer or its next start. The engine can be
+  replacing it, and says only when the new one is ready.
 - A message that the engine refuses goes back to the field.
 - A message during a turn is not sent, and the panel says why. In Rust it can steer a Copilot turn.
 - A text block has one style, because a text node of `ui` has one. Bold and italic text looks like the text

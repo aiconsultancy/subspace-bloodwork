@@ -94,6 +94,7 @@ priv layer TestProcesses: agent.AgentProcesses needs { TestAgent } {
 priv bundle TestHost = {
     std.sys.SystemFs, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Process.Test, std.Log.Null,
     TestAgent.Memory, TestProcesses, agent.ChatApprovals.Live, agent_tools.ChatToolServer.None, std.sys.Poll.Live,
+    std.sys.Net.Live, std.sys.Unix.Live,
 }
 
 priv fn nap() { let _ = std.sync.WaitFlag.new().wait_timeout(1_000_000) }
@@ -115,26 +116,38 @@ priv fn install(home: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.set_file_mode(fd, 0o700)?
 }
 
-/// Goes on as the window does, until `done`, for at most ten seconds.
-priv fn until(line: Line, mut p: Panel, done: Panel -> bool) -> bool {
+/// Whether the window hears of something within ten seconds.
+priv fn hears(line: Line) -> bool needs { std.sys.Poll } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    std.sys.Poll.register(mut poller, line.news(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    let count = std.sys.Poll.wait(mut poller, mut events, .Some(10_000_000_000))?
+    std.sys.Poll.close(mut poller)?
+    count > 0
+}
+
+/// Goes on as the window does, until `done`. It looks at the engine only when the bell rings or the panel did
+/// something, so a missing ring fails the test.
+priv fn until(line: Line, mut p: Panel, done: Panel -> bool) -> bool needs { std.sys.Net, std.sys.Poll } {
     let scene = ui.Scene.open<Msg>(16, 100.0, 100.0)
-    for _ in 0..10_000 {
-        let (msgs, _) = line.attend(mut p, scene)
+    loop {
+        let msgs = line.attend(mut p, scene)
         for m in msgs { p.tell(m.clone()) }
         if done(p) { return true }
-        nap()
+        if !msgs.is_empty() || !p.requests.is_empty() { continue }
+        let heard: Option<bool> = try hears(line)
+        if heard != .Some(true) { return false }
     }
-    false
 }
 
 /// A panel whose agent asked for permission.
-priv fn asked(line: Line, config: core.config.Config) -> Panel {
+priv fn asked(line: Line, config: core.config.Config) -> Panel needs { std.sys.Net, std.sys.Poll } {
     let p = Panel.new(config)
     p.connect()
     p.tell(.Typed { text: "Write my notes" })
     p.tell(.Submit)
     assert until(line, mut p, { now => !now.cards.is_empty() })
-    p.tell(.Arm { id: p.cards[0].id.clone() })
+    p.tell(.Arm { id: p.cards[0].request.request_id.clone() })
     p
 }
 
@@ -146,9 +159,9 @@ test "a window that closes with an open request does not allow it, and ends the 
         let setup = test_setup(dir.path())
         with_line(setup) { line =>
             let p = asked(line, setup.config)
-            assert p.cards[0].summary.contains("Write notes.md") && p.cards[0].can_allow()
+            assert p.cards[0].request.summary.contains("Write notes.md") && p.cards[0].can_choose(YES)
             assert TestAgent.live() == 1
-        }
+        }?
         assert TestAgent.live() == 0
         for answer in TestAgent.answers() { assert !answer.contains("\"yes\"") }
     }
@@ -163,10 +176,10 @@ test "only the answer of the person reaches the agent" {
             let setup = test_setup(dir.path())
             with_line(setup) { line =>
                 let p = asked(line, setup.config)
-                p.tell(.Answer { id: p.cards[0].id.clone(), allow })
+                p.tell(choose(p.cards[0].request.request_id, if allow { YES } else { NO }))
                 assert until(line, mut p, { now => now.run is .Idle })
                 assert p.cards.is_empty()
-            }
+            }?
             let answers = TestAgent.answers()
             assert answers.len() == 1
             assert answers[0].contains(if allow { "\"optionId\":\"yes\"" } else { "\"optionId\":\"no\"" })
@@ -185,7 +198,7 @@ test "Stop refuses the request that waits" {
             p.tell(.Stop)
             assert until(line, mut p, { now => now.run is .Idle })
             assert p.cards.is_empty()
-        }
+        }?
         let answers = TestAgent.answers()
         assert answers.len() == 1 && answers[0].contains("cancelled") && !answers[0].contains("\"yes\"")
     }
@@ -205,7 +218,7 @@ test "an agent that ends says why, and the chat goes on with a new one" {
             assert until(line, mut p, { now => now.error is .Some(_) })
             assert p.error is .Some(why) && why.contains("exited unexpectedly: out of ink")
             // The engine still runs, but it dropped the chat.
-            assert until(line, mut p, { now => now.run is .Idle })
+            assert until(line, mut p, { now => now.run is .Disconnected })
             p.tell(.Reconnect)
             assert until(line, mut p, { now => now.run is .Idle })
             assert p.error is .None
@@ -213,7 +226,7 @@ test "an agent that ends says why, and the chat goes on with a new one" {
             p.tell(.Submit)
             assert until(line, mut p, { now => !now.cards.is_empty() })
             assert TestAgent.starts() == 2 && TestAgent.live() == 1
-        }
+        }?
         assert TestAgent.live() == 0
     }
 }
@@ -233,6 +246,6 @@ test "an agent that is not installed says so, and Reconnect finds it later" {
             assert again is .Ok(_)
             p.tell(.Reconnect)
             assert until(line, mut p, { now => now.run is .Idle })
-        }
+        }?
     }
 }

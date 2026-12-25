@@ -25,7 +25,16 @@ pub fn reveal<Msg>(mut w: ui.Scene<Msg>, id: ui.Id) -> bool {
 /// Moves the container in the middle of the window by one page.
 pub fn scroll_page<Msg>(mut w: ui.Scene<Msg>, down: bool) {
     let vp = w.vp()
-    let .Some(range) = w.scroll_range(vp.w * 0.5, vp.h * 0.5) else { return }
+    page_at(mut w, vp.w * 0.5, vp.h * 0.5, down)
+}
+
+/// Moves the container `id` by one page.
+pub fn scroll_area<Msg>(mut w: ui.Scene<Msg>, id: ui.Id, down: bool) {
+    if w.rect_of(id) is .Some(b) { page_at(mut w, b.x + b.w * 0.5, b.y + b.h * 0.5, down) }
+}
+
+priv fn page_at<Msg>(mut w: ui.Scene<Msg>, x: f32, y: f32, down: bool) {
+    let .Some(range) = w.scroll_range(x, y) else { return }
     let page = std.num.max<f32>(range.height - PAGE_OVERLAP, 40.0)
     scroll(mut w, range, if down { page } else { 0.0 - page })
 }

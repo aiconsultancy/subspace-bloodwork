@@ -34,7 +34,8 @@ priv fn attend_staged(mut s: StagedAgent, mut p: chat.Panel) -> Vec<chat.Msg> {
                         s.lines = []
                         s.say(1, .TurnDone)
                     }
-                    .Approve { allow, .. } => s.settle_call(allow)
+                    // The first option of the staged requests is a yes.
+                    .Choose { option, .. } => s.settle_call(option == 0)
                     _ => {}
                 }
             }
@@ -57,21 +58,13 @@ priv fn call(title: str, detail: str, status: agent.ToolStatus, result: str) -> 
 priv fn StagedAgent.answer(mut s: StagedAgent, text: str) {
     s.entry(1, "user", .User { text: text.clone() })
     s.say(THINKING, .Delta { kind: .Thinking, text: "The person wants to see an answer. " })
-    if text.starts_with("Write") {
-        s.entry(THINKING, "tool", call("Write notes.md", "path=notes.md text=Ferritin, sample B", .Running, ""))
-        s.say(1, .Approval { request: agent.ApprovalRequest {
-            call_id: .Some("c1"),
-            parts: [.Arguments { json: "{\"path\":\"notes.md\",\"text\":\"Ferritin, sample B\"}" }],
-            ..agent.ApprovalRequest.new("staged-write", "ACP agent asks to Write notes.md")
-        } })
-        return
-    }
-    if text.starts_with("Run") {
-        s.say(1, .Approval { request: agent.ApprovalRequest {
-            parts: [.Arguments { json: "{\"command\":\"${"echo padding && ".repeat(7)}" }],
-            is_complete: false,
-            ..agent.ApprovalRequest.new("staged-run", "ACP agent asks to Run a command")
-        } })
+    // The last word chooses the request, so that the messages of a capture are sentences.
+    let words: Vec<str> = text.split(" ")
+    let word = if text.starts_with("Write") { "write" } else { words[words.len() - 1].clone() }
+    if staged_request(word) is .Some(request) {
+        let title = request.summary["ACP agent asks to ".len()..].clone()
+        s.entry(THINKING, "tool", call(title, "", .Running, ""))
+        s.say(1, .Approval { request })
         return
     }
     s.entry(THINKING, "thought", .Thinking { text: "The person wants to see an answer." })
@@ -92,7 +85,7 @@ priv fn StagedAgent.answer(mut s: StagedAgent, text: str) {
 priv fn StagedAgent.settle_call(mut s: StagedAgent, allow: bool) {
     let (status, result, said) = if allow { (agent.ToolStatus.Done, "Edited notes.md", "Done: you allowed it. The script changed nothing.") }
         else { (agent.ToolStatus.Failed, "The person denied it.", "I did not do it, because you denied it.") }
-    s.entry(4, "tool", call("Write notes.md", "path=notes.md text=Ferritin, sample B", status, result))
+    s.entry(4, "tool", call("Write notes.md", "", status, result))
     s.entry(6, "reply", .Assistant { text: said })
     s.say(1, .TurnDone)
 }

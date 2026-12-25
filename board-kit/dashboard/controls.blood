@@ -11,6 +11,8 @@ pub enum Intent {
     Neutral
     /// No fill until the pointer is over it.
     Quiet
+    /// An action with a lasting effect.
+    Danger
 }
 
 priv fn button_style(t: Tokens, intent: Intent, id: ui.Id) -> ui.Style {
@@ -31,6 +33,11 @@ priv fn button_style(t: Tokens, intent: Intent, id: ui.Id) -> ui.Style {
         .Neutral => ui.Style {
             bg: .Some(t.surface), hover_bg: .Some(t.hover), pressed_bg: .Some(t.select)
             color: .Some(t.fg), border_w: 1.0, border: .Some(t.line)
+            ..base
+        }
+        .Danger => ui.Style {
+            bg: .Some(ui.Color.clear()), hover_bg: .Some(t.hover), pressed_bg: .Some(t.select)
+            color: .Some(t.red), border_w: 1.0, border: .Some(t.red)
             ..base
         }
         .Quiet => ui.Style {

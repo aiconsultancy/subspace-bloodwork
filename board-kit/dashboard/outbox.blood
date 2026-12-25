@@ -41,6 +41,8 @@ pub enum Event<Msg> {
     /// The scroll container `id` got more at its end. Keep the end in view, unless the person
     /// scrolled away from it.
     Follow { id: ui.Id }
+    /// Move the scroll container `id` by one page.
+    Page { id: ui.Id, down: bool }
 }
 
 /// Collects the effects and events of one update.
@@ -88,6 +90,7 @@ pub fn Outbox.absorb<Msg, Child>(mut o: Outbox<Msg>, move child: Outbox<Child>, 
             .Copy { text } => .Copy { text: move text }
             .Reveal { id } => .Reveal { id }
             .Follow { id } => .Follow { id }
+            .Page { id, down } => .Page { id, down }
         })
     }
 }

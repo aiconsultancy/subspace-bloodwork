@@ -136,11 +136,12 @@ priv fn chunk(kind: str, text: str) needs { std.sys.Stdio } {
 
 priv fn Script.turn(mut s: Script, input: std.sync.Channel<str>, text: str) needs { std.sys.Stdio } {
     let words: Vec<str> = text.split(" ")
+    if ask_for(words[0]) is .Some(ask) {
+        s.ask(input, ask)
+        return
+    }
     match words[0] {
         "stream" => s.stream(input, number(words, 1, 200), number(words, 2, 0))
-        "write" => s.ask(input, "Write notes.md", "{\"path\":\"notes.md\",\"text\":\"Ferritin, sample B\"}", "Edited notes.md")
-        "long" => s.ask(input, "Run a command", "{\"command\":\"${"echo padding && ".repeat(12)}rm -r build\"}", "")
-        "hidden" => s.ask(input, "Run a command", "{\"command\":${std.json.encode("ls \u{202e}gnp.x\nrm -r build")}}", "")
         "fail" => {
             update("{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"f1\",\"title\":\"Read missing.md\",\"status\":\"in_progress\",\"rawInput\":{\"path\":\"missing.md\"}}")
             pause(300)
@@ -202,20 +203,20 @@ priv fn Script.stream(mut s: Script, input: std.sync.Channel<str>, kib: u64, ms:
 }
 
 /// Asks for permission, and does nothing when it gets it: it only says so.
-priv fn Script.ask(mut s: Script, input: std.sync.Channel<str>, title: str, arguments: str, result: str) needs { std.sys.Stdio } {
+priv fn Script.ask(mut s: Script, input: std.sync.Channel<str>, ask: Ask) needs { std.sys.Stdio } {
     s.next_id += 1
-    let call = "c${s.next_id}"
-    let head = "\"toolCallId\":\"$call\",\"title\":${std.json.encode(title)},\"rawInput\":$arguments"
-    update("{\"sessionUpdate\":\"tool_call\",\"status\":\"pending\",$head}")
-    say("{\"jsonrpc\":\"2.0\",\"id\":${s.next_id},\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"scripted-1\",\"toolCall\":{$head},\"options\":[{\"optionId\":\"yes\",\"kind\":\"allow_once\",\"name\":\"Allow\"},{\"optionId\":\"no\",\"kind\":\"reject_once\",\"name\":\"Deny\"}]}}")
+    let id = "c${s.next_id}"
+    let call = ask.call(id)
+    update("{\"sessionUpdate\":\"tool_call\",\"status\":\"pending\",$call}")
+    say("{\"jsonrpc\":\"2.0\",\"id\":${s.next_id},\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"scripted-1\",\"toolCall\":{$call},\"options\":[${ask.answers()}]}}")
     let answer = ""
     while answer == "" && !s.ended {
         let record = s.receive(input)
         if member(record, "method") == "session/cancel" { s.cancelled = true; return }
         if id_of(record) == "${s.next_id}" { answer = record.encode() }
     }
-    let allowed = answer.contains("\"optionId\":\"yes\"")
-    let shown = if allowed { result } else { "The person denied it." }
-    update("{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"$call\",\"status\":\"${if allowed { "completed" } else { "failed" }}\",\"content\":[{\"type\":\"content\",\"content\":{\"type\":\"text\",\"text\":${std.json.encode(shown)}}}]}")
-    chunk("agent_message_chunk", if allowed { "Done: you allowed it. The script changed nothing." } else { "I did not do it, because you denied it." })
+    let said = if answer.contains("\"optionId\":\"once\"") { "you allowed it once" } else if answer.contains("\"optionId\":\"always\"") { "you always allow it" } else { "" }
+    let shown = if said == "" { "The person denied it." } else { "The script did nothing." }
+    update("{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"$id\",\"status\":\"${if said == "" { "failed" } else { "completed" }}\",\"content\":[{\"type\":\"content\",\"content\":{\"type\":\"text\",\"text\":${std.json.encode(shown)}}}]}")
+    chunk("agent_message_chunk", if said == "" { "I did not do it, because you denied it." } else { "Done: $said. The script changed nothing." })
 }

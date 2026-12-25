@@ -4,18 +4,11 @@ namespace shell
 @derive(Copy, Eq, Show)
 priv enum Win { Main }
 
-/// What a host does with the Spaces between two frames, such as giving a chat the events of its engine.
-pub struct Attention<M> {
-    /// Messages for the Spaces.
-    pub msgs: Vec<M> = []
-    /// How soon to look again when nothing else happens.
-    pub again_ms: u64 = 60_000
-}
-
 /// Scrolls as `a` asked. Gives the control that came into view and now needs the focus.
 priv fn scroll_and_reveal<S, M: std.Storable>(mut a: App<S, M>, mut scene: ui.Scene<Msg<M>>) -> Option<ui.Id> {
     if a.following is .Some(f) { a.following = .Some(dashboard.follow(mut scene, f)) }
     if std.mem.replace(mut a.to_scroll, .None) is .Some(down) { dashboard.scroll_page(mut scene, down) }
+    if std.mem.replace(mut a.to_page, .None) is .Some(page) { dashboard.scroll_area(mut scene, page.0, page.1) }
     let .Some(id) = a.to_reveal else { return .None }
     if !dashboard.reveal(mut scene, id) { return .None }
     a.to_reveal = .None
@@ -27,12 +20,14 @@ priv fn scroll_and_reveal<S, M: std.Storable>(mut a: App<S, M>, mut scene: ui.Sc
 /// Returns 0 on a clean exit and 2 when the window could not open.
 pub fn run<S: dashboard.SpaceSet<M> + std.Storable, M: std.Clone + std.Storable>(move app: App<S, M>, move store: Store) -> u8
     needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Clock, core.former_ids.Installed, core.config.ChatDefault } {
-    run_attended(move app, move store) { _, _ => Attention {} }
+    run_attended(move app, move store, .None) { _, _ => [] }
 }
 
-/// As [[run]], and calls `attend` after each frame, with the scene of that frame.
+/// As [[run]], for a host whose Spaces work with other tasks. `attend` runs after each turn with the scene of the last
+/// frame, and gives messages for the Spaces. A turn also comes when the file descriptor `news` becomes readable, so
+/// the host needs no timer; `attend` makes it quiet again.
 @inline
-pub fn run_attended<S: dashboard.SpaceSet<M> + std.Storable, M: std.Clone + std.Storable>(move app: App<S, M>, move store: Store, attend: |mut S, ui.Scene<Msg<M>>| -> Attention<M>) -> u8
+pub fn run_attended<S: dashboard.SpaceSet<M> + std.Storable, M: std.Clone + std.Storable>(move app: App<S, M>, move store: Store, news: Option<i32>, attend: |mut S, ui.Scene<Msg<M>>| -> Vec<M>) -> u8
     needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Clock, core.former_ids.Installed, core.config.ChatDefault } {
     let r = ui.app.Runner.open<Win, Msg<M>>()
     defer r.close()
@@ -43,6 +38,7 @@ pub fn run_attended<S: dashboard.SpaceSet<M> + std.Storable, M: std.Clone + std.
             mut a,
             { a, mut sh =>
                 sh.window_with(.Main, a.window_title(), ui.app.WindowSpec { theme: a.theme.kit(), ..ui.app.WindowSpec.standard(1080.0, 700.0) })
+                if news is .Some(fd) { sh.fd(fd, .Heard) }
             },
             { _, a, mut v => draw(a, mut v) },
             { mut a, move m, mut cmds => update(mut a, move m, mut cmds) },
@@ -51,7 +47,7 @@ pub fn run_attended<S: dashboard.SpaceSet<M> + std.Storable, M: std.Clone + std.
         if !more { return 0 }
         // `Runner` has no public way to the scene of a window except to take its slot for a moment.
         let revealed: Option<ui.Id> = .None
-        let scrolls = a.to_reveal is .Some(_) || a.to_scroll is .Some(_)
+        let scrolls = a.to_reveal is .Some(_) || a.to_scroll is .Some(_) || a.to_page is .Some(_)
         if (scrolls || a.following is .Some(_)) && r.find_slot(.Main) is .Some(ix) {
             if r.take_slot(ix) is .Some(slot) {
                 revealed = scroll_and_reveal(mut a, mut slot.session.scene)
@@ -73,13 +69,14 @@ pub fn run_attended<S: dashboard.SpaceSet<M> + std.Storable, M: std.Clone + std.
         if std.mem.replace(mut start, .None) is .Some(m) {
             let _ = r.send(mut a, .Main, move m, { mut a, move m, mut cmds => update(mut a, move m, mut cmds) })
         }
-        let attention = Attention<M> {}
+        let msgs = Vec.new<M>()
         if r.find_slot(.Main) is .Some(ix) && r.take_slot(ix) is .Some(slot) {
-            attention = attend(mut a.spaces, slot.session.scene)
+            msgs = attend(mut a.spaces, slot.session.scene)
             r.restore_slot(ix, move slot)
         }
-        r.set_idle_wait_ms(attention.again_ms)
-        for msg in move attention.msgs {
+        // The Spaces can answer a message with work for the host, so there is a turn after this one.
+        if !msgs.is_empty() { r.wake_now() }
+        for msg in move msgs {
             let _ = r.send(mut a, .Main, .Space { msg: move msg }, { mut a, move m, mut cmds => update(mut a, move m, mut cmds) })
         }
     }

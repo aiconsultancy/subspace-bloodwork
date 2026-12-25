@@ -11,9 +11,6 @@ priv const WAITING_ROW: str = "waiting-for-chat-engine"
 /// How long Allow stays off after a card appears. A click or a double click that was meant for
 /// something else cannot allow an action.
 pub const ARM_MS: i64 = 700
-/// The engine refuses a request without an answer after five minutes (`APPROVAL_TIMEOUT_NS` in
-/// `runtimes/agent`). The card goes away then, so that nobody allows an action that was refused.
-pub const EXPIRE_MS: i64 = 300_000
 
 /// Where the conversation is. Only the end of a turn or the loss of the engine ends a running turn; an
 /// error during a turn is a notice, and the turn goes on.
@@ -23,21 +20,48 @@ pub enum Run {
     Starting
     Idle
     Running
-    /// The engine stopped. Only a new one has the chat ready again.
+    /// The engine stopped, or it dropped the chat because its agent ended. Only a new engine has the chat ready
+    /// again.
     Disconnected
 }
 
 /// A request of the agent that waits for the person.
 @derive(Eq, Show)
 pub struct Card {
-    pub id: str
-    /// The action, with every hidden character made visible. See [[exact]].
-    pub summary: str
-    /// Whether the text does not show the whole action, or the agent offers no yes for this one time. Such a card has no
-    /// Allow.
-    pub cut: bool
-    /// Whether the card was on screen for [[ARM_MS]].
+    pub request: agent.ApprovalRequest
+    /// All text of the request, ready to draw.
+    pub pieces: Vec<Piece>
+    /// Whether the card was the visible one for [[ARM_MS]].
     pub armed: bool = false
+    /// The standing yes that the person is asked to confirm, as a position in the options.
+    pub standing: Option<u64> = .None
+    /// Whether that question was on screen for [[ARM_MS]].
+    pub standing_armed: bool = false
+}
+
+pub fn Card.new(request: agent.ApprovalRequest) -> Card { Card { request: request.clone(), pieces: request_pieces(request) } }
+
+/// Whether the person can give the answer `option` now. A no is always possible.
+pub fn Card.can_choose(card: Card, option: u64) -> bool {
+    if option >= card.request.options.len() { return false }
+    match card.request.options[option].kind {
+        .RejectOnce | .RejectAlways => true
+        .AllowOnce => card.request.is_complete && card.armed
+        .AllowAlways => card.request.is_complete && card.standing == .Some(option) && card.standing_armed
+    }
+}
+
+/// What the person must know besides the request, and whether it is a warning.
+pub fn Card.notices(card: Card) -> Vec<(str, bool)> {
+    let out: Vec<(str, bool)> = []
+    let r = card.request
+    if !r.is_complete { out.push(("This request is not complete: a part of it is missing here. It can only be denied.", true)) }
+    if r.is_masked { out.push(("A secret in this request is masked. You do not see the text behind $MASK.", true)) }
+    if r.is_complete && r.parts.is_empty() {
+        out.push((if r.call_id is .Some(_) { "The agent sent only this title, and no details of what it will do." } else { "The request has only this text, and no details." }, true))
+    }
+    if r.is_complete && !r.can_allow_once() { out.push(("The agent offers no approval for this one time.", false)) }
+    out
 }
 
 /// What the panel asks of the host.
@@ -54,10 +78,16 @@ pub enum Msg {
     /// Send the draft.
     Submit
     Stop
-    /// The answer to a card. Only this message allows an action.
-    Answer { id: str, allow: bool }
+    /// The answer at `option` in the options of the agent. Only this message allows an action.
+    Choose { id: str, option: u64 }
+    /// A no when the agent offers none.
+    Refuse { id: str }
     Arm { id: str }
-    Expire { id: str }
+    /// Asks the person to confirm a standing yes, or takes the question back.
+    Standing { id: str, option: Option<u64> }
+    ArmStanding { id: str, option: u64 }
+    /// Moves the text of the request by one page.
+    Page { down: bool }
     /// Open or shut the details of a row.
     Toggle { id: str }
     Copy { id: str }
@@ -79,13 +109,21 @@ pub struct Panel {
     pub chat: agent.ChatId = agent.ChatId { raw: 1 }
     pub title: str = NEW_CHAT
     pub rows: Vec<Row> = []
+    /// The first one is on screen.
     pub cards: Vec<Card> = []
+    /// The card that [[Panel.present]] saw on screen.
+    pub presented: str = ""
+    /// The requests that the person allowed in this turn. The engine can still say that a yes came too late.
+    pub allowed: Vec<str> = []
     pub run: Run = .Starting
     pub draft: str = ""
     /// A message that goes as soon as the chat is ready.
     pub queued: Option<str> = .None
     /// The message that the engine took and did not show in the chat yet. It can still refuse it.
     pub unconfirmed: Option<str> = .None
+    /// Whether the person stopped the last turn. The engine may then replace the agent, and says so only when the new
+    /// one is ready.
+    pub was_stopped: bool = false
     /// What went wrong, until the next turn.
     pub error: Option<str> = .None
     /// The last notice of the engine.
@@ -94,6 +132,12 @@ pub struct Panel {
     pub expanded: Vec<str> = []
     /// The parts of the transcript to draw. See [[Panel.look]].
     pub sight: Sight = Sight {}
+    /// The same for the text of the visible card.
+    pub card_sight: Sight = Sight {}
+    /// How much of that text is out of view. `.None` before the first look.
+    pub reach: Option<Reach> = .None
+    /// The height of the window.
+    pub window_h: f32 = 700.0
     /// What the host has to do. It takes them after each turn.
     pub requests: Vec<Request> = []
     /// Whether the panel asked for an engine.
@@ -113,9 +157,8 @@ pub fn Panel.new(config: core.config.Config) -> Panel {
 pub fn Panel.is_ready(p: Panel) -> bool { p.run is .Idle | .Running }
 pub fn Panel.is_busy(p: Panel) -> bool { p.run is .Running }
 
-/// Whether a new engine can help. The engine also drops a chat whose agent ended, and only its error says
-/// so. A new engine opens the saved chat again.
-pub fn Panel.can_reconnect(p: Panel) -> bool { p.run is .Disconnected || p.run is .Idle && p.error is .Some(_) }
+/// Whether a new engine can help. It opens the saved chat again.
+pub fn Panel.can_reconnect(p: Panel) -> bool { p.run is .Disconnected }
 
 /// Whether the draft can go now, or wait for the start of the engine.
 pub fn Panel.can_send(p: Panel) -> bool {
@@ -138,12 +181,18 @@ pub fn update(mut p: Panel, move msg: Msg, mut out: dashboard.Outbox<Msg>) {
         .Typed { text } => p.draft = move text
         .Submit => p.submit()
         .Stop => if p.is_busy() || p.queued is .Some(_) { p.stop() }
-        .Answer { id, allow } => p.answer(id, allow)
-        .Arm { id } => for card in mut p.cards { if card.id == id { card.armed = true } }
-        .Expire { id } => if p.cards.any({ card => card.id == id }) {
-            p.cards.retain { card => card.id != id }
-            p.rows.push(Row.new("expired-$id", .Info { text: "Nobody answered a request for five minutes, so it was refused." }))
+        .Choose { id, option } => if p.visible(id) is .Some(card) && card.can_choose(option) {
+            p.requests.push(.Send { command: .Choose { request_id: id, option } })
         }
+        .Refuse { id } => if p.visible(id) is .Some(_) { p.requests.push(.Send { command: .Approve { request_id: id, allow: false } }) }
+        .Arm { id } => if p.visible(id) is .Some(_) { p.cards[0].armed = true }
+        .Standing { id, option } => if p.visible(id) is .Some(_) {
+            p.cards[0].standing = option
+            p.cards[0].standing_armed = false
+            if option is .Some(at) { out.cmds.after(std.time.millis(ARM_MS), .ArmStanding { id, option: at }) }
+        }
+        .ArmStanding { id, option } => if p.visible(id) is .Some(card) && card.standing == .Some(option) { p.cards[0].standing_armed = true }
+        .Page { down } => if !p.cards.is_empty() { out.events.push(.Page { id: request_area(p.cards[0]), down }) }
         .Toggle { id } => if p.expanded.contains(id) { p.expanded.retain { open => open != id } } else { p.expanded.push(move id) }
         .Copy { id } => for row in p.rows { if row.id == id { out.events.push(.Copy { text: row.text.source.clone() }) } }
         .Reconnect => if p.can_reconnect() {
@@ -159,6 +208,22 @@ pub fn update(mut p: Panel, move msg: Msg, mut out: dashboard.Outbox<Msg>) {
         .Stopped => p.disconnect()
         .Looked => {}
     }
+    p.present(mut out)
+}
+
+/// The card on screen, when it has this id. No other card takes an answer.
+priv fn Panel.visible(p: Panel, id: str) -> Option<Card> {
+    if p.cards.is_empty() || p.cards[0].request.request_id != id { .None } else { .Some(p.cards[0].clone()) }
+}
+
+/// Starts the wait of a card when it comes on screen, not when it arrives: it can wait behind another one.
+priv fn Panel.present(mut p: Panel, mut out: dashboard.Outbox<Msg>) {
+    let first = if p.cards.is_empty() { "" } else { p.cards[0].request.request_id.clone() }
+    if first == p.presented { return }
+    p.presented = first.clone()
+    p.card_sight = Sight {}
+    p.reach = .None
+    if first != "" { out.cmds.after(std.time.millis(ARM_MS), .Arm { id: first }) }
 }
 
 priv fn Panel.submit(mut p: Panel) {
@@ -183,16 +248,11 @@ priv fn Panel.stop(mut p: Panel) {
         p.queued = .None
         p.rows.retain { row => row.id != WAITING_ROW }
     }
-    if p.is_busy() { p.ask(.Abort) }
+    if p.is_busy() {
+        p.was_stopped = true
+        p.ask(.Abort)
+    }
 }
-
-priv fn Panel.answer(mut p: Panel, id: str, allow: bool) {
-    let .Some(at) = p.cards.find_index({ card => card.id == id }) else { return }
-    if allow && !p.cards[at].can_allow() { return }
-    p.requests.push(.Send { command: .Approve { request_id: id.clone(), allow } })
-}
-
-pub fn Card.can_allow(card: Card) -> bool { card.armed && !card.cut }
 
 /// What follows once the engine took a command. A command that it did not take changes nothing, so the
 /// draft and the card stay.
@@ -207,9 +267,14 @@ priv fn Panel.delivered(mut p: Panel, command: agent.Command, error: Option<str>
             p.unconfirmed = .Some(text.clone())
             p.error = .None
             p.notice = ""
+            p.was_stopped = false
             p.run = .Running
         }
-        .Approve { request_id, .. } => p.cards.retain { card => card.id != request_id }
+        .Approve { request_id, .. } => p.cards.retain { card => card.request.request_id != request_id }
+        .Choose { request_id, option } => {
+            if p.visible(request_id) is .Some(card) && card.request.options[option].kind.allows() { p.allowed.push(request_id.clone()) }
+            p.cards.retain { card => card.request.request_id != request_id }
+        }
         _ => {}
     }
 }
@@ -232,6 +297,7 @@ priv fn Panel.receive_chat(mut p: Panel, event: agent.ChatEvent, mut out: dashbo
     match event {
         .Ready { .. } => {
             if !p.is_busy() { p.run = .Idle }
+            p.was_stopped = false
             p.rows.retain { row => row.id != WAITING_ROW }
             if std.mem.replace(mut p.queued, .None) is .Some(text) { p.ask(.Send { text: text.clone(), context: [], images: [] }) }
         }
@@ -247,30 +313,38 @@ priv fn Panel.receive_chat(mut p: Panel, event: agent.ChatEvent, mut out: dashbo
         .TurnDone => p.end()
         .Error { message } => p.error = .Some(message.clone())
         .Title { title } => p.title = title.clone()
-        .Approval { request } => if !p.cards.any({ card => card.id == request.request_id }) {
-            let shown = exact(request.summary)
-            for part in request.parts { shown.push("\n${exact(part.text())}") }
-            p.cards.push(Card { id: request.request_id.clone(), summary: shown, cut: !request.can_allow_once() })
-            out.cmds.after(std.time.millis(ARM_MS), .Arm { id: request.request_id.clone() })
-            out.cmds.after(std.time.millis(EXPIRE_MS), .Expire { id: request.request_id.clone() })
-        }
-        .ApprovalClosed { .. } | .Ended | .AttachmentsAccepted { .. } | .SelectedModel { .. } | .ModelConfirmed { .. } | .Usage { .. } => {}
+        .Approval { request } => if !p.cards.any({ card => card.request.request_id == request.request_id }) { p.cards.push(.new(request)) }
+        .ApprovalClosed { request_id, reason } => p.close_card(request_id, reason)
+        // The error with the reason came before it.
+        .Ended => p.disconnect()
+        .AttachmentsAccepted { .. } | .SelectedModel { .. } | .ModelConfirmed { .. } | .Usage { .. } => {}
     }
+}
+
+/// The engine refused a request that nobody answered, or whose yes came too late.
+priv fn Panel.close_card(mut p: Panel, id: str, reason: agent.ApprovalEnd) {
+    let is_late = p.allowed.contains(id)
+    if !is_late && !p.cards.any({ card => card.request.request_id == id }) { return }
+    p.cards.retain { card => card.request.request_id != id }
+    let text = if is_late { "Your approval came too late, so the request was refused." } else {
+        match reason {
+            .Expired => "Nobody answered a request for five minutes, so it was refused."
+            .Withdrawn => "A request ended before an answer, so it was refused."
+        }
+    }
+    p.rows.push(Row.new("closed-$id", .Info { text }))
 }
 
 priv fn Panel.still_answering(p: Panel) -> str { "${p.engine} is still answering. Wait for it, or press Stop." }
 
-/// The turn ended, and its open requests with it. A chat that ends before it was ready did not start.
+/// The turn ended, and its open requests with it.
 priv fn Panel.end(mut p: Panel) {
     p.cards = []
+    p.allowed = []
     if p.error == .Some(p.still_answering()) { p.error = .None }
     p.take_back()
     close_streams(mut p.rows)
-    match p.run {
-        .Running => p.run = .Idle
-        .Starting => p.disconnect()
-        _ => {}
-    }
+    if p.is_busy() { p.run = .Idle }
 }
 
 /// Gives the person a refused message back, unless there is a new draft.
@@ -292,20 +366,25 @@ priv fn Panel.disconnect(mut p: Panel) {
 /// its code. So what the card shows is what the agent sent.
 pub fn exact(text: str) -> str {
     let out = ""
-    for ch in text.chars() {
-        match ch {
-            '\n' => out.push("\\n")
-            '\r' => out.push("\\r")
-            '\t' => out.push("\\t")
-            _ => if is_hidden(ch) { out.push("\\u{${std.text.fmt_hex_u64(ch.to_u64(), 4)}}") } else { out.push(std.text.from_scalar(ch)) }
-        }
-    }
+    for ch in text.chars() { push_exact(mut out, ch) }
     out
 }
 
-/// Control characters, invisible ones, and the marks that turn the direction of text.
+priv fn push_exact(mut out: str, ch: u32) {
+    match ch {
+        '\n' => out.push("\\n")
+        '\r' => out.push("\\r")
+        '\t' => out.push("\\t")
+        _ => if is_hidden(ch) { out.push("\\u{${std.text.fmt_hex_u64(ch.to_u64(), 4)}}") } else { out.push(std.text.from_scalar(ch)) }
+    }
+}
+
+/// Control characters, invisible ones, the marks that turn the direction of text, and white space that looks like a
+/// space and is none.
 priv fn is_hidden(ch: u32) -> bool {
-    ch < 0x20 || ch >= 0x7F && ch < 0xA0 || ch == 0xAD || ch == 0x61C || ch == 0x180E
-        || ch >= 0x200B && ch <= 0x200F || ch >= 0x2028 && ch <= 0x202E || ch >= 0x2060 && ch <= 0x206F
-        || ch == 0xFEFF || ch >= 0xFFF9 && ch <= 0xFFFB || ch >= 0xE0000 && ch <= 0xE0FFF
+    ch < 0x20 || ch >= 0x7F && ch <= 0xA0 || ch == 0xAD || ch == 0x34F || ch == 0x61C || ch == 0x115F || ch == 0x1160
+        || ch == 0x1680 || ch >= 0x17B4 && ch <= 0x17B5 || ch >= 0x180B && ch <= 0x180F
+        || ch >= 0x2000 && ch <= 0x200F || ch >= 0x2028 && ch <= 0x202F || ch >= 0x205F && ch <= 0x206F
+        || ch == 0x3000 || ch == 0x3164 || ch >= 0xFE00 && ch <= 0xFE0F || ch == 0xFEFF || ch == 0xFFA0
+        || ch >= 0xFFF9 && ch <= 0xFFFB || ch >= 0xE0000 && ch <= 0xE0FFF
 }

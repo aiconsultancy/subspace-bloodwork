@@ -1,0 +1,250 @@
+/// An approval request as pieces to draw.
+///
+/// The words of the app and the text of the agent are in different fields. The view gives each field a place
+/// of its own, so the text of the agent cannot imitate the card, also not with line breaks or spaces.
+namespace chat
+
+/// The most lines, and the most bytes, of one piece. A longer text has several.
+priv const PIECE_LINES: u64 = 40
+priv const PIECE_BYTES: u64 = 4000
+/// Unchanged lines that stay in view before and after a change.
+priv const CONTEXT: u64 = 3
+/// What the engine puts in the place of a secret (`REDACTED` in `runtimes/agent`).
+priv const MASK: str = "[redacted]"
+
+@derive(Copy, Eq, Show)
+pub enum LineKind {
+    Same
+    Removed
+    Added
+    /// The same in both texts, but a mask is in it: the secret behind it can be another one.
+    Unclear
+}
+
+@derive(Eq, Show)
+pub enum Piece {
+    /// `label` and `note` are words of the app. `about` is text of the agent, such as a path.
+    Head { label: str, about: str, note: str }
+    /// One value. `note` says in the words of the app what the text does not show.
+    Value { depth: u64, name: str, note: str, text: str }
+    /// Lines of a file, before or after the change.
+    Lines { kind: LineKind, note: str, text: str }
+    /// Unchanged lines that show after a press. `at` tells them apart from the others of the request.
+    Folded { at: u64, count: u64, texts: Vec<str> }
+}
+
+/// Every text of `request`, in the order in which the engine sent it.
+pub fn request_pieces(request: agent.ApprovalRequest) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    push_text(mut out, 0, "", "", request.summary)
+    for part in request.parts {
+        match part {
+            .Arguments { json } => {
+                out.push(head("Arguments"))
+                push_json(mut out, json)
+            }
+            .Change { path, before, after } => push_change(mut out, path, before, after, request.is_masked)
+            .Text { text } => {
+                out.push(head("Text"))
+                push_text(mut out, 0, "", "", text)
+            }
+            .Places { paths } => {
+                out.push(head("Files and places"))
+                for path in paths { push_text(mut out, 0, "", "", path) }
+            }
+            .Other { json } => {
+                out.push(head("Other content"))
+                push_json(mut out, json)
+            }
+        }
+    }
+    for option in request.options {
+        if short_name(option.name) is .None {
+            out.push(head("An answer that the agent offers"))
+            push_text(mut out, 0, "", "", option.name)
+        }
+    }
+    out
+}
+
+priv fn head(label: str) -> Piece { .Head { label: label.clone(), about: "", note: "" } }
+
+/// The words of the agent for an answer when they fit beside its button.
+pub fn short_name(name: str) -> Option<str> {
+    let shown = exact(name)
+    if std.text.char_count(shown) <= 60 { .Some(shown) } else { .None }
+}
+
+/// One line of a value or a file. A tab is an arrow, because a file can have many.
+priv fn exact_line(line: str) -> str {
+    let out = ""
+    for ch in line.chars() { if ch == '\t' { out.push("→   ") } else { push_exact(mut out, ch) } }
+    out
+}
+
+// --- Arguments ---
+
+priv fn push_json(mut out: Vec<Piece>, json: str) {
+    let parsed: Option<std.json.Value> = try std.json.Value.parse(json)
+    // Text that this does not read back in the same form shows as it came. A cut text is such a text.
+    if parsed is .Some(value) && value.encode() == json { push_value(mut out, 0, "", value) } else { push_text(mut out, 0, "", "", json) }
+}
+
+/// The outermost object or list needs no line of its own.
+priv fn push_value(mut out: Vec<Piece>, depth: u64, name: str, value: std.json.Value) {
+    let is_root = depth == 0 && name == ""
+    let inner = if is_root { 0 } else { depth + 1 }
+    match value {
+        .Object { keys, values } => {
+            let count = keys.len()
+            if !is_root || count == 0 { out.push(.Value { depth, name: name.clone(), note: counted(count, "field", "no fields"), text: "" }) }
+            for i in 0..count { push_value(mut out, inner, shown_key(keys.get(i)), values.get(i)) }
+        }
+        .List { items } => {
+            let count = items.len()
+            if !is_root || count == 0 { out.push(.Value { depth, name: name.clone(), note: "list, ${counted(count, "item", "empty")}", text: "" }) }
+            for i in 0..count { push_value(mut out, inner, "${i + 1}.", items.get(i)) }
+        }
+        .Str { value: text } => push_text(mut out, depth, name, text_note(text), text)
+        .Null | .Bool { .. } | .Number { .. } => out.push(.Value { depth, name: name.clone(), note: "", text: value.encode() })
+    }
+}
+
+priv fn counted(count: u64, one: str, none: str) -> str {
+    if count == 0 { none.clone() } else if count == 1 { "1 $one" } else { "$count ${one}s" }
+}
+
+priv fn shown_key(key: str) -> str { if key.is_empty() { "\"\"" } else { exact(key) } }
+
+/// What a person cannot see in a text: that it is empty, has white space at an end, or is not a number.
+priv fn text_note(text: str) -> str {
+    if text.is_empty() { return "empty text" }
+    if core.text.trim(text) != text { return "white space at an end" }
+    let read: Option<std.json.Value> = try std.json.Value.parse(text)
+    if read is .Some(.Null | .Bool { .. } | .Number { .. }) { "text" } else { "" }
+}
+
+/// `text` in pieces, so that the window draws only those near it.
+priv fn push_text(mut out: Vec<Piece>, depth: u64, name: str, note: str, text: str) {
+    let first = true
+    for (shown, joins) in split_text(text) {
+        let said = if first { note.clone() } else if joins { "the same line" } else { "" }
+        out.push(.Value { depth, name: if first { name.clone() } else { "" }, note: said, text: shown.clone() })
+        first = false
+    }
+}
+
+/// The pieces of `text`, and whether each one goes on with the line of the piece before it.
+priv fn split_text(text: str) -> Vec<(str, bool)> {
+    let out: Vec<(str, bool)> = []
+    let piece = ""
+    let count: u64 = 0
+    let joins = false
+    for line in text.split("\n") {
+        if count == PIECE_LINES || count > 0 && piece.len() + line.len() > PIECE_BYTES {
+            out.push((piece, joins))
+            piece = ""
+            count = 0
+            joins = false
+        }
+        if count > 0 { piece.push("\n") }
+        let rest = exact_line(line)
+        while rest.len() > PIECE_BYTES {
+            let cut = std.text.floor_char_boundary(rest, PIECE_BYTES)
+            piece.push(rest[0..cut])
+            out.push((piece, joins))
+            piece = ""
+            joins = true
+            rest = rest[cut..].clone()
+        }
+        piece.push(rest)
+        count += 1
+    }
+    out.push((piece, joins))
+    out
+}
+
+// --- File changes ---
+
+/// The lines of `text`, each with its line break. Only the last one can have none.
+priv fn file_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    while start < text.len() {
+        let end = std.num.min(std.bytes.find_byte(text, start, text.len(), '\n') + 1, text.len())
+        out.push(text[start..end].clone())
+        start = end
+    }
+    out
+}
+
+/// All lines of a change. Long runs of unchanged lines are folded.
+priv fn push_change(mut out: Vec<Piece>, path: str, before: Option<str>, after: str, is_masked: bool) {
+    let old = before ?? ""
+    let old_lines = file_lines(old)
+    let new_lines = file_lines(after)
+    let edits = diff.diff_lines(old, after)
+    let (removed, added, unclear): (u64, u64, u64) = (0, 0, 0)
+    for edit in edits {
+        match edit.op {
+            .Delete => removed += edit.a_len
+            .Insert => added += edit.b_len
+            .Equal => for i in 0..edit.b_len { if is_masked && new_lines[edit.b_start + i].contains(MASK) { unclear += 1 } }
+        }
+    }
+    let label = if before is .None { "New file, as the agent says" } else { "Change of a file" }
+    let note = if removed + added > 0 { "$removed removed, $added added" }
+        else if unclear > 0 { "only masked text can differ" }
+        else if after.is_empty() { "empty" }
+        else { "the text before and after is the same" }
+    out.push(.Head { label, about: exact(path), note })
+    for e in 0..edits.len() {
+        let edit = edits[e]
+        match edit.op {
+            .Delete => push_lines(mut out, .Removed, old_lines, edit.a_start, edit.a_start + edit.a_len)
+            .Insert => push_lines(mut out, .Added, new_lines, edit.b_start, edit.b_start + edit.b_len)
+            .Equal => push_same(mut out, new_lines, edit.b_start, edit.b_start + edit.b_len, is_masked)
+        }
+    }
+}
+
+priv fn push_lines(mut out: Vec<Piece>, kind: LineKind, lines: Vec<str>, start: u64, end: u64) {
+    if start == end { return }
+    let has_break = lines[end - 1].ends_with("\n")
+    let pieces = split_text(joined(lines, start, end))
+    for i in 0..pieces.len() {
+        let note = if i + 1 == pieces.len() && !has_break { "no line break at the end" } else if pieces[i].1 { "the same line" } else { "" }
+        out.push(.Lines { kind, note, text: pieces[i].0.clone() })
+    }
+}
+
+/// The lines without the last line break, which the end of the piece shows.
+priv fn joined(lines: Vec<str>, start: u64, end: u64) -> str {
+    let text = ""
+    for i in start..end { text.push(lines[i]) }
+    if text.ends_with("\n") { text[0..text.len() - 1].clone() } else { text }
+}
+
+priv fn push_same(mut out: Vec<Piece>, lines: Vec<str>, start: u64, end: u64, is_masked: bool) {
+    let from = start
+    while from < end {
+        let is_unclear = is_masked && lines[from].contains(MASK)
+        let to = from + 1
+        while to < end && (is_masked && lines[to].contains(MASK)) == is_unclear { to += 1 }
+        if is_unclear { push_lines(mut out, .Unclear, lines, from, to) } else { push_folded(mut out, lines, from, to) }
+        from = to
+    }
+}
+
+priv fn push_folded(mut out: Vec<Piece>, lines: Vec<str>, start: u64, end: u64) {
+    let from = if start == 0 { 0 } else { start + CONTEXT }
+    let to = if end == lines.len() { end } else { end.saturating_sub(CONTEXT) }
+    // One or two folded lines take the room of the control that shows them.
+    if from + 3 > to {
+        push_lines(mut out, .Same, lines, start, end)
+        return
+    }
+    push_lines(mut out, .Same, lines, start, from)
+    out.push(.Folded { at: out.len(), count: to - from, texts: [piece.0.clone() for piece in split_text(joined(lines, from, to))] })
+    push_lines(mut out, .Same, lines, to, end)
+}
