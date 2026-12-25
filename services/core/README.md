@@ -10,7 +10,7 @@ Ported so far: `Secret`, `text`, `features`, `keyed_request`, `task_state`,
 `path`, `keychain`, `vault`,
 `former_ids`, `state`, `config`, `log`, `run_day_log`,
 `settings`, `copilot_agent_tasks`, `copilot_task_queue`,
-`diagnostics`.
+`diagnostics`, `mcp_token`.
 
 ## Differences from Rust
 
@@ -69,6 +69,10 @@ Ported so far: `Secret`, `text`, `features`, `keyed_request`, `task_state`,
 - `private_file.read` is an addition. It checks and reads through one descriptor.
 - `private_file.create` is an addition. It restricts a new file before the caller
   writes to it.
+- Dropped: `only_unsupported_file_id_info_uses_the_legacy_index` and
+  `formats_never_compare_equal`. On Windows the standard library of Blood reads
+  `FileIdInfo` only and has no legacy file index, so there is no second format. If
+  `FileIdInfo` is not available, `file_id.of` fails.
 
 ### path
 
@@ -234,3 +238,9 @@ test the conversion of `keyring` errors.
   second.
 - The rules for letters, white space and case come from the Unicode tables of Blood,
   which can have a different version from those of the Rust crates.
+
+### mcp_token
+
+- `read` returns `mcp_token.Error`. It refuses a file larger than 64 KiB, and checks and
+  reads the file through one descriptor.
+- On Windows a token cannot be written, because Blood cannot limit a file to its owner.
