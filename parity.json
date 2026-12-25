@@ -53,7 +53,7 @@
       "rust_lines": 159,
       "rust_tests": 0,
       "ported_tests": 0,
-      "status": "todo"
+      "status": "ported"
     },
     {
       "name": "subspace-shell",
