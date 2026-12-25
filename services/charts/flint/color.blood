@@ -1,0 +1,101 @@
+/// Which of Flint's Chart.js palettes a chart takes, and so its colours.
+namespace charts.flint
+
+priv const CATEGORY_10: [u32; 10] = [
+    0x36a2eb, 0xff6384, 0xffcd56, 0x4bc0c0, 0x9966ff, 0xff9f40, 0x2ecc71, 0x34495e, 0xe74c3c, 0x95a5a6,
+]
+priv const CATEGORY_20: [u32; 20] = [
+    0x36a2eb, 0x9ad0f5, 0xff6384, 0xff99aa, 0xffcd56, 0xffe39f, 0x4bc0c0, 0x8fdede, 0x9966ff, 0xc3a3ff,
+    0xff9f40, 0xffc078, 0x2ecc71, 0x7ee2a8, 0x34495e, 0x5d6d7e, 0xe74c3c, 0xf1948a, 0x95a5a6, 0xcfd4d6,
+]
+priv const VIRIDIS: [u32; 8] = [0x440154, 0x46327e, 0x365c8d, 0x277f8e, 0x1fa187, 0x4ac16d, 0xa0da39, 0xfde725]
+priv const RED_BLUE: [u32; 9] = [
+    0xb2182b, 0xd6604d, 0xf4a582, 0xfddbc7, 0xf7f7f7, 0xd1e5f0, 0x92c5de, 0x4393c3, 0x2166ac,
+]
+
+@derive(Copy, Eq)
+priv enum Scheme {
+    Categorical
+    Sequential
+    Diverging
+}
+
+/// Whether the values of a signed or measured column fall on both sides of a
+/// middle, which colours them from two ends.
+priv fn diverges(annotation: Annotation, semantic: str, values: [Cell]) -> bool {
+    let lo = std.f64.INFINITY
+    let hi = std.f64.NEG_INFINITY
+    for value in values {
+        if value is .Num(n) {
+            if n < lo { lo = n }
+            if n > hi { hi = n }
+        }
+    }
+    if lo > hi {
+        lo = 0.0
+        hi = 0.0
+    }
+    if annotation.midpoint.is_some() { return true }
+    if semantic == "Temperature" {
+        match annotation.unit {
+            "°C" | "C" => return spans(lo, hi, 0.0),
+            "°F" | "F" => return spans(lo, hi, 32.0),
+            "K" => return spans(lo, hi, 273.15),
+            _ => {},
+        }
+    }
+    if semantic == "Sentiment" || semantic == "Correlation" { return true }
+    if semantic == "Temperature" || semantic == "Profit" || semantic == "PercentageChange" || semantic == "Score" {
+        return spans(lo, hi, 0.0)
+    }
+    if annotation.domain_middle is .Some(middle) { return spans(lo, hi, middle) }
+    spans(lo, hi, 0.0)
+}
+
+priv fn spans(lo: f64, hi: f64, middle: f64) -> bool { lo < middle && hi > middle }
+
+/// The kind of palette a colour or group column asks for.
+priv fn scheme_of(annotation: Annotation, semantic: str, typ: VisType, values: [Cell]) -> Scheme {
+    if semantic.is_empty() {
+        return if typ == .Quantitative || typ == .Ordinal { .Sequential } else { .Categorical }
+    }
+    let split = diverges(annotation, semantic, values)
+    match semantic {
+        "Temperature" | "Percentage" | "Price" | "Amount" | "Score" | "Quantity" | "Profit" | "PercentageChange"
+            | "Sentiment" | "Correlation" | "Count" | "Number" => if split { .Diverging } else { .Sequential },
+        "Rank" | "Range" | "Year" | "Quarter" | "Month" | "Week" | "Day" | "Hour" | "Decade" | "Duration"
+            | "YearMonth" | "YearQuarter" | "YearWeek" | "Direction" => .Sequential,
+        "Country" | "State" | "City" | "Region" | "Address" | "ZipCode" | "Status" | "Boolean" | "Category"
+            | "Name" => .Categorical,
+        _ => if typ == .Nominal || typ == .Temporal { .Categorical } else { .Sequential },
+    }
+}
+
+priv fn colors_in(list: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for color in list { out.push(color) }
+    out
+}
+
+/// The palette an encoding names, if Flint's Chart.js build has it.
+priv fn named_palette(name: str) -> Option<Vec<u32>> {
+    match std.text.ascii_lower_str(name) {
+        "cat10" => .Some(colors_in(CATEGORY_10)),
+        "cat20" => .Some(colors_in(CATEGORY_20)),
+        "viridis" => .Some(colors_in(VIRIDIS)),
+        "rdbu" => .Some(colors_in(RED_BLUE)),
+        _ => .None,
+    }
+}
+
+priv fn palette_for(scheme: Scheme, categories: u64) -> Vec<u32> {
+    match scheme {
+        .Categorical => if categories > 10 && categories <= 20 { colors_in(CATEGORY_20) } else { colors_in(CATEGORY_10) },
+        .Sequential => colors_in(VIRIDIS),
+        .Diverging => colors_in(RED_BLUE),
+    }
+}
+
+priv fn color_at(palette: [u32], index: u64) -> Option<u32> {
+    .Some(palette[index % palette.len()])
+}

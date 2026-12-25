@@ -1,0 +1,212 @@
+namespace charts.flint
+
+/// A JSON scalar as the JavaScript bundle reads a cell, `undefined` included.
+@derive(Eq)
+priv enum Cell {
+    Undefined
+    Null
+    Bool { value: bool }
+    Num { value: f64 }
+    Str { value: str }
+}
+
+/// `.None` for an array or an object.
+priv fn cell_of(value: std.json.Value) -> Option<Cell> {
+    match value {
+        .Null => .Some(.Null),
+        .Bool { value: flag } => .Some(.Bool(flag)),
+        .Number { value: number } => .Some(.Num(std.num.parse_f64(number.text) ?? std.f64.NAN)),
+        .Str { value: text } => .Some(.Str(text.clone())),
+        .List { .. } => .None,
+        .Object { .. } => .None,
+    }
+}
+
+/// JavaScript `String(cell)`.
+priv fn cell_text(cell: Cell) -> str {
+    match cell {
+        .Undefined => "undefined",
+        .Null => "null",
+        .Bool { value } => "$value",
+        .Num { value } => js_number(value),
+        .Str { value } => value.clone(),
+    }
+}
+
+/// JavaScript `String(cell ?? "")`.
+priv fn cell_or_empty(cell: Cell) -> str {
+    if cell_nullish(cell) { "" } else { cell_text(cell) }
+}
+
+priv fn cell_nullish(cell: Cell) -> bool {
+    match cell {
+        .Undefined => true,
+        .Null => true,
+        .Bool { .. } => false,
+        .Num { .. } => false,
+        .Str { .. } => false,
+    }
+}
+
+/// The identity a JavaScript `Set` gives a cell: `1` and `"1"` differ.
+priv fn cell_key(cell: Cell) -> str {
+    match cell {
+        .Undefined => "u",
+        .Null => "z",
+        .Bool { value } => "b$value",
+        .Num { value } => "n${js_number(value)}",
+        .Str { value } => "s$value",
+    }
+}
+
+/// JavaScript `Number(cell)`; NaN where it has none.
+priv fn cell_number(cell: Cell) -> f64 {
+    match cell {
+        .Undefined => std.f64.NAN,
+        .Null => 0.0,
+        .Bool { value } => if value { 1.0 } else { 0.0 },
+        .Num { value } => value,
+        .Str { value } => text_number(value),
+    }
+}
+
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// JavaScript `Number(text)`: blank is zero, `0x1f` and `.5` are numbers.
+// greybeard: trims ASCII white space only, where JavaScript trims Unicode.
+priv fn text_number(text: str) -> f64 {
+    let t = text.trim()
+    if t.is_empty() { return 0.0 }
+    let bytes: [u8] = t
+    let n = bytes.len()
+    if n > 2 && bytes[0] == '0' {
+        let radix: u64 = match bytes[1] { 'x' => 16, 'X' => 16, 'o' => 8, 'O' => 8, 'b' => 2, 'B' => 2, _ => 0 }
+        if radix != 0 { return radix_number(bytes[2..n], radix) }
+    }
+    let sign: f64 = if bytes[0] == '-' { -1.0 } else { 1.0 }
+    let at: u64 = if bytes[0] == '-' || bytes[0] == '+' { 1 } else { 0 }
+    if t[at..n] == "Infinity" { return sign * std.f64.INFINITY }
+    let plain = ""
+    let whole = at
+    while at < n && is_digit(bytes[at]) { at += 1 }
+    let whole_end = at
+    let fraction = at
+    let fraction_end = at
+    if at < n && bytes[at] == '.' {
+        at += 1
+        fraction = at
+        while at < n && is_digit(bytes[at]) { at += 1 }
+        fraction_end = at
+    }
+    if whole_end == whole && fraction_end == fraction { return std.f64.NAN }
+    plain.push(if whole_end == whole { "0" } else { t[whole..whole_end] })
+    if fraction_end > fraction {
+        plain.push(".")
+        plain.push(t[fraction..fraction_end])
+    }
+    if at < n && (bytes[at] == 'e' || bytes[at] == 'E') {
+        let from = at
+        at += 1
+        if at < n && (bytes[at] == '-' || bytes[at] == '+') { at += 1 }
+        let digits = at
+        while at < n && is_digit(bytes[at]) { at += 1 }
+        if at == digits { return std.f64.NAN }
+        plain.push(t[from..at])
+    }
+    if at != n { return std.f64.NAN }
+    sign * (std.num.parse_f64(plain) ?? std.f64.INFINITY)
+}
+
+priv fn radix_number(digits: [u8], radix: u64) -> f64 {
+    let value: f64 = 0.0
+    for b in digits {
+        let digit: u64 = if is_digit(b) {
+            (b - '0').to_u64()
+        } else if b >= 'a' && b <= 'f' {
+            (b - 'a').to_u64() + 10
+        } else if b >= 'A' && b <= 'F' {
+            (b - 'A').to_u64() + 10
+        } else {
+            99
+        }
+        if digit >= radix { return std.f64.NAN }
+        value = value * radix.to_f64() + digit.to_f64()
+    }
+    value
+}
+
+/// JavaScript `String(number)`. Blood writes the same shortest digits; only
+/// the placement of the point and the exponent differ.
+priv fn js_number(x: f64) -> str {
+    if x != x { return "NaN" }
+    if x == 0.0 { return "0" }
+    let sign = if x < 0.0 { "-" } else { "" }
+    let magnitude = x.abs()
+    if !magnitude.is_finite() { return "${sign}Infinity" }
+    let shown = "$magnitude"
+    let bytes: [u8] = shown
+    let digits = ""
+    let point: i64 = 0
+    let seen_point = false
+    let exponent: i64 = 0
+    let at: u64 = 0
+    while at < bytes.len() {
+        let b = bytes[at]
+        if b == '.' {
+            seen_point = true
+        } else if b == 'e' {
+            exponent = std.num.parse_i64(shown[at + 1..shown.len()]) ?? 0
+            break
+        } else {
+            if digits.is_empty() && b == '0' {
+                if seen_point { point -= 1 }
+            } else {
+                digits.push(shown[at..at + 1])
+                if !seen_point { point += 1 }
+            }
+        }
+        at += 1
+    }
+    point += exponent
+    let end = digits.len()
+    while end > 1 && digits[end - 1..end] == "0" { end -= 1 }
+    let kept = digits[0..end].clone()
+    let count: i64 = kept.len().to_i64()
+    if point >= count && point <= 21 {
+        let out = "$sign$kept"
+        for _ in 0..(point - count).to_u64() { out.push("0") }
+        out
+    } else if point > 0 && point <= 21 {
+        let cut = point.to_u64()
+        "$sign${kept[0..cut]}.${kept[cut..kept.len()]}"
+    } else if point <= 0 && point > -6 {
+        let out = "${sign}0."
+        for _ in 0..(-point).to_u64() { out.push("0") }
+        out.push(kept)
+        out
+    } else {
+        let e = point - 1
+        let mark = if e < 0 { "-" } else { "+" }
+        let rest = if count > 1 { ".${kept[1..kept.len()]}" } else { "" }
+        "$sign${kept[0..1]}${rest}e$mark${if e < 0 { -e } else { e }}"
+    }
+}
+
+/// Distinct texts in the order they first appear.
+priv struct Keys {
+    list: Vec<str>
+    at: std.BTreeMap<str, u64>
+}
+
+priv fn keys_new() -> Keys { Keys { list: [], at: std.BTreeMap.new() } }
+
+/// The place of `key`, adding it if it is new.
+priv fn keys_add(mut keys: Keys, key: str) -> u64 {
+    if keys.at.get_cloned(key) is .Some(i) { return i }
+    let i = keys.list.len()
+    keys.list.push(key.clone())
+    keys.at.insert(key.clone(), i)
+    i
+}
+
+priv fn keys_find(keys: Keys, key: str) -> Option<u64> { keys.at.get_cloned(key) }

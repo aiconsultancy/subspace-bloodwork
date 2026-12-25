@@ -1,0 +1,151 @@
+namespace charts.flint
+
+/// The input the parity fixture was generated from; synthetic data.
+priv const PARITY_INPUT: str = r#"{"data":{"values":[{"date":"2026-09-01","stream":"platform","environment":"prd","cost_usd":131.5},{"date":"2026-09-01","stream":"data","environment":"qat","cost_usd":168.5},{"date":"2026-09-01","stream":"web","environment":"prd","cost_usd":205.5},{"date":"2026-09-01","stream":"api","environment":"qat","cost_usd":242.5},{"date":"2026-09-02","stream":"platform","environment":"prd","cost_usd":143},{"date":"2026-09-02","stream":"data","environment":"qat","cost_usd":180},{"date":"2026-09-02","stream":"web","environment":"prd","cost_usd":217},{"date":"2026-09-02","stream":"api","environment":"qat","cost_usd":254},{"date":"2026-09-03","stream":"platform","environment":"prd","cost_usd":154.5},{"date":"2026-09-03","stream":"data","environment":"qat","cost_usd":191.5},{"date":"2026-09-03","stream":"web","environment":"prd","cost_usd":228.5},{"date":"2026-09-03","stream":"api","environment":"qat","cost_usd":265.5},{"date":"2026-09-04","stream":"platform","environment":"prd","cost_usd":166},{"date":"2026-09-04","stream":"data","environment":"qat","cost_usd":203},{"date":"2026-09-04","stream":"web","environment":"prd","cost_usd":240},{"date":"2026-09-04","stream":"api","environment":"qat","cost_usd":277},{"date":"2026-09-05","stream":"platform","environment":"prd","cost_usd":177.5},{"date":"2026-09-05","stream":"data","environment":"qat","cost_usd":214.5},{"date":"2026-09-05","stream":"web","environment":"prd","cost_usd":251.5},{"date":"2026-09-05","stream":"api","environment":"qat","cost_usd":288.5},{"date":"2026-09-06","stream":"platform","environment":"prd","cost_usd":189},{"date":"2026-09-06","stream":"data","environment":"qat","cost_usd":226},{"date":"2026-09-06","stream":"web","environment":"prd","cost_usd":263},{"date":"2026-09-06","stream":"api","environment":"qat","cost_usd":300},{"date":"2026-09-07","stream":"platform","environment":"prd","cost_usd":200.5},{"date":"2026-09-07","stream":"data","environment":"qat","cost_usd":237.5},{"date":"2026-09-07","stream":"web","environment":"prd","cost_usd":274.5},{"date":"2026-09-07","stream":"api","environment":"qat","cost_usd":311.5}]},"semantic_types":{"date":"Date","stream":"Category","environment":"Category","cost_usd":"Price"},"chart_spec":{"chartType":"Stacked Bar Chart","title":"Daily cost by work stream","subtitle":"synthetic rows, amortized USD per day","encodings":{"x":{"field":"date"},"y":{"field":"cost_usd"},"color":{"field":"stream"}}}}"#
+/// `flint-chart` 0.5.1's answer under Node for that input
+/// (`tests/parity/stacked-bar-chartjs.json`), reduced by `to_model`.
+priv const PARITY_MODEL: str = r#"{"kind":"bar","orientation":"vertical","stacked":true,"title":"","subtitle":"","labels":["2026-09-01","2026-09-02","2026-09-03","2026-09-04","2026-09-05","2026-09-06","2026-09-07"],"categoryAxisTitle":"date","valueAxisTitle":"cost_usd","series":[{"label":"platform","values":[131.5,143,154.5,166,177.5,189,200.5],"color":3580651},{"label":"data","values":[168.5,180,191.5,203,214.5,226,237.5],"color":16737156},{"label":"web","values":[205.5,217,228.5,240,251.5,263,274.5],"color":16764246},{"label":"api","values":[242.5,254,265.5,277,288.5,300,311.5],"color":4964544}],"xScale":"number","legend":true,"format":"plain"}"#
+
+priv fn stacked_bar_input() -> str {
+    r#"{
+        "data": { "values": [
+            { "date": "2026-10-01", "stream": "web", "cost": 120.5 },
+            { "date": "2026-10-01", "stream": "api", "cost": 40.25 },
+            { "date": "2026-10-02", "stream": "web", "cost": 131.0 },
+            { "date": "2026-10-02", "stream": "api", "cost": 38.5 }
+        ] },
+        "semantic_types": { "date": "Date", "stream": "Category", "cost": "Price" },
+        "chart_spec": {
+            "chartType": "Stacked Bar Chart",
+            "title": "Daily cost by work stream",
+            "encodings": {
+                "x": { "field": "date" },
+                "y": { "field": "cost" },
+                "color": { "field": "stream" }
+            }
+        }
+    }"#
+}
+
+/// The message `compile` fails with, or empty when it succeeds.
+priv fn refusal(input: str) -> str {
+    try {
+        let _ = compile(std.json.Value.parse(input)?)?
+        ""
+    } catch {
+        std.json.Bad { .. } => "not JSON",
+        error => "$error",
+    }
+}
+
+priv fn chart(chart_type: str, values: str, encodings: str) -> str {
+    """
+    {"data":{"values":$values},"chart_spec":{"chartType":"$chart_type","encodings":$encodings}}
+    """
+}
+
+priv const ROWS: str = r#"[{"a":"x","b":1}]"#
+priv const XY: str = r#"{"x":{"field":"a"},"y":{"field":"b"}}"#
+
+test "flint compiles a stacked bar chart into a chart model" {
+    assert COMPATIBLE_WITH.ends_with("@0.5.1")
+
+    let model = compile(std.json.Value.parse(stacked_bar_input())?)?
+
+    assert model.kind == .Bar
+    assert model.stacked
+    let labels: Vec<str> = ["2026-10-01", "2026-10-02"]
+    assert model.labels == labels
+    assert model.series.len() == 2
+    let values: Vec<Option<f64>> = [.Some(120.5), .Some(131.0)]
+    assert model.series[0].values == values
+}
+
+test "quickjs and node compile the same chart" {
+    let expected = std.json.decode<charts.ChartModel>(PARITY_MODEL)?
+
+    let compiled = compile(std.json.Value.parse(PARITY_INPUT)?)?
+
+    assert compiled == expected
+}
+
+test "a chart flint rejects reports what it said" {
+    let rejected = refusal(chart("Radar Chart", ROWS, XY))
+    assert std.text.ascii_lower_str(rejected).contains("unknown chart.js chart type")
+
+    let unparsable = refusal(r#""not json""#)
+    assert std.text.ascii_lower_str(unparsable).contains("json")
+}
+
+test "an unknown chart type lists the eight that Subspace draws" {
+    let message = refusal(chart("Histogram", ROWS, XY))
+    assert message.contains("Histogram")
+    assert message.contains("Bar Chart, Stacked Bar Chart, Grouped Bar Chart, Line Chart, Area Chart, Pie Chart, Doughnut Chart, Scatter Plot")
+}
+
+test "a missing field is named" {
+    assert refusal("{}").contains("data")
+    assert refusal(r#"{"data":{"values":[]}}"#).contains("chart_spec")
+    assert refusal(chart("Bar Chart", ROWS, r#"{"x":{"field":"a"}}"#)).contains("chart_spec.encodings.y")
+    assert refusal(chart("Bar Chart", ROWS, r#"{"x":{},"y":{"field":"b"}}"#)).contains("chart_spec.encodings.x.field")
+}
+
+test "a column that no row has is refused with the columns there are" {
+    let message = refusal(chart("Bar Chart", ROWS, r#"{"x":{"field":"nope"},"y":{"field":"b"}}"#))
+    assert message.contains("`nope`")
+    assert message.contains("a, b")
+}
+
+test "a list of fields that cannot be folded says why" {
+    let both = refusal(chart("Bar Chart", ROWS, r#"{"x":["a","b"],"y":["a","b"]}"#))
+    assert both.contains("only one channel")
+    let words = refusal(chart("Bar Chart", ROWS, r#"{"x":{"field":"a"},"y":["a","b"]}"#))
+    assert words.contains("`a`")
+}
+
+test "features that are not ported are refused" {
+    let facet = refusal(chart("Bar Chart", ROWS, r#"{"x":{"field":"a"},"y":{"field":"b"},"column":{"field":"a"}}"#))
+    assert facet.contains("not supported: facets")
+    let saved = refusal(r#"{"data":{"values":[]},"chart_spec":{"chartType":"Bar Chart","encodings":{},"chartProperties":{"arrange":"flip:x-y"}}}"#)
+    assert saved.contains("chartProperties.arrange")
+    let options = refusal(r#"{"data":{"values":[]},"options":{"minStep":2},"chart_spec":{"chartType":"Bar Chart","encodings":{}}}"#)
+    assert options.contains("options")
+}
+
+test "a chart past the limits says which limit it passed" {
+    let slices = std.text.join(["{\"a\":\"s$i\",\"b\":1}" for i in 0..51], ",")
+    let many_series = refusal(chart("Pie Chart", "[$slices]", r#"{"size":{"field":"b"},"color":{"field":"a"}}"#))
+    assert many_series.contains("51 series")
+    assert many_series.contains("at most 50")
+
+    let points = std.text.join(["{\"a\":$i,\"b\":1}" for i in 0..5001], ",")
+    let many_values = refusal(chart("Scatter Plot", "[$points]", XY))
+    assert many_values.contains("5001 values")
+    assert many_values.contains("at most 5000")
+}
+
+test "a member of the wrong type is refused rather than coerced" {
+    let property = refusal(chart("Bar Chart", ROWS, r#"{"x":{"field":"a","sortOrder":-1},"y":{"field":"b"}}"#))
+    assert property.contains("chart_spec.encodings.x.sortOrder must be text")
+    let semantic = refusal(r#"{"data":{"values":[]},"semantic_types":{"a":1},"chart_spec":{"chartType":"Bar Chart","encodings":{}}}"#)
+    assert semantic.contains("semantic_types.a")
+    let nested = refusal(chart("Bar Chart", r#"[{"a":[1],"b":1}]"#, XY))
+    assert nested.contains("data.values[0].a is not a scalar")
+}
+
+test "dates parse as JavaScript parses them" {
+    assert date_parse("2026-09-01") == .Some(1_788_220_800_000.0)
+    assert date_parse("Sep 1, 2026") == .Some(1_788_220_800_000.0)
+    assert date_parse("2026-09-01T02:00:00+02:00") == .Some(1_788_220_800_000.0)
+    assert date_parse("Marketing 1") == .Some(983_404_800_000.0)
+    assert date_parse("1 apple") == .None
+    assert date_parse("web") == .None
+}
+
+test "numbers read as JavaScript writes them" {
+    assert js_number(100.0) == "100"
+    assert js_number(-0.000001) == "-0.000001"
+    assert js_number(0.0000001) == "1e-7"
+    assert js_number(1e21) == "1e+21"
+    assert js_number(123456789012.5) == "123456789012.5"
+}

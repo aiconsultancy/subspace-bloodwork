@@ -181,9 +181,9 @@
       "package": "charts",
       "rust_lines": 1247,
       "rust_tests": 20,
-      "ported_tests": 15,
-      "status": "partial",
-      "note": "The Flint compiler and its five tests are not ported yet."
+      "ported_tests": 18,
+      "status": "ported",
+      "note": "flint-chart is a native compiler in place of QuickJS. services/charts/README.md gives the reason for the two dropped tests."
     },
     {
       "name": "subspace-contracts",
