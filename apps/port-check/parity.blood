@@ -135,8 +135,9 @@ priv fn add_row_problems(row: Row, package: Option<Package>, mut out: Vec<str>) 
     if row.package != .Some(found.manifest.name.clone()) {
         out.push("$name: ${found.folder} holds the package ${found.manifest.name}, not ${row.package ?? "a named one"}")
     }
-    if row.ported_tests > found.tests.len() {
-        out.push("$name: claims ${row.ported_tests} ported tests; ${found.folder} runs ${found.tests.len()}")
+    let running = found.tests().len()
+    if row.ported_tests > running {
+        out.push("$name: claims ${row.ported_tests} ported tests; ${found.folder} runs $running")
     }
 }
 
@@ -178,7 +179,7 @@ pub fn Parity.source_problems(parity: Parity, crates: [Crate], packages: [Packag
             problems.push("${row.name}: has ${found.tests.len()} Rust tests, not ${row.rust_tests}")
         }
         let .Some(package) = find_package(packages, row.target) else { continue }
-        let missing = unmatched_tests(found.tests, package.tests)
+        let missing = unmatched_tests(found.tests, package.tests())
         let matched = found.tests.len() - missing.len()
         if row.ported_tests != matched {
             problems.push("${row.name}: claims ${row.ported_tests} ported tests; $matched have a Blood test with the same name")

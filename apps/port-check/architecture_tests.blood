@@ -1,0 +1,151 @@
+namespace port_check
+
+priv fn member(name: str, is_test: bool) -> Dependency { Dependency { name: name.clone(), source: .Member, is_test } }
+
+/// A package in `folder` named after its last part.
+priv fn package_in(folder: str, deps: Vec<Dependency>) -> Package {
+    let parts = folder.split("/")
+    let name = parts[parts.len() - 1].clone()
+    Package { folder: folder.clone(), manifest: Manifest { name, deps: deps.clone() }, files: [] }
+}
+
+/// One package in each place, without dependencies.
+priv fn every_place() -> Vec<Package> {
+    [
+        package_in("services/core", []),
+        package_in("services/agent-tools", []),
+        package_in("clients/github", []),
+        package_in("clients/client-test-support", []),
+        package_in("board-kit/dashboard", []),
+        package_in("runtimes/agent", []),
+        package_in("host/shell", []),
+        package_in("spaces/irc", []),
+        package_in("spaces/irc/crates/irc-support", []),
+        package_in("spaces/notes", []),
+        package_in("apps/tool", []),
+    ]
+}
+
+/// The problems when the package in `folder` depends on `deps`.
+priv fn problems_of(folder: str, deps: Vec<Dependency>) -> Vec<str> {
+    let packages = every_place()
+    for package in mut packages { if package.folder == folder { package.manifest.deps = deps.clone() } }
+    architecture_problems(packages)
+}
+
+test "a layout without dependencies has no problem" {
+    assert architecture_problems(every_place()) == []
+}
+
+test "each layer reaches only the layers it may" {
+    let allowed: [(str, str); 7] = [
+        ("services/core", "core agent-tools"),
+        ("clients/github", "core agent-tools github"),
+        ("board-kit/dashboard", "core agent-tools dashboard"),
+        ("runtimes/agent", "core agent-tools github dashboard agent"),
+        ("host/shell", "core agent-tools github dashboard agent shell"),
+        ("spaces/irc", "core agent-tools github dashboard agent irc irc-support"),
+        ("apps/tool", "core agent-tools github dashboard agent shell irc irc-support notes"),
+    ]
+    for case in allowed {
+        let names = case.1.split(" ")
+        for target in every_place() {
+            let name = target.manifest.name
+            if name == TEST_SUPPORT || target.folder == case.0 { continue }
+            let kinds: [bool; 2] = [false, true]
+            for is_test in kinds {
+                let problems = problems_of(case.0, [member(name, is_test)])
+                if names.contains(name) { assert problems == [] } else {
+                    assert problems.len() == 1 && problems[0].ends_with("is forbidden")
+                }
+            }
+        }
+    }
+}
+
+test "a package a Space owns has the rights of that Space only" {
+    let support = "spaces/irc/crates/irc-support"
+    assert problems_of(support, [member("irc", false), member("agent", false)]) == []
+    assert problems_of(support, [member("notes", false)]) == ["$support -> notes: spaces -> spaces is forbidden"]
+}
+
+test "offline client fixtures are a test dependency only" {
+    assert problems_of("spaces/irc", [member(TEST_SUPPORT, true)]) == []
+    assert problems_of("spaces/irc", [member(TEST_SUPPORT, false)]) == [
+        "spaces/irc -> client-test-support: offline client fixtures are for test_deps only",
+    ]
+}
+
+test "headless services have no user interface in any dependency" {
+    let names: [str; 2] = ["ui", "ui.desktop"]
+    for name in names {
+        let dep = Dependency { name: name.clone(), source: .External, is_test: true }
+        assert problems_of("services/agent-tools", [dep.clone()]) == [
+            "services/agent-tools -> $name (test): this package must have no user interface",
+        ]
+        assert problems_of("board-kit/dashboard", [dep]) == []
+    }
+    let other = Dependency { name: "uint", source: .External, is_test: false }
+    assert problems_of("services/agent-tools", [other]) == []
+}
+
+test "a path dependency stays in the repository and follows the layers" {
+    let cases: [(str, str); 4] = [
+        ("../../../elsewhere/services/core", "a path dependency outside this repository is forbidden"),
+        ("/srv/core", ""),
+        ("../../host/shell", "services -> host is forbidden"),
+        ("../../docs/guide/x", "docs/guide/x is not a package folder"),
+    ]
+    for case in cases {
+        let dep = Dependency { name: "shared", source: .Path(case.0.clone()), is_test: false }
+        let problems = problems_of("services/core", [dep])
+        assert problems.len() == 1 && problems[0].contains(case.1)
+    }
+    let sibling = Dependency { name: "agent-tools", source: .Path("../agent-tools"), is_test: false }
+    assert problems_of("services/core", [sibling]) == []
+}
+
+test "a package in an unknown folder or away from its fixed folder is refused" {
+    let folders: [str; 5] = ["boards/irc", "spaces/irc/extra/nested", "services/core/inner", "docs", "host/app/x"]
+    for folder in folders { assert Place.of(folder) == .None }
+    assert architecture_problems([package_in("docs/guide", [])]) == [
+        "docs/guide: a package must be in <layer>/<name> or spaces/<space>/crates/<name>",
+    ]
+    assert architecture_problems([package_in("board-kit/agent", [])]) == [
+        "board-kit/agent: the package agent must be in runtimes/agent",
+    ]
+    assert problems_of("services/core", [member("gone", false)]) == ["services/core -> gone: no package here has that name"]
+}
+
+/// The problems of a board kit package whose one file, `name`, has `text`.
+priv fn source_problems_of(name: str, text: str, deps: Vec<Dependency>) -> Vec<str> {
+    let packages = every_place()
+    for package in mut packages {
+        if package.folder != "board-kit/dashboard" { continue }
+        package.manifest.deps = deps.clone()
+        package.files = [File { path: "board-kit/dashboard/$name", text: text.clone() }]
+    }
+    architecture_problems(packages)
+}
+
+test "a package declares each package its source uses" {
+    let text = "namespace dashboard\n\nfn f() { agent_tools.Tool.new() }\n"
+    assert source_problems_of("a.blood", text, []) == [
+        "board-kit/dashboard/a.blood:3: uses agent-tools, which is not in its deps",
+    ]
+    assert source_problems_of("a.blood", text, [member("agent-tools", false)]) == []
+    assert source_problems_of("a.blood", text, [member("agent-tools", true)]).len() == 1
+    assert source_problems_of("a_tests.blood", text, [member("agent-tools", true)]) == []
+    assert source_problems_of("a_tests.blood", text, []) == [
+        "board-kit/dashboard/a_tests.blood:3: uses agent-tools, which is not in its deps or test_deps",
+    ]
+}
+
+test "each file is in the namespace of its package" {
+    assert source_problems_of("a.blood", "namespace dashboard.panel\n", []) == []
+    assert source_problems_of("a.blood", "namespace dashboard\nfn f(p: Panel) { p.namespace(other) }\n", []) == []
+    assert source_problems_of("a.blood", "// a note\nnamespace core\n", []) == [
+        "board-kit/dashboard/a.blood:2: the namespace must be dashboard",
+    ]
+    assert source_problems_of("a.blood", "fn f() {}\n", []) == ["board-kit/dashboard/a.blood: the file has no namespace"]
+}

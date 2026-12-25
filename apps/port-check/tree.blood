@@ -1,8 +1,18 @@
 /// Finds the packages of this repository, and the crates of the Rust workspace it ports.
 namespace port_check
 
-/// The folders that hold ported packages. `apps/` holds this repository's own programs.
-pub const LAYERS: [str; 6] = ["services", "clients", "board-kit", "runtimes", "host", "spaces"]
+/// One `.blood` file.
+@derive(Eq, Show)
+pub struct File {
+    /// Its path, relative to the repository, with `/`.
+    pub path: str
+    pub text: str
+}
+
+/// Whether the file holds tests, by the names Blood gives test files.
+pub fn File.is_test(file: File) -> bool {
+    file.path.ends_with("_tests.blood") || file.path.ends_with("_spec.blood") || file.path.ends_with("/tests.blood")
+}
 
 /// One Blood package in this repository.
 @derive(Eq, Show)
@@ -10,11 +20,21 @@ pub struct Package {
     /// The folder, relative to the repository, with `/`.
     pub folder: str
     pub manifest: Manifest
-    /// The titles of the tests that run.
-    pub tests: Vec<str>
+    /// Its `.blood` files, without `package.blood`.
+    pub files: Vec<File>
 }
 
-/// The `.blood` or `.rs` text below a crate's or package's folder.
+/// The titles of the tests that run.
+pub fn Package.tests(package: Package) -> Vec<str> {
+    let titles: Vec<str> = []
+    for file in package.files { add_blood_tests(file.text, mut titles) }
+    titles
+}
+
+/// The first word of each of its namespaces: the package name with `_` for `-`.
+pub fn Package.namespace(package: Package) -> str { package.manifest.name.replace("-", "_") }
+
+/// One crate of the Rust workspace, or one vendored copy in it.
 @derive(Eq, Show)
 pub struct Crate {
     pub folder: str
@@ -46,42 +66,69 @@ priv fn names_in(folder: str, folders: bool) -> Vec<str> needs { std.sys.Fs } fa
     names
 }
 
-/// Adds each file below `folder` whose name ends in `suffix`. A folder that holds `boundary` is
-/// another package, `target` is Cargo's output, and `vendor` holds copies of other projects.
-priv fn add_files(folder: str, suffix: str, boundary: str, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+/// Folders of a Blood package's tools, which hold no source of this repository.
+const TOOL_FOLDERS: [str; 3] = ["node_modules", "dist", "target"]
+
+/// Folders of a crate that are not its source: Cargo's output, and copies of other projects.
+const FOREIGN_FOLDERS: [str; 2] = ["target", "vendor"]
+
+priv fn is_one_of(name: str, names: [str]) -> bool {
+    for other in names { if name == other { return true } }
+    false
+}
+
+/// Adds each file below `folder` whose name ends in `suffix`, except below a folder in `skipped`. A
+/// folder that holds `boundary` is another package.
+priv fn add_files(folder: str, suffix: str, boundary: str, skipped: [str], mut out: Vec<str>)
+    needs { std.sys.Fs }
+    fails { std.sys.IoError }
+{
     for name in names_in(folder, false)? {
         if name.ends_with(suffix) { out.push(std.path.join(folder, name)) }
     }
     for name in names_in(folder, true)? {
         let inner = std.path.join(folder, name)
-        if name != "target" && name != "vendor" && !std.sys.Fs.exists(std.path.join(inner, boundary))? {
-            add_files(inner, suffix, boundary, mut out)?
+        if !is_one_of(name, skipped) && !std.sys.Fs.exists(std.path.join(inner, boundary))? {
+            add_files(inner, suffix, boundary, skipped, mut out)?
         }
     }
 }
 
-/// The packages in the layer folders of the repository at `root`, one level deep.
-pub fn read_packages(root: str) -> Vec<Package> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, PackageError } {
-    let packages: Vec<Package> = []
-    for layer in LAYERS {
-        let parent = std.path.join(root, layer)
-        if !std.sys.Fs.exists(parent)? { continue }
-        for name in names_in(parent, true)? {
-            let folder = std.path.join(parent, name)
-            let path = std.path.join(folder, "package.blood")
-            if !std.sys.Fs.exists(path)? { continue }
-            let text = std.sys.Fs.read_text(path)?
-            let manifest = try { Manifest.parse(text)? } catch {
-                ManifestError { line, message } => fail PackageError { path, error: ManifestError { line, message } }
-            }
-            let files: Vec<str> = []
-            add_files(folder, ".blood", "package.blood", mut files)?
-            let tests: Vec<str> = []
-            for file in files { add_blood_tests(std.sys.Fs.read_text(file)?, mut tests) }
-            packages.push(Package { folder: "$layer/$name", manifest, tests })
-        }
+/// Adds `folder` and each folder below it that holds a `package.blood`.
+priv fn add_package_folders(root: str, folder: str, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let full = std.path.join(root, folder)
+    if std.sys.Fs.exists(std.path.join(full, "package.blood"))? { out.push(folder.clone()) }
+    for name in names_in(full, true)? {
+        if !is_one_of(name, TOOL_FOLDERS) { add_package_folders(root, "$folder/$name", mut out)? }
     }
+}
+
+/// Every package in the repository at `root`, at any depth.
+pub fn read_packages(root: str) -> Vec<Package> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, PackageError } {
+    let folders: Vec<str> = []
+    for name in names_in(root, true)? {
+        if !is_one_of(name, TOOL_FOLDERS) { add_package_folders(root, name, mut folders)? }
+    }
+    let packages: Vec<Package> = []
+    for folder in folders { packages.push(read_package(root, folder)?) }
     packages
+}
+
+priv fn read_package(root: str, folder: str) -> Package needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, PackageError } {
+    let full = std.path.join(root, folder)
+    let path = "$folder/package.blood"
+    let text = std.sys.Fs.read_text(std.path.join(root, path))?
+    let manifest = try { Manifest.parse(text)? } catch {
+        ManifestError { line, message } => fail PackageError { path, error: ManifestError { line, message } }
+    }
+    let paths: Vec<str> = []
+    add_files(full, ".blood", "package.blood", TOOL_FOLDERS, mut paths)?
+    let files: Vec<File> = []
+    for file in paths {
+        let own = "$folder/${file[full.len() + 1..]}"
+        if own != path { files.push(File { path: own, text: std.sys.Fs.read_text(file)? }) }
+    }
+    Package { folder: folder.clone(), manifest, files }
 }
 
 /// The Rust crate, or the vendored copy, in `folder` of the workspace at `root`. A copy that a crate
@@ -92,7 +139,7 @@ pub fn read_packages(root: str) -> Vec<Package> needs { std.sys.Fs } fails { std
 pub fn read_crate(root: str, folder: str) -> Crate needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     let files: Vec<str> = []
     let examples = std.path.join(std.path.join(root, folder), "examples/")
-    add_files(std.path.join(root, folder), ".rs", "Cargo.toml", mut files)?
+    add_files(std.path.join(root, folder), ".rs", "Cargo.toml", FOREIGN_FOLDERS, mut files)?
     let found = Crate { folder: folder.clone(), lines: 0, tests: [] }
     for file in files {
         let text = std.sys.Fs.read_text(file)?
