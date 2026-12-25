@@ -4,11 +4,12 @@ What this port shows about [suco](https://github.com/aiconsultancy/suco), and ho
 compares with skills, scripts, Alchemy and Swamp. The owner of this repository also owns
 suco, so this text looks for reasons not to use it first.
 
-[docs/suco.md](../suco.md) belongs to the suco work. It has the set-up, the four abilities
-of this port, and the full list of defects. This page does not repeat them.
+[docs/suco.md](../suco.md) belongs to the suco work. It has the set-up, the seven abilities
+of this port, their measured use, and the full list of defects. This page does not repeat them.
 
-**Versions.** The port used suco 1de2fb1 of 23 December 2026. The current release is 0.3.0
-of 25 December. The test below and each "now" on this page use 0.3.0.
+**Versions.** The port used suco 1de2fb1 of 23 December 2026, and from
+[#51](https://github.com/aiconsultancy/subspace-bloodwork/pull/51) on 6ba1b8b, which is after
+0.3.0. The test against skills and each "now" on this page use 0.3.0.
 
 ## Short answer
 
@@ -20,7 +21,10 @@ of 25 December. The test below and each "now" on this page use 0.3.0.
   script. When the work is three commands, prose costs less than suco.
 - **There is a small niche for suco**: checked functions that several agents, tools and
   repositories share, with a history of runs, on your own computer, with no account. This
-  port did not need that. One repository used four abilities.
+  port did not need that. One repository used the abilities.
+- **The best case so far is `land-pr`**, which merges a pull request only if all checks pass. Four
+  leads landed ten pull requests with it, and none of the runs failed. Nobody compared it with a
+  script.
 - Suco does not make an answer more true. The abilities said that `charts` was complete
   while eleven chart types were missing, because they compare names of tests only.
 
@@ -28,7 +32,7 @@ of 25 December. The test below and each "now" on this page use 0.3.0.
 
 | Claim | Verdict | Finding |
 | --- | --- | --- |
-| Input, output and errors have a Schema | Partly | A path such as `../x` is refused before code runs, and an unexpected form of Blood's output gave an error and not a wrong count. A misspelt field name is accepted without a message, also now in 0.3.0 |
+| Input, output and errors have a Schema | Partly | A path such as `../x` is refused before code runs, and an unexpected form of Blood's output gave an error and not a wrong count. A misspelt field name is accepted without a message, also in 0.3.0 and 6ba1b8b |
 | An ability can use other abilities | Held | `port-status` calls three others and has no code for processes |
 | Suco keeps the name, start and result of each run | Held | `inspect-runs` showed the last five runs with each step. It keeps no input or output unless the ability asks for it, now with `keepResults` |
 | Suco is a plugin for Claude Code, Codex and OpenCode | Partly | The plugin worked in OpenCode 2.6.7 in the test below. Claude Code and Codex are not tested |
@@ -64,6 +68,33 @@ What the leads reported:
 
 `port-check`, a program in this repository, gives the same parity numbers. That part of the
 work was done twice.
+
+### Measured use
+
+From the run history of suco, 25 December, 10:09 to 12:31, without the runs of the suco lead. The
+numbers are those of [docs/suco.md](../suco.md#measured-use), which says who made the calls.
+
+| Ability | Called by an agent | Called by another ability | What the number hides |
+| --- | --- | --- | --- |
+| `check-port-parity` | 60 | 14 | 14 of the 60 are one cross-check of `parity.json` |
+| `map-rust-crate` | 57 | 88 | 55 of the 57 are that cross-check. Almost nobody calls it alone |
+| `blood-gate` | 34 | 14 | Two leads ran `blood` by hand. The gate left out `port-check` then |
+| `port-status` | 14 | 0 | One script of one lead |
+| `trace-feature-use`, `compare-with-rust`, `land-pr` | 0 | 0 | They came after this time |
+
+So agents used two abilities by choice, for the list of missing tests and for the gate.
+
+**`land-pr` in real use.** It merges `main` into the branch, runs the gate, pushes, waits for CI on
+that commit, and merges. The run history shows 20 runs from 13:04 to 16:31, all successful: a dry run
+and a landing for each of [#51](https://github.com/aiconsultancy/subspace-bloodwork/pull/51) and
+[#53](https://github.com/aiconsultancy/subspace-bloodwork/pull/53) to
+[#61](https://github.com/aiconsultancy/subspace-bloodwork/pull/61). Before, one lead had a script of 60
+lines for this, and the others typed the steps. Two limits:
+
+- No landing met a conflict or a failed check, so these paths ran only in its tests.
+- It trusts a green check. [#59](https://github.com/aiconsultancy/subspace-bloodwork/pull/59) landed with
+  17 tests that passed in CI without checking anything, and
+  [#60](https://github.com/aiconsultancy/subspace-bloodwork/pull/60) corrected that.
 
 ## Is it better than a skill?
 
@@ -130,6 +161,28 @@ What the test does not show:
 - It has no task that crosses repositories, runs often, or keeps state. Suco should do
   better there.
 
+## Do agents find an ability by themselves?
+
+Mostly not, with the text that suco has now. The prompts of the test above say "look first for a skill
+or a tool", so that test does not answer this question. The suco lead asked it apart, and
+[docs/suco.md](../suco.md#do-agents-find-them) has the method and the texts.
+
+**The sample is small**: one small model, one answer for each request, and only the text of the
+skills and the request, without the tools. It shows a direction and not a rate.
+
+| | Description now | Proposed description |
+| --- | --- | --- |
+| Five tasks that an ability of this port does | 1 of 5 chose suco | 5 of 5 |
+| Three other tasks of several steps | 3 of 3 | 2 of 3 |
+| Two tasks where suco is wrong | 0 of 2 | 0 of 2 |
+
+With the present text, the model did not choose suco for a merge, a parity check or a comparison. The
+proposed text was written before the three other tasks were chosen, and it is not in suco yet.
+
+Two lines in `AGENTS.md` helped where the plugin is not installed: 12 of 13 plans looked for an
+ability with them, and 0 of 8 without. With the instructions of the plugin it was 5 of 5 with the
+lines and 4 of 5 without.
+
 ## The alternatives
 
 The question named Alchemy and Swamp. I am sure of both:
@@ -149,11 +202,11 @@ Nobody installed either for this page. Those columns come from public documents,
 | --- | --- | --- | --- | --- | --- | --- |
 | **Typed input, output and errors** | None | What the script checks | What the script checks | Yes, TypeScript and Effect | Input and output have Zod schemas. Unknown input is refused | Yes, Effect Schema for all three. Unknown input is accepted |
 | **Same result each time** | Not certain. The model wrote new scripts in each run. The answers were the same | Yes | Yes | Yes. A plan compares the program with the stored state | Yes. A workflow runs the same steps | Yes |
-| **How agents find it** | Its description is always in context | Its description is always in context | Only if a document names it | Documents and the skills in its repository. No list of tools | Instruction files, skills and a search command | A skill, and a tool for each ability |
+| **How agents find it** | Its description is always in context | Its description is always in context | Only if a document names it | Documents and the skills in its repository. No list of tools | Instruction files, skills and a search command | A skill, and a tool for each ability. In a small test, its text was chosen for 1 of 5 tasks |
 | **Composition** | In words | In the script | In the script | Typed resources and layers | Workflows with parallel jobs, joined by data | An ability calls others, with checked errors |
 | **Run history** | None | None | None, or that of CI | The state of the last deployment | Each run, with versioned data | Name, start and result. Input and output only if the ability asks |
 | **State** | None | Your own files | Your own files | A state store | A data store with versions and lifetimes | For each ability and project, in SQLite |
-| **Safety and trust** | The rules of the agent. It can ignore a prose rule | The rules of the agent | The rules of the agent | A plan to approve before a change | A list of trusted publishers, vaults and approval steps. Extensions run with your rights | Abilities run with your rights. Hints for read and write. Project abilities need trust, now in 0.3.0 |
+| **Safety and trust** | The rules of the agent. It can ignore a prose rule | The rules of the agent | The rules of the agent | A plan to approve before a change | A list of trusted publishers, vaults and approval steps. Extensions run with your rights | Abilities run with your rights. An ability can be marked as one that destroys, so that the agent asks first. Project abilities need trust, now in 0.3.0 |
 | **Set-up** | One file | One folder | None | A package and a cloud account | An installer and an account | Bun, the program and a plugin |
 | **Context cost** | About 9,611 tokens at the first step of the test. 293,735 for the parity task | About 9,609 at the first step. 34,840 for the task | The line that names it | Not measured | Not measured | About 9,885 at the first step. 149,583 for the task. All contracts have 31 KB |
 | **Works across agents** | Each agent that reads skills | Each agent that reads skills and has a shell | Each agent with a shell | Each agent that writes TypeScript | Claude Code, Codex, Cursor, OpenCode, Kiro and more | Claude Code, Codex, OpenCode, and others over MCP. Only OpenCode tested |
@@ -209,11 +262,12 @@ Move a script to suco when a second repository needs it, not before.
 ## What would change this
 
 1. **Refuse unknown fields.** It is the cheapest fix, and the promise of suco is a checked
-   input.
+   input. `land-pr` has no default for its mode only because of this defect.
 2. **Return less.** A summary first, and the full lists on request.
 3. **Say what the result does not prove.** `port-status` could say `names-match` in place of
    `complete`.
-4. **Show a wait.** A message on stderr while an ability waits for a lock.
+4. **Show a wait.** A message on stderr while an ability waits for a lock or for CI.
+5. **Change the description of the skill**, so that agents look for an ability for more tasks.
 
 Several gaps that `docs/suco.md` found in 1de2fb1 are closed in 0.3.0, by its README:
 abilities in the repository of a project, code shared between abilities, a helper to run
@@ -222,8 +276,7 @@ without a change. I did not test the other parts.
 
 ## Not known yet
 
-- Whether agents choose suco without a prompt that says to look for a tool. The suco lead
-  measures this for `docs/suco.md`.
-- How often agents used each ability. The same document will have the numbers.
-- Whether the plugin helps in a long session. The agent set-up is about to change, and that
-  is the time to measure it.
+- How often agents choose suco in real sessions with the plugin installed. The test above has one
+  answer for each request, and the port ran without the plugin.
+- Whether `land-pr` is better than a script or a merge queue. Nobody compared them.
+- Whether an ability pays off in a second repository. This is the case that suco is made for.

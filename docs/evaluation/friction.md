@@ -16,11 +16,14 @@ that a search of the 2,446 issue titles found none. Nobody opened an issue for t
 
 | What | Severity | Workaround and its cost | Seen in | Upstream |
 | --- | --- | --- | --- | --- |
-| No binding for the macOS Keychain, Windows Credential Manager or the Linux Secret Service | High | None. `Keychain.Unavailable` fails each operation, so a release build cannot keep a sign-in | [#19][19], [#38][38] | [#351][u351], open, for Windows in `ui.desktop` only |
+| No store for secrets that a package without `ui` can use. `ui.desktop` has one for the macOS Keychain, and none for Linux or Windows | High | For Linux, a package of its own with 336 lines of C over libsecret, and tests that need a keyring in CI. On macOS and Windows `Keychain.Unavailable` fails each operation, so a release build cannot keep a sign-in | [#19][19], [#59][59], [#60][60] | [#351][u351], open, for Windows in `ui.desktop` only |
+| `std` has no D-Bus client, no public AES-CBC and no modular power | Medium | Native code in place of Blood for the Linux keyring | [#59][59] | None found |
 | Cryptography and TLS are unaudited. TLS 1.3 only, no check of revocation | High | None. Each README that uses TLS has a warning | [#10][10], [#35][35] | [#1815][u1815] (OCSP) and [#177][u177] (TLS 1.2), open |
 | No way to limit a file to its owner on Windows | High for Windows | The functions fail closed. The state, config, settings, log and token files cannot be written there | [#12][12], [#26][26], [#36][36] | None found |
 | `http.Client` has no proxy support | Medium | None. On a network that needs a proxy, the GitHub client cannot connect | [#35][35], [#38][38] | None found |
-| `http.Client` connects over IPv4 only | Medium | None | [#10][10] | None found |
+| `http.Client` connects over IPv4 only, and `BoundServer.bind` takes only IPv4 | Medium | None for the client. The server opens its own listener for IPv6 | [#10][10], [#56][56] | None found |
+| The HTTP server closes the connection after each streamed answer | Medium | None. Each tool call opens a new connection | [#54][54] | None found |
+| The HTTP server queues 128 new connections by default, and closes one over its limit without an answer | Medium | A queue of 1,024 and a limit of 2,048. Silent clients can still fill it | [#61][61] | None found |
 | No wait for both pipes of a child process | Medium | Each idle agent task wakes 50 times a second to look for lines to write | [#49][49] | None found |
 | A DNS lookup has no deadline and cannot be cancelled | Medium | None. A slow resolver can pass the limit of 10 seconds of a web read | [#10][10] | [#490][u490], open |
 | FTS5 of `bsqlite` has no `bm25()`, `snippet()` or `OR`, and no index for prefixes | Medium | Tables, ranking and excerpts written in Blood | [#23][23] | [#4253][u4253] and [#2080][u2080], open, for `OR` and prefixes |
@@ -33,7 +36,11 @@ that a search of the 2,446 issue titles found none. Nobody opened an issue for t
 | What | Severity | Workaround and its cost | Seen in | Upstream |
 | --- | --- | --- | --- | --- |
 | `blood check` accepts a workspace package that `deps` does not list | Medium | `port-check architecture` finds it. About 160 lines of Blood check this and the layer rules | [#18][18] | [#3093][u3093], open |
-| A generic type that contains itself passes `check` and does not build | Medium | Another design for the type | [#17][17] | [#700][u700], open |
+| A generic type that contains itself passes `check` and does not build | Medium | Another design for the type | [#17][17] | [#700][u700], closed on 25 December after 0.0.23. Not tried again |
+| `check` accepts code that a later stage refuses with the ownership error `UseUninit` | Medium | Write the loop in another way. 15 tests were refused after `ok: check` | [#53][53], session log | Open issues with the same error: [#4408][u4408], [#3092][u3092]. Not proved to be the same cause |
+| Each package between a program and native code must allow it | Medium | Native code goes into a small package, so that `core` and all that use it stay without | [#59][59] | By design |
+| A test cannot replace a C function | Low | A scripted keyring in Python on a private bus | [#59][59] | None found |
+| Nothing warns about a costly copy | Medium | Measure. A copy of the whole message for each piece took a full core | [#58][58] | None found |
 | A test that uses only `MemFs` or another simulated service runs again each time | Medium | None. In `services/core`, 153 tests that name `MemFs` and no real service were never cached | [Measurements](blood.md#the-edit-loop) | [#2345][u2345], open |
 | No `include_str!`, no variable at compile time and no way to detect a debug build | Medium | Templates are string constants. Callers pass `debug_build` as a parameter | [#2][2], [#19][19], [#35][35] | None found |
 | No trait objects | Medium | An `enum`, or a `service` with a layer for each case. `docs/space-contract.md` and the README of `agent-tools` explain the two designs | [#17][17], [#40][40] | By design |
@@ -50,7 +57,9 @@ that a search of the 2,446 issue titles found none. Nobody opened an issue for t
 | What | Severity | Workaround and its cost | Seen in | Upstream |
 | --- | --- | --- | --- | --- |
 | `ui` does not build on Linux as a fetched package when the desktop headers are present | High for Linux | A Clang wrapper, a script and a page of set-up. Without `BLOOD_CC`, 78 of 886 tests were refused | [#1][1] | [#229][u229], open |
-| One paragraph has one text style. No selection of text outside a field | High for chat | None. It blocks 6 of the 210 source components, one of them the Markdown editor | [#24][24] | [#3273][u3273], open |
+| One paragraph has one text style. No selection of text outside a field | High for chat | None. In the chat, bold and italic are lost and links cannot be opened. `ui.tokens.layout_rich` places mixed text, but no part of `ui` draws it. It blocks 6 of the 210 source components, one of them the Markdown editor | [#24][24], [#55][55] | [#3273][u3273], open |
+| `ui` lays out and paints each node of a scroll container, also outside the window | High for long text | The chat draws only what is near the window. Without that, 400 KiB of text gave an input delay of 54 ms (p95) | [#55][55] | None found |
+| `ui.app` sends no keys to the multi-line editor | Medium | The message field of the chat has one line | [#55][55] | None found |
 | No right-click, dropped files, file dialogs or external textures on Linux | Medium | None. Each blocks one component | [#24][24] | [#171][u171] and [#420][u420], open. None found for right-click and dropped files |
 | No screen reader support on Linux | High for a public app | None | [#24][24] | [#173][u173], open |
 | No input method on Wayland | High for some languages | None | Report of the UI lead | [#174][u174], open |
@@ -63,8 +72,9 @@ that a search of the 2,446 issue titles found none. Nobody opened an issue for t
 - Blood gives no backward compatibility before 1.0. The repository was created on
   12 December 2026. It had five releases from 22 to 25 December, and 1,666 open issues of
   2,446 on 25 December.
-- This port stayed on 0.0.23, which came out one hour before the port began. So the cost of
-  an update is not known.
+- This port stayed on 0.0.23, which came out one hour before the port began. On 25 December at
+  16:42 it was still the newest release, with 309 commits after it. So the cost of an update is not
+  known. The [plan to measure it](update-plan.md) is ready.
 - Upstream takes no outside pull requests, so a fix waits for the maintainers.
 - One check of a pull request failed because GitHub answered 503 to the download of the
   installer ([#27][27]). It passed on the second try.
@@ -89,6 +99,14 @@ that a search of the 2,446 issue titles found none. Nobody opened an issue for t
 [42]: https://github.com/aiconsultancy/subspace-bloodwork/pull/42
 [45]: https://github.com/aiconsultancy/subspace-bloodwork/pull/45
 [49]: https://github.com/aiconsultancy/subspace-bloodwork/pull/49
+[53]: https://github.com/aiconsultancy/subspace-bloodwork/pull/53
+[54]: https://github.com/aiconsultancy/subspace-bloodwork/pull/54
+[55]: https://github.com/aiconsultancy/subspace-bloodwork/pull/55
+[56]: https://github.com/aiconsultancy/subspace-bloodwork/pull/56
+[58]: https://github.com/aiconsultancy/subspace-bloodwork/pull/58
+[59]: https://github.com/aiconsultancy/subspace-bloodwork/pull/59
+[60]: https://github.com/aiconsultancy/subspace-bloodwork/pull/60
+[61]: https://github.com/aiconsultancy/subspace-bloodwork/pull/61
 [u351]: https://github.com/anomalyco/blood/issues/351
 [u1815]: https://github.com/anomalyco/blood/issues/1815
 [u177]: https://github.com/anomalyco/blood/issues/177
@@ -114,3 +132,5 @@ that a search of the 2,446 issue titles found none. Nobody opened an issue for t
 [u174]: https://github.com/anomalyco/blood/issues/174
 [u2278]: https://github.com/anomalyco/blood/issues/2278
 [u3949]: https://github.com/anomalyco/blood/issues/3949
+[u3092]: https://github.com/anomalyco/blood/issues/3092
+[u4408]: https://github.com/anomalyco/blood/issues/4408
