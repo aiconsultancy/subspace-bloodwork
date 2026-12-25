@@ -1,0 +1,86 @@
+# Checks, tests and draws the workspace on Apple silicon. Started by hand only. See docs/macos.md.
+#
+#   gh workflow run macos.yml --ref BRANCH
+#
+# Each step runs even if an earlier one failed, so that one run shows every problem. The job fails
+# if any step failed.
+name: macos
+
+on:
+  workflow_dispatch:
+    inputs:
+      image:
+        description: The runner image
+        type: choice
+        options: [macos-15, macos-26]
+        default: macos-15
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-${{ github.ref }}-${{ inputs.image }}
+  cancel-in-progress: true
+
+jobs:
+  blood:
+    runs-on: ${{ inputs.image }}
+    timeout-minutes: 60
+    env:
+      BLOOD_VERSION: 0.0.23
+      # The commit of the v0.0.23 tag. The installer verifies the archive's SHA-256.
+      BLOOD_COMMIT: f3fc22cb0beab5bef698feaf274a7d472deb61af
+    defaults:
+      run:
+        # With pipefail, so that a failure before `tee` counts.
+        shell: bash
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Show the machine
+        run: |
+          mkdir -p target/macos
+          {
+            uname -m; sw_vers; sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize
+            xcode-select -p; clang --version; git --version
+            system_profiler SPDisplaysDataType
+          } 2>&1 | tee target/macos/machine.txt
+      - name: Install Blood
+        id: install
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/install.sh" \
+            "https://raw.githubusercontent.com/anomalyco/blood/$BLOOD_COMMIT/tools/install/install.sh"
+          sh "$RUNNER_TEMP/install.sh" --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
+          "$HOME/.blood/bin/blood" pkg fetch
+      - name: Check
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: time blood check --all-errors 2>&1 | tee target/macos/check.txt
+      - name: Test
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: time blood test --all-errors 2>&1 | tee target/macos/test.txt
+      - name: Build the demo
+        id: demo
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: |
+          time blood build demo.main -o target/demo 2>&1 | tee target/macos/build.txt
+          file target/demo
+      - name: Draw the scenes without a window
+        id: capture
+        if: ${{ !cancelled() && steps.demo.outcome == 'success' }}
+        run: time ./target/demo capture --out target/capture 2>&1 | tee target/macos/capture.txt
+      - name: Draw again and compare
+        if: ${{ !cancelled() && steps.capture.outcome == 'success' }}
+        run: |
+          ./target/demo capture --out target/again
+          diff -r target/capture target/again
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: ${{ inputs.image }}
+          path: |
+            target/macos/*.txt
+            target/capture/*.png
+          if-no-files-found: error
