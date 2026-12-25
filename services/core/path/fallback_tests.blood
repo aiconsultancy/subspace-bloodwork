@@ -1,0 +1,79 @@
+namespace core.path
+
+priv fn windows_variable(name: str) -> Option<str> {
+    match name {
+        "ProgramFiles" => .Some(r"C:\Fixture Programs"),
+        "ProgramData" => .Some(r"C:\FixtureData"),
+        "USERPROFILE" => .Some(r"C:\Users\fixture"),
+        "ProgramFiles(x86)" => .Some(""),
+        _ => .None,
+    }
+}
+
+priv fn no_variable(_name: str) -> Option<str> {
+    .None
+}
+
+test "the macos list puts system folders before the home folder" {
+    let expected: Vec<str> = [
+        "/opt/homebrew/bin",
+        "/opt/homebrew/sbin",
+        "/usr/local/bin",
+        "/usr/local/sbin",
+        "/opt/local/bin",
+        "/fixture/home/bin",
+        "/fixture/home/.local/bin",
+    ]
+    assert expand_all(MACOS_DIRECTORIES, .Some("/fixture/home"), { n => no_variable(n) }) == expected
+}
+
+test "the linux list skips home folders without a home" {
+    let with_home: Vec<str> = [
+        "/usr/local/bin",
+        "/snap/bin",
+        "/home/linuxbrew/.linuxbrew/bin",
+        "/fixture/home/.linuxbrew/bin",
+        "/fixture/home/bin",
+        "/fixture/home/.local/bin",
+    ]
+    assert expand_all(LINUX_DIRECTORIES, .Some("/fixture/home"), { n => no_variable(n) }) == with_home
+    let without: Vec<str> = ["/usr/local/bin", "/snap/bin", "/home/linuxbrew/.linuxbrew/bin"]
+    assert expand_all(LINUX_DIRECTORIES, .None, { n => no_variable(n) }) == without
+}
+
+test "the windows list reads variables and skips unset or empty ones" {
+    let expected: Vec<str> = [
+        r"C:\Fixture Programs\Microsoft SDKs\Azure\CLI2\wbin",
+        r"C:\FixtureData\chocolatey\bin",
+        r"C:\Users\fixture\scoop\shims",
+        r"C:\Users\fixture\.local\bin",
+    ]
+    assert expand_all(WINDOWS_DIRECTORIES, .None, { n => windows_variable(n) }) == expected
+    assert expand_all(WINDOWS_DIRECTORIES, .None, { n => no_variable(n) }).is_empty()
+}
+
+test "the debug fixture is a path list and empty means none" {
+    let first = "/tmp/fixture-a"
+    let second = "/tmp/fixture-b"
+    let both: Vec<str> = [first.clone(), second.clone()]
+    assert parse_fixture("$first:$second", .Linux) == both
+    assert parse_fixture("", .Linux).is_empty()
+    let only: Vec<str> = [first.clone()]
+    assert parse_fixture("$first:", .Linux) == only
+}
+
+test "only existing folders missing from path are appended once" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/d/present")?
+        std.sys.Fs.make_dir_all("/d/existing")?
+        let candidates: Vec<str> = ["/d/present/", "/d/absent", "/d/existing", "/d/existing"]
+        let expected: Vec<str> = ["/d/existing"]
+        assert missing_directories(["/d/present"], candidates, .Linux, { p => is_directory(p) }) == expected
+    }
+}
+
+test "windows folders compare without case or separator differences" {
+    assert missing_directories(["c:/tools/"], [r"C:\Tools"], .Windows, { _ => true }).is_empty()
+    let other: Vec<str> = [r"C:\Other"]
+    assert missing_directories(["c:/tools/"], [r"C:\Other"], .Windows, { _ => true }) == other
+}

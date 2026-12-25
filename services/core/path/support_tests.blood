@@ -1,0 +1,46 @@
+/// Shared test fixtures of `core.path`.
+namespace core.path
+
+/// Writes an executable fixture without this process ever holding a write
+/// handle to it. A test that spawns concurrently can inherit an open write
+/// handle until its child execs, and running the file meanwhile fails with
+/// `ETXTBSY`. The text goes to a separate source file and a short-lived `cp`
+/// child creates the executable.
+pub fn write_executable(path: str, text: str) needs { std.sys.Fs, std.sys.Process } {
+    let source = "$path.source"
+    let written: Result<(), std.sys.IoError> = try std.sys.write_text(source, text)
+    assert written.is_ok()
+    run_tool("cp", [source.clone(), path.clone()])
+    run_tool("chmod", ["700", path.clone()])
+}
+
+priv fn run_tool(program: str, args: [str]) needs { std.sys.Process } {
+    let command = std.sys.command(program)
+    for arg in args { command.args.push(arg.clone()) }
+    let ran: Result<std.sys.Output, std.sys.IoError> = try std.sys.Process.run_status(command)
+    assert ran is .Ok(output) && output.status is .Code(0)
+}
+
+/// The log records of a test, one line each.
+pub shareable service LogRecords {
+    fn lines() -> Vec<str>;
+}
+
+pub layer LogProbe: std.Log, LogRecords {
+    let state: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>(Vec.new())
+    fn enabled(_level: std.log.Level, _target: str) -> bool { true }
+    fn emit(level: std.log.Level, target: str, _ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        let line = "${level.as_str()} $target $msg"
+        for field in fields {
+            if field is .Str(key, value) { line.push(" ${key.to_owned()}=${value.to_owned()}") }
+        }
+        std.sync.Shared.with_mutex<Vec<str>, ()>(state) { mut lines => lines.push(line.clone()) }
+    }
+    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) {
+        let _ = open.into_parts()
+    }
+    fn lines() -> Vec<str> {
+        std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(state) { mut lines => lines.clone() }
+    }
+}

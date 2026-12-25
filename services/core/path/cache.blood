@@ -1,0 +1,187 @@
+/// The `PATH` that worked last time, and where each tool was found.
+///
+/// The file (`path-cache.json` beside the product's `state.json`) holds only a
+/// schema version, the save time, the source, the `PATH` folders and tool paths.
+/// It never holds network or proxy variables, other environment values or
+/// tokens. [[core.path.apply]] saves it when the `PATH` is known good: after a
+/// login-shell capture, or after a start from a terminal.
+///
+/// The GUI, the service and the CLI can write at the same time. Each write goes
+/// to a temporary file that is renamed over the old one, so the file stays
+/// valid; one process can overwrite a tool path another just saved. That lost
+/// update is accepted: the next successful lookup saves it again.
+namespace core.path
+
+/// The schema this build reads and writes. Another value is a foreign file.
+pub const CACHE_VERSION: str = "1"
+
+priv const OWNER_ONLY_MODE: u32 = 0o600
+
+/// Where a saved `PATH` came from.
+@derive(Eq, Show, std.Json)
+@std.Json(tag: "kind", rename_all: "snake_case")
+pub enum CacheSource {
+    LoginShell { shell: str }
+    Terminal
+    /// Windows: the machine and user `Path` registry values.
+    Registry
+}
+
+/// The cache file.
+@derive(Eq, Show)
+pub struct Cache {
+    pub version: str
+    pub saved_at: std.time.Timestamp
+    pub source: CacheSource
+    /// The `PATH` folders, in order.
+    pub path: Vec<str>
+    /// The last absolute path where each tool was found, as found: no symbolic
+    /// link is resolved.
+    pub tools: std.BTreeMap<str, str> = std.BTreeMap.new()
+}
+
+/// A saved `PATH` that [[core.path.apply]] used because the shell failed.
+@derive(Eq, Show)
+pub struct CachedPath {
+    pub saved_at: std.time.Timestamp
+    pub source: CacheSource
+    pub version: str
+    /// How many saved folders were appended.
+    pub added: u64
+}
+
+/// A saved tool path that a lookup tried after `PATH` had no such tool.
+@derive(Eq, Show)
+pub struct CachedTool {
+    pub path: str
+    /// When the cache file was saved; the tool was found then or later.
+    pub saved_at: std.time.Timestamp
+    /// Whether the file still exists and is executable, so it was used.
+    pub usable: bool
+}
+
+/// The JSON shape of [[core.path.Cache]].
+@derive(std.Json)
+priv struct CacheFile {
+    version: str
+    saved_at: str
+    source: CacheSource
+    path: Vec<str>
+    tools: std.json.Value = .Null
+}
+
+priv fn tool_paths(value: std.json.Value) -> Option<std.BTreeMap<str, str>> {
+    let tools = std.BTreeMap.new<str, str>()
+    match value {
+        .Null => (),
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let .Str(path) = values[i] else { return .None }
+                if is_absolute(path, std.os.target()) { tools.insert(keys[i].clone(), path.clone()) }
+            }
+        },
+        _ => return .None,
+    }
+    .Some(tools)
+}
+
+priv fn has_tools_key(text: str) -> bool {
+    let document = (try std.json.decode<std.json.Value>(text)).ok() ?? return false
+    (try document.get("tools")).is_ok()
+}
+
+/// The cache in `file`, or `None` when it is missing, unreadable, not JSON, of
+/// another schema or of the wrong shape. Such a file is replaced at the next
+/// good save. A relative tool path in the file is dropped: it depends on a
+/// working directory that is not known.
+pub fn read_cache(file: str) -> Option<Cache> needs { std.sys.Fs } {
+    let text = try {
+        std.sys.Fs.read_text(file)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    let wire = (try std.json.decode<CacheFile>(text)).ok()?
+    if wire.version != CACHE_VERSION { return .None }
+    // `tools` may be absent but not `null`.
+    if wire.tools is .Null && has_tools_key(text) { return .None }
+    let saved_at = (try std.time.parse_rfc3339(wire.saved_at)).ok()?
+    let tools = tool_paths(wire.tools)?
+    .Some(Cache {
+        version: wire.version.clone(),
+        saved_at,
+        source: wire.source.clone(),
+        path: wire.path.clone(),
+        tools,
+    })
+}
+
+priv fn encode_cache(cache: Cache) -> str {
+    let tools = std.json.object()
+    cache.tools.for_each { name, path => tools.push(name, .Str(path.clone())) }
+    std.json.encode_pretty(CacheFile {
+        version: cache.version.clone(),
+        saved_at: std.time.format_rfc3339(cache.saved_at),
+        source: cache.source.clone(),
+        path: cache.path.clone(),
+        tools: tools.finish(),
+    })
+}
+
+/// Write `cache` to `file` through a private temporary file in the same folder
+/// and a rename. On Windows it fails `Denied`: Blood cannot restrict the file to
+/// its owner there.
+pub fn write_cache(file: str, cache: Cache) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.os.target() is .Windows { fail std.sys.io(.Denied, file) }
+    let directory = std.path.parent(file) ?? "."
+    if !directory.is_empty() { std.sys.Fs.make_dir_all(directory)? }
+    let (salt, sequence) = std.sys.Fs.temp_seed(CACHE_FILE)
+    let temporary = "$file.$salt-$sequence-${std.sync.next_unique_id()}.tmp"
+    let fd: std.os.Fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temporary), .CreateNew, OWNER_ONLY_MODE)?
+    errdefer remove_quiet(temporary)
+    write_and_close(move fd, encode_cache(cache))?
+    std.sys.Fs.rename(temporary, file)?
+}
+
+priv fn write_and_close(move fd: std.os.Fd, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, text)?
+    std.sys.Fs.sync(fd, .Stable)?
+}
+
+priv fn remove_quiet(path: str) needs { std.sys.Fs } {
+    try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { .. } => return }
+}
+
+/// Re-read `file`, set the tool path and write it back. Fails `NotFound` when
+/// there is no path cache.
+pub fn remember_in(file: str, name: str, found: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let cache = read_cache(file) ?? fail std.sys.io(.NotFound, file)
+    cache.tools.insert(name.clone(), found.clone())
+    write_cache(file, cache)?
+}
+
+/// The saved path of `name` in `cache`, with whether `usable` accepts it.
+pub fn cached_tool_in(cache: Cache, name: str, usable: str -> bool) -> Option<CachedTool> {
+    let path = cache.tools.get_cloned(name)?
+    let ok = usable(path)
+    .Some(CachedTool { path, saved_at: cache.saved_at, usable: ok })
+}
+
+priv fn read_cached_tool(file: str, name: str) -> Option<CachedTool> needs { std.sys.Fs } {
+    let cache = read_cache(file)?
+    cached_tool_in(cache, name) { path => usable_cached(path, std.os.target()) }
+}
+
+/// The path of a usable saved tool; its use is logged.
+priv fn record_tool_use(name: str, tool: CachedTool) -> Option<str> needs { std.Log } {
+    if !tool.usable { return .None }
+    std.Log.log(.Info, "path", "cached tool path used", [.Str("tool", name), .Str("path", tool.path)])
+    .Some(tool.path.clone())
+}
+
+/// The usable saved path of `name` in `file`, without logging or writing.
+pub fn cached_tool_readonly_in(file: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    let tool = read_cached_tool(file, name)?
+    if tool.usable { .Some(tool.path.clone()) } else { .None }
+}

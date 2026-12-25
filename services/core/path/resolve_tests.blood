@@ -1,0 +1,228 @@
+namespace core.path
+
+priv fn fixture_directory(path: str) -> bool {
+    path.starts_with("/fixture/exists")
+}
+
+priv fn joined_path(entries: [str]) -> str {
+    join_paths(entries, .Linux) ?? "unjoinable"
+}
+
+priv fn inputs(current: [str], cache: Option<Cache>) -> Inputs {
+    Inputs {
+        current: joined_path(current),
+        cache: cache.clone(),
+        fallback: [
+            "/fixture/exists/homebrew/bin",
+            "/fixture/missing/homebrew/sbin",
+            "/fixture/exists/usr/local/bin",
+            "/fixture/exists/already/bin",
+        ],
+        os: .Linux,
+    }
+}
+
+priv fn zsh() -> str {
+    "/fixture/bin/zsh"
+}
+
+priv fn found_path(path: [str]) -> Result<Found, CaptureError> {
+    .Ok(Found {
+        path: joined_path(path),
+        source: .LoginShell(zsh()),
+        capture: .Captured { shell: zsh(), elapsed_ms: 3_449 },
+        network: [],
+    })
+}
+
+priv fn timed_out(_limit: std.time.Duration) -> Result<Found, CaptureError> {
+    .Err(CaptureError {
+        capture: .Timeout { shell: zsh(), limit_ms: 5_000 },
+        message: "login shell /fixture/bin/zsh: no PATH within 5 seconds",
+    })
+}
+
+priv fn saved_cache(path: [str]) -> Cache {
+    let cache = Cache {
+        version: "1",
+        saved_at: std.time.Timestamp { ns: 1_793_966_400_000_000_000 },
+        source: .LoginShell { shell: zsh() },
+        path: [p.clone() for p in path],
+    }
+    cache.tools.insert("az", "/fixture/old/bin/az")
+    cache
+}
+
+priv fn resolve_fixture(inputs: Inputs, capture: std.time.Duration -> Result<Found, CaptureError>) -> Resolved {
+    resolve_with(inputs, capture, { p => fixture_directory(p) })
+}
+
+test "fallback appends only existing missing directories in order" {
+    let resolved = resolve_fixture(inputs(["/usr/bin", "/fixture/exists/already/bin"], .None), { t => timed_out(t) })
+    assert resolved.path == joined_path([
+        "/usr/bin",
+        "/fixture/exists/already/bin",
+        "/fixture/exists/homebrew/bin",
+        "/fixture/exists/usr/local/bin",
+    ])
+    let appended: Vec<str> = ["/fixture/exists/homebrew/bin", "/fixture/exists/usr/local/bin"]
+    assert resolved.fallback == appended
+    assert resolved.added == 2
+    assert resolved.changed
+    assert resolved.capture_failed()
+    assert resolved.path_from() == "fallback"
+    assert resolved.source == .Inherited("login shell /fixture/bin/zsh: no PATH within 5 seconds")
+}
+
+test "a successful login path keeps its order and ignores the cache" {
+    let cache = saved_cache(["/fixture/exists/cached/bin"])
+    let resolved = resolve_fixture(inputs(["/usr/bin", "/bin"], .Some(cache)), { _ =>
+        found_path(["/login/second", "/login/first", "/fixture/exists/homebrew/bin"])
+    })
+    assert resolved.path == joined_path([
+        "/login/second",
+        "/login/first",
+        "/fixture/exists/homebrew/bin",
+        "/usr/bin",
+        "/bin",
+        "/fixture/exists/usr/local/bin",
+        "/fixture/exists/already/bin",
+    ])
+    assert resolved.added == 5
+    assert resolved.cached == .None
+    assert resolved.path_from() == "login_shell"
+}
+
+test "a registry capture keeps the inherited path first" {
+    let windows = inputs([], .None)
+    windows.current = "/usr/bin;/bin"
+    windows.os = .Windows
+    let resolved = resolve_fixture(windows, { _ =>
+        .Ok(Found {
+            path: "/registry/machine;/usr/bin;/registry/user",
+            source: .Registry,
+            capture: .Registry,
+            network: [],
+        })
+    })
+    assert resolved.path == std.text.join(
+        [
+            "/usr/bin",
+            "/bin",
+            "/registry/machine",
+            "/registry/user",
+            "/fixture/exists/homebrew/bin",
+            "/fixture/exists/usr/local/bin",
+            "/fixture/exists/already/bin",
+        ],
+        ";",
+    )
+    assert resolved.capture == .Registry
+    assert resolved.path_from() == "registry"
+}
+
+test "a failed shell adds existing saved folders before the fixed ones" {
+    let cache = saved_cache([
+        "/usr/bin",
+        "/fixture/exists/cached/bin",
+        "/fixture/missing/stale/bin",
+        "/fixture/exists/usr/local/bin",
+    ])
+    let resolved = resolve_fixture(inputs(["/usr/bin", "/bin"], .Some(cache.clone())), { t => timed_out(t) })
+    assert resolved.path == joined_path([
+        "/usr/bin",
+        "/bin",
+        "/fixture/exists/cached/bin",
+        "/fixture/exists/usr/local/bin",
+        "/fixture/exists/homebrew/bin",
+        "/fixture/exists/already/bin",
+    ])
+    let expected = CachedPath { saved_at: cache.saved_at, source: cache.source.clone(), version: "1", added: 2 }
+    assert resolved.cached == .Some(expected)
+    let appended: Vec<str> = ["/fixture/exists/homebrew/bin", "/fixture/exists/already/bin"]
+    assert resolved.fallback == appended
+    assert resolved.added == 4
+    assert resolved.path_from() == "cache"
+}
+
+test "the capture gets five seconds with a saved path and ten without" {
+    let cache = saved_cache([])
+    for present in [true, false] {
+        let expected = if present { CACHED_SHELL_TIMEOUT } else { SHELL_TIMEOUT }
+        let seen = std.time.millis(0)
+        let saved: Option<Cache> = if present { .Some(cache.clone()) } else { .None }
+        let _ = resolve_fixture(inputs(["/usr/bin"], saved), { timeout =>
+            seen = timeout
+            timed_out(timeout)
+        })
+        assert seen == expected
+    }
+}
+
+test "disabled or terminal resolution keeps the inherited path" {
+    let cache = saved_cache(["/fixture/exists/cached/bin"])
+    let cases: Vec<(Option<str>, bool, Capture, str)> = [
+        (.Some("SUBSPACE_GUI_LOGIN_PATH"), false, .Disabled, "SUBSPACE_GUI_LOGIN_PATH=0"),
+        (.Some("SUBSPACE_LOGIN_PATH"), false, .Disabled, "SUBSPACE_LOGIN_PATH=0"),
+        (.None, true, .Terminal, "started from a terminal"),
+    ]
+    for case in cases {
+        let skipped = inputs(["/usr/bin", "/bin"], .Some(cache.clone()))
+        skipped.disabled = case.0.clone()
+        skipped.terminal = case.1
+        let captured = false
+        let resolved = resolve_fixture(skipped, { t =>
+            captured = true
+            timed_out(t)
+        })
+        assert !captured
+        assert resolved.path == joined_path(["/usr/bin", "/bin"])
+        assert resolved.fallback.is_empty()
+        assert resolved.cached == .None
+        assert !resolved.changed
+        assert resolved.capture == case.2
+        assert resolved.source == .Inherited(case.3.clone())
+    }
+}
+
+test "either variable set to zero disables the capture" {
+    for set in ["SUBSPACE_GUI_LOGIN_PATH", "SUBSPACE_LOGIN_PATH"] {
+        assert disabled_by({ name => if name == set { .Some("0") } else { .None } }) == .Some(set.clone())
+    }
+    assert disabled_by({ _ => .Some("1") }) == .None
+    assert disabled_by({ _ => .None }) == .None
+}
+
+test "the environment patch sets the changed path and the missing variables" {
+    let resolved = resolve_fixture(inputs(["/usr/bin"], .None), { _ => found_path(["/login/bin"]) })
+    resolved.network = [("HTTPS_PROXY", "http://proxy.fixture.invalid:8080")]
+    let env = std.sys.EnvMap.apply(std.sys.EnvMap.empty(), resolved.env_patch()?)
+    assert env.get("PATH") == .Some(resolved.path.clone())
+    assert env.get("HTTPS_PROXY") == .Some("http://proxy.fixture.invalid:8080")
+}
+
+// The real disk and processes: a fake login shell runs.
+test "apply asks the login shell, saves the cache and returns a finder" {
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture, LogProbe } {
+            let directory = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move directory)
+            let root = directory.path()
+            let shell = "$root/fake-shell"
+            write_executable(shell, "#!/bin/sh\necho $START\necho PATH=$root\necho no_proxy=localhost\necho $END\n")
+            write_executable("$root/az", "#!/bin/sh\n")
+            std.sys.Env.Test.set("SHELL", shell)
+            std.sys.Env.Test.set("PATH", "/fixture/inherited")
+            let file = "$root/state/path-cache.json"
+            let applied = apply(Startup { cache_file: .Some(file.clone()), fallback_fixture: .Some("") })
+            assert applied.resolved.path == "$root:/fixture/inherited"
+            assert applied.resolved.path_from() == "login_shell"
+            assert applied.resolved.network.len() == 1
+            let saved = read_cache(file)
+            assert saved is .Some(cache) && cache.path.len() == 2 && cache.source == .LoginShell(shell.clone())
+            let finder = applied.finder.clone()
+            let found: Result<str, ToolError> = try finder.find_tool("az")
+            assert found == .Ok("$root/az")
+        }
+    }
+}

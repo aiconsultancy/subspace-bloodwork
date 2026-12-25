@@ -1,0 +1,52 @@
+namespace core.path
+
+priv fn joined_entries(entries: [str]) -> str {
+    join_paths(entries, .Linux) ?? "unjoinable"
+}
+
+test "login entries come first and duplicates drop" {
+    let shell = joined_entries(["/opt/homebrew/bin", "/usr/bin", "/bin"])
+    let current = joined_entries(["/usr/bin", "/bin", "/usr/sbin", "/sbin"])
+    let path = merge(shell, current, .Linux)
+    assert path == joined_entries(["/opt/homebrew/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"])
+    assert distinct(path, .Linux).len() - distinct(current, .Linux).len() == 1
+}
+
+test "reordering alone is a change" {
+    // Same entries, different precedence: nothing is added, but the login
+    // shell's order must still apply.
+    let current = joined_entries(["/usr/bin", "/opt/homebrew/bin"])
+    let path = merge(joined_entries(["/opt/homebrew/bin", "/usr/bin"]), current, .Linux)
+    assert distinct(path, .Linux).len() == distinct(current, .Linux).len()
+    assert path != current
+}
+
+test "inherited first keeps session order and appends" {
+    // The Windows order: a terminal's PATH leads, the registry appends.
+    let current = joined_entries(["/session/tools", "/usr/bin"])
+    let path = merge(current, joined_entries(["/usr/bin", "/new/tool"]), .Linux)
+    assert path == joined_entries(["/session/tools", "/usr/bin", "/new/tool"])
+}
+
+test "the login shell supplies only network variables this process lacks" {
+    let found: Vec<(str, str)> = [
+        ("HTTPS_PROXY", "http://proxy.fixture.invalid:8080"),
+        ("no_proxy", "localhost"),
+    ]
+    let missing = missing_variables(found) { name => name == "no_proxy" }
+    let names: Vec<str> = [variable.0.clone() for variable in missing]
+    let expected: Vec<str> = ["HTTPS_PROXY"]
+    assert names == expected
+}
+
+test "two spellings of one folder are one entry" {
+    let entries: Vec<str> = ["/usr/bin/", "rel", "./rel"]
+    assert distinct("/usr/bin/:/usr//bin:/usr/./bin::rel:./rel", .Linux) == entries
+}
+
+test "windows path values split on semicolons outside quotes" {
+    let entries: Vec<str> = [r"C:\a", r"C:\b;c", ""]
+    assert split_paths(r#"C:\a;"C:\b;c";"#, .Windows) == entries
+    assert join_paths(entries, .Windows) == .Some(r#"C:\a;"C:\b;c";"#)
+    assert join_paths(["/a:b"], .Linux) == .None
+}

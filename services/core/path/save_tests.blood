@@ -1,0 +1,106 @@
+namespace core.path
+
+priv fn save_time() -> std.time.Timestamp {
+    std.time.Timestamp { ns: 1_794_225_600_000_000_000 }
+}
+
+/// A captured `PATH` with a fallback folder and network variables that hold
+/// fake credentials, built at run time.
+priv fn captured_resolution() -> Resolved {
+    let user = "user"
+    let pw = "pw"
+    let fixture = "fixture0000"
+    Resolved {
+        path: "/fixture/login/bin:/usr/bin:/opt/homebrew/bin",
+        source: .LoginShell("/fixture/bin/zsh"),
+        capture: .Captured { shell: "/fixture/bin/zsh", elapsed_ms: 900 },
+        added: 2,
+        fallback: ["/opt/homebrew/bin"],
+        changed: true,
+        network: [
+            ("HTTPS_PROXY", "http://$user:$pw@proxy.fixture.invalid:8080"),
+            ("GITHUB_TOKEN", "ghp_$fixture"),
+        ],
+    }
+}
+
+priv fn previous_cache() -> Cache {
+    let cache = Cache {
+        version: "1",
+        saved_at: std.time.Timestamp { ns: 1_793_966_400_000_000_000 },
+        source: .Terminal,
+        path: ["/old/bin"],
+    }
+    cache.tools.insert("az", "/fixture/old/bin/az")
+    cache
+}
+
+test "a captured path is saved without fallback folders and keeps tools" {
+    let saved = cache_to_save(captured_resolution(), .Some(previous_cache()), save_time()) ?? previous_cache()
+    assert saved.source == .LoginShell("/fixture/bin/zsh")
+    let folders: Vec<str> = ["/fixture/login/bin", "/usr/bin"]
+    assert saved.path == folders
+    assert saved.tools == previous_cache().tools
+    assert saved.saved_at == save_time()
+    assert saved.version == "1"
+}
+
+test "a terminal start is saved with source terminal" {
+    let terminal = captured_resolution()
+    terminal.capture = .Terminal
+    terminal.fallback = []
+    let saved = cache_to_save(terminal, .None, save_time()) ?? previous_cache()
+    assert saved.source == .Terminal
+    assert saved.tools.is_empty()
+}
+
+test "a registry read is saved with source registry" {
+    let registry = captured_resolution()
+    registry.source = .Registry
+    registry.capture = .Registry
+    let saved = cache_to_save(registry, .Some(previous_cache()), save_time()) ?? previous_cache()
+    assert saved.source == .Registry
+    assert saved.tools == previous_cache().tools
+}
+
+test "disabled and failed captures are not saved" {
+    let captures: Vec<Capture> = [
+        .Disabled,
+        .Timeout { shell: "/fixture/bin/zsh", limit_ms: 10_000 },
+        .NoPath { shell: "/fixture/bin/zsh", elapsed_ms: 1 },
+        .StartFailed { shell: "/fixture/bin/zsh", error: "entity not found" },
+        .Other { reason: "fixture" },
+    ]
+    for capture in captures {
+        let resolved = captured_resolution()
+        resolved.capture = capture.clone()
+        assert cache_to_save(resolved, .Some(previous_cache()), save_time()) == .None
+    }
+}
+
+test "the saved file holds no environment name or value" {
+    provide { std.sys.MemFs } {
+        let file = "/dir/state/path-cache.json"
+        let resolved = captured_resolution()
+        let saved = cache_to_save(resolved, .None, save_time()) ?? previous_cache()
+        write_cache(file, saved)?
+        let text = std.sys.Fs.read_text(file)?
+        for variable in resolved.network {
+            assert !text.contains(variable.0)
+            assert !text.contains(variable.1)
+        }
+        assert !text.contains("proxy.fixture.invalid")
+        assert !text.contains("ghp_")
+        assert read_cache(file) == .Some(saved)
+    }
+}
+
+test "a failed save is logged at debug level and changes nothing else" {
+    provide { std.sys.MemFs, LogProbe } {
+        std.sys.write_text("/blocked", "a file, not a folder")?
+        let finder = Finder.new()
+        save(mut finder, .Some("/blocked/path-cache.json"), captured_resolution(), .None, save_time())
+        let lines = LogRecords.lines()
+        assert lines.len() == 1 && lines[0].contains("path cache not saved")
+    }
+}
