@@ -28,7 +28,6 @@ jobs:
       BLOOD_VERSION: 0.0.23
       # The commit of the v0.0.23 tag. The installer verifies the archive's SHA-256.
       BLOOD_COMMIT: f3fc22cb0beab5bef698feaf274a7d472deb61af
-      VK_DRIVER_FILES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -52,6 +51,7 @@ jobs:
           . "$RUNNER_TEMP/ui.env"
           echo "BLOOD_CC=$BLOOD_CC" >> "$GITHUB_ENV"
       - run: blood pkg fetch
+      - run: ls /usr/share/vulkan/icd.d && ldconfig -p | grep libvulkan
       - run: ./scripts/capture.sh
       - name: Draw again and compare
         run: |
