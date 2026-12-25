@@ -1,0 +1,29 @@
+namespace mcp_server
+
+/// The search tools of the app. A service of its own, because an app can run without an index, for example
+/// when its file does not open.
+pub shareable service SearchTools {
+    /// The tools for these boards.
+    fn specs(boards: [str]) -> Vec<agent_tools.ToolSpec>
+    /// Runs one of them. A result comes only from a board in `searchable`.
+    fn call(boards: [str], searchable: [str], name: str, invocation: agent_tools.Invocation) -> std.json.Value fails { agent_tools.Error }
+}
+
+/// An app without an index.
+pub layer SearchTools.None: SearchTools {
+    fn specs(_boards: [str]) -> Vec<agent_tools.ToolSpec> { [] }
+    fn call(_boards: [str], _searchable: [str], name: str, _invocation: agent_tools.Invocation) -> std.json.Value fails { agent_tools.Error } {
+        fail .UnknownTool { name: name.clone() }
+    }
+}
+
+pub layer SearchTools.Indexed: SearchTools needs { search.Index, search.ReferenceKinds, agent_tools.CallMonitor } {
+    fn specs(boards: [str]) -> Vec<agent_tools.ToolSpec> {
+        provide { agent_tools.Tools.None, agent_tools.Tools.Search(boards.to_vec(), []) } { agent_tools.Tools.specs() }
+    }
+    fn call(boards: [str], searchable: [str], name: str, invocation: agent_tools.Invocation) -> std.json.Value fails { agent_tools.Error } {
+        provide { agent_tools.Tools.None, agent_tools.Tools.Search(boards.to_vec(), searchable.to_vec()) } {
+            agent_tools.Tools.call(name, invocation)?
+        }
+    }
+}

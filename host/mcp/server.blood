@@ -1,0 +1,198 @@
+/// One MCP server over a catalog. Blood's `mcp` handles the protocol revisions, discovery and version
+/// errors; this maps tools, resources and results.
+namespace mcp_server
+
+/// What a client sees, such as `subspace`, `Subspace` and the version of the app.
+@derive(Eq)
+pub struct Identity {
+    pub name: str
+    pub title: str
+    pub version: str
+}
+
+/// The app's own name and version, not those of the Framework.
+pub fn Identity.of(app: product.Product, version: str) -> Identity {
+    Identity { name: app.binary_name.as_str().to_owned(), title: app.display_name.clone(), version: version.clone() }
+}
+
+priv struct Current {
+    catalog: ServedCatalog
+    /// Rises each time the catalog is replaced.
+    revision: u64 = 0
+}
+
+/// The catalog, which can be replaced while clients are connected, and who the calls come from.
+pub struct ToolServer {
+    priv current: std.sync.Shared<std.sync.Mutex<Current>>
+    priv identity: Identity
+    priv caller: agent_tools.Caller
+}
+
+/// A server whose calls have `caller`. An external client asks its own user before a write; for a chat,
+/// [[agent_tools.Approval]] asks on the card of that chat.
+pub fn ToolServer.new(move catalog: ServedCatalog, identity: Identity, caller: agent_tools.Caller) -> ToolServer {
+    let current = std.sync.Shared.new_mutex<Current>(Current { catalog })
+    ToolServer { current, identity: identity.clone(), caller }
+}
+
+pub fn ToolServer.share(server: ToolServer) -> ToolServer {
+    ToolServer { current: server.current.share(), identity: server.identity.clone(), caller: server.caller }
+}
+
+pub fn ToolServer.close(move server: ToolServer) {
+    let ToolServer { current, .. } = move server
+    std.sync.Shared.release_mutex(move current)
+}
+
+/// Serves `catalog` from the next request on. A call that runs already ends as it began.
+pub fn ToolServer.replace_catalog(server: ToolServer, move catalog: ServedCatalog) {
+    server.current.with_mutex { mut current =>
+        current.catalog = catalog
+        current.revision += 1
+    }
+}
+
+pub fn ToolServer.catalog(server: ToolServer) -> ServedCatalog { server.current.with_mutex { current => current.catalog.clone() } }
+
+priv fn catalog_revision(server: ToolServer) -> u64 { server.current.with_mutex { current => current.revision } }
+
+/// The protocol state for one client.
+priv fn new_session(server: ToolServer) -> mcp.Session fails { mcp.Error } {
+    let catalog = server.catalog()
+    let config = mcp.Session.Config {
+        server: mcp.Implementation {
+            name: server.identity.name.clone(),
+            version: server.identity.version.clone(),
+            title: .Some(server.identity.title.clone()),
+        },
+        instructions: .Some(catalog.instructions(server.identity.title)),
+        // Without a tool, only `.Notify` makes `mcp` answer `tools/list` with an empty list.
+        tool_changes: if catalog.tools.is_empty() { .Notify } else { .Fixed },
+    }
+    mcp.Session.new(move config, wire_catalog(catalog)?)?
+}
+
+/// Brings `session` up to date when the catalog was replaced after the revision `seen`.
+priv fn refresh_session(server: ToolServer, mut session: mcp.Session, mut seen: u64) {
+    let revision = catalog_revision(server)
+    if revision == seen { return }
+    seen = revision
+    if (try wire_catalog(server.catalog())) is .Ok(catalog) { session.set_catalog(catalog) }
+}
+
+priv fn wire_catalog(catalog: ServedCatalog) -> mcp.Catalog fails { mcp.Error } {
+    mcp.Catalog.new(mcp.Catalog.Spec {
+        tools: [mcp_tool(spec) for spec in catalog.tools.tools()],
+        resources: .Static { items: resource_list(catalog.tools.contains(agent_tools.HELP_TOOL)) },
+        resource_templates: resource_templates(catalog.tools.contains(agent_tools.SEARCH_TOOL), catalog.has_cache),
+    })?
+}
+
+priv fn mcp_tool(spec: agent_tools.ToolSpec) -> mcp.Tool {
+    let schema = mcp.Schema.from_value(spec.input_schema()) ?? mcp.Schema.empty_object()
+    let is_read = spec.access is .Read
+    mcp.Tool {
+        name: spec.name.clone(),
+        title: .Some(spec.title.clone()),
+        description: .Some(spec.description.clone()),
+        input_schema: schema,
+        annotations: .Some(mcp.Tool.Annotations {
+            title: .Some(spec.title.clone()),
+            read_only_hint: .Some(is_read),
+            destructive_hint: if is_read { .None } else { .Some(true) },
+            idempotent_hint: if is_read { .None } else { .Some(false) },
+            open_world_hint: .Some(true),
+        }),
+    }
+}
+
+/// What a request of a client runs.
+@derive(Eq)
+priv enum Work {
+    Tool { name: str, arguments: str }
+    Resource { uri: str }
+}
+
+@derive(Eq)
+priv struct Job {
+    request: mcp.CallId
+    call: agent_tools.CallId
+    work: Work
+}
+
+/// The answer to one request.
+pub enum Reply {
+    Tool { result: mcp.Tool.Result }
+    Contents { contents: Vec<mcp.Resource.Contents> }
+    Failed { error: jsonrpc.RpcError }
+}
+
+/// The work that `event` asks for, when it asks for any.
+priv fn job_of(event: mcp.Event) -> Option<Job> {
+    match event {
+        .CallTool { call } => .Some(Job {
+            request: call.id,
+            call: agent_tools.CallId.next(),
+            work: .Tool { name: call.name.clone(), arguments: call.arguments_raw.clone() },
+        }),
+        .ReadResource { request } => .Some(Job {
+            request: request.id,
+            call: agent_tools.CallId.next(),
+            work: .Resource { uri: request.uri.clone() },
+        }),
+        _ => .None,
+    }
+}
+
+priv fn run_job(server: ToolServer, job: Job) -> Reply needs { ToolHost } {
+    match job.work {
+        .Tool { name, arguments } => {
+            let input = std.json.Value.parse(arguments) ?? std.json.Value.Null
+            let invocation = agent_tools.Invocation { id: job.call, caller: server.caller, arguments: input }
+            .Tool { result: call_result(name, try server.catalog().call(name, invocation)) }
+        },
+        .Resource { uri } => read_resource(server, job.call, uri),
+    }
+}
+
+priv fn read_resource(server: ToolServer, call: agent_tools.CallId, uri: str) -> Reply needs { ToolHost } {
+    let .Some((name, arguments)) = resource_call(uri) else {
+        return .Failed { error: jsonrpc.RpcError.invalid_params("Unknown resource: $uri") }
+    }
+    let catalog = server.catalog()
+    if !catalog.tools.contains(name) {
+        return .Failed { error: jsonrpc.RpcError.invalid_params("Resource capability is unavailable: $name") }
+    }
+    match try catalog.call(name, agent_tools.Invocation { id: call, caller: server.caller, arguments }) {
+        .Ok(value) => .Contents { contents: [.Text { uri: uri.clone(), mime_type: .Some("text/plain"), text: value.encode() }] },
+        .Err(error) => .Failed { error: jsonrpc.RpcError.internal_error(error.message()) },
+    }
+}
+
+/// JSON text for every result, and `structuredContent` for an object. Only the help tool can give an image.
+priv fn call_result(name: str, outcome: Result<std.json.Value, agent_tools.Error>) -> mcp.Tool.Result {
+    match outcome {
+        .Ok(value) => {
+            if agent_tools.help_image_reply(name, value) is .Some(image) {
+                return mcp.Tool.Result {
+                    content: [
+                        .Text { text: "${image.board_id} help image ${image.image_id}: ${image.caption}" },
+                        .Image { data_base64: image.data, mime_type: image.media_type },
+                    ],
+                }
+            }
+            let structured: Option<mcp.JsonObject> = try mcp.JsonObject.from_value(value)
+            mcp.Tool.Result { content: [.Text { text: value.encode() }], structured }
+        },
+        .Err(error) => mcp.Tool.Result.error(error.message()),
+    }
+}
+
+priv fn answer(mut session: mcp.Session, request: mcp.CallId, move reply: Reply) {
+    // The session drops the answer to a request that the client cancelled.
+    let _ = match move reply {
+        .Tool { result } => session.reply_tool(request, result),
+        .Contents { contents } => session.reply_resource_contents(request, contents),
+        .Failed { error } => session.reply_error(request, error),
+    }
+}
