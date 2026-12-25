@@ -6,7 +6,7 @@ the namespace `core.text` here. The package has no user interface and sends no
 request by itself.
 
 Ported so far: `Secret`, `text`, `features`, `keyed_request`, `task_state`,
-`search`, `palette`.
+`search`, `palette`, `file_id`, `private_file`.
 
 ## Differences from Rust
 
@@ -53,3 +53,14 @@ Ported so far: `Secret`, `text`, `features`, `keyed_request`, `task_state`,
 - `command_score` and `natural_cmp` use the simple lower case of each character.
   The label `İzmir` matches the query `izmir` as a prefix; in Rust it matches as
   a subsequence only.
+
+### file_id and private_file
+
+- `file_id.of` returns `std.sys.FileId`. It fails when the file system reports no
+  identity.
+- `std.sys.Stat` has no owner. `is_owner_only` sets the mode that the file
+  already has, which only the owner may do. Root passes for every file.
+- On Windows the permission functions fail closed: Blood cannot set an access
+  control list.
+- `private_file.create` is an addition. It restricts a new file before the caller
+  writes to it.

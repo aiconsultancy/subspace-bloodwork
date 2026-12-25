@@ -1,0 +1,10 @@
+/// Which file an open descriptor names, so that a file that was replaced under
+/// the same path is noticed.
+namespace core.file_id
+
+/// The identity of the open file `fd`. Fails when the file system has none: two
+/// unknown identities must never look equal.
+pub fn of(fd: std.os.Fd) -> std.sys.FileId needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(id) = std.sys.Fs.stat_fd(fd)?.file_id() else { fail std.sys.io_of(std.os.ENOTSUP, "") }
+    id
+}
