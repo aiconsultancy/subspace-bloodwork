@@ -1,0 +1,200 @@
+namespace agent
+
+/// Waits until the panel saw `wanted`, for at most ten seconds.
+priv fn reaches(handle: Handle, mut seen: Vec<Event>, wanted: [Event] -> bool) -> bool {
+    for _ in 0..10_000 {
+        seen.append_move(handle.take_events())
+        if wanted(seen.view_of()) { return true }
+        nap()
+    }
+    false
+}
+
+priv fn has_ready(seen: [Event], count: u64) -> bool {
+    let found: u64 = 0
+    for event in seen { if event is .Chat { event: .Ready { .. }, .. } { found += 1 } }
+    found >= count
+}
+
+priv fn has_title(seen: [Event], wanted: str) -> bool {
+    seen.any { event => event is .Chat { event: .Title { title }, .. } && title == wanted }
+}
+
+priv fn card_of(seen: [Event]) -> Option<str> {
+    for event in seen { if event is .Chat { event: .Approval { request_id, .. }, .. } { return .Some(request_id.clone()) } }
+    .None
+}
+
+/// Lets the loop look at the test clock: the answer to `Refresh` shows that it did.
+priv fn poke(handle: Handle, mut seen: Vec<Event>) -> bool fails { SendError } {
+    let before = models_shown(seen.view_of())
+    handle.send(.Refresh)?
+    reaches(handle, mut seen, { all => models_shown(all) > before })
+}
+
+priv fn models_shown(seen: [Event]) -> u64 {
+    let count: u64 = 0
+    for event in seen { if event is .Models { .. } { count += 1 } }
+    count
+}
+
+priv fn message(text: str) -> Command { in_first(.Send { text: text.clone(), context: [], images: [] }) }
+
+/// Stops a turn that does not end, and has the next one in the agent that replaced it.
+priv fn stop_and_go_on(handle: Handle, mut seen: Vec<Event>) needs { FakeAgents, std.sys.Clock.TestControl } fails { SendError } {
+    assert reaches(handle, mut seen, { all => has_ready(all, 1) })
+    let first = FakeAgents.first()
+    handle.send(message("Wait"))?
+    assert reaches(handle, mut seen, { all => !tool_status(shown_rows(all).view_of()).is_empty() })
+    handle.send(in_first(.Abort))?
+    assert poke(handle, mut seen)?
+    assert requests("session/cancel").len() == 1
+
+    std.sys.Clock.Test.advance(std.time.Duration { ns: CANCEL_GRACE_NS.to_i64() - 1 })
+    assert poke(handle, mut seen)?
+    assert turns_done(seen.view_of()) == 0
+    std.sys.Clock.Test.advance(std.time.Duration { ns: 1 })
+    assert poke(handle, mut seen)?
+    assert reaches(handle, mut seen, { all => turns_done(all) == 1 && has_ready(all, 2) })
+    let replacement = FakeAgents.latest()
+    assert replacement != first
+
+    handle.send(message("Write my notes"))?
+    assert reaches(handle, mut seen, { all => card_of(all) is .Some(_) })
+    FakeAgents.inject(first, r#"{"id":3,"result":{"stopReason":"end_turn"}}"#)
+    FakeAgents.inject(replacement, r#"{"method":"session/update","params":{"update":{"sessionUpdate":"session_info_update","title":"fenced barrier"}}}"#)
+    assert reaches(handle, mut seen, { all => has_title(all, "fenced barrier") })
+    assert turns_done(seen.view_of()) == 1
+    handle.send(.Approve { request_id: card_of(seen.view_of()) ?? "", allow: true })?
+    assert reaches(handle, mut seen, { all => turns_done(all) == 2 })
+    handle.send(.Shutdown)?
+}
+
+test "the running listener expires stop replaces the agent and fences a late response" {
+    provide { FakeHost, agent_tools.ChatToolServer.None, std.sys.Poll.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        FakeAgents.script(FakeScript { on_cancel: .Ignore })
+        let (handle, link) = connect(.Acp)
+        defer handle.close()
+        defer link.close()
+        let seen: Vec<Event> = []
+        scope {
+            let running = fork {
+                let engine = fake_engine()
+                listen(mut engine, link, ChatPreferences {})
+            }
+            let driven = try stop_and_go_on(handle, mut seen)
+            assert driven is .Ok(_)
+            assert running.join_ok() is .None
+        }
+    }
+}
+
+test "a runtime that ends by itself reports its result" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Process.Test, std.Log.Null, product.Naming.Live(.Stable),
+        FakeAgents.Memory, FakeProcesses, ChatApprovals.Live, agent_tools.ChatToolServer.None, std.sys.Poll.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        std.sys.Env.Test.set("HOME", "/home/me")
+        std.sys.Env.Test.set("PATH", "/none")
+        let (handle, link) = connect(.Acp)
+        defer handle.close()
+        let config = core.config.Config.new()
+        config.chat.acp.command = .Some("/none/missing-agent")
+        defer link.close()
+        run(link, AcpSetup { config, version: "1.2.3" }, core.path.Finder.new())
+        assert handle.is_stopped()
+        let error = (try handle.send(.Refresh)).err()
+        assert error is .Some(e) && "$e".contains("OpenCode was not found.")
+        // Nothing was started.
+        assert FakeAgents.first() == 0
+    }
+}
+
+/// Writes a program without a write handle in this process. A child that another test starts at the same
+/// time can hold such a handle, and then the program does not run (`ETXTBSY`).
+priv fn write_program(path: str, text: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    std.sys.write_text("$path.source", text)?
+    let copy = std.sys.command("cp")
+    copy.args = ["$path.source", path.clone()]
+    std.sys.Process.run(copy)?
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, 0o700)?
+}
+
+@target(os: "linux")
+test "written fixture runs as a private executable" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("fixture")?
+        write_program(path, "#!/bin/sh\nprintf ready\n")?
+        assert std.sys.Fs.lstat(path)?.mode & 0o777 == 0o700
+        assert std.sys.Process.run(std.sys.command(path))?.stdout == "ready"
+    }
+}
+
+/// A small ACP agent. It answers with what it can see of its environment, and leaves a file when its
+/// input closes.
+priv const SHELL_AGENT: str = r#"#!/bin/sh
+read -r line
+echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{}}}'
+read -r line
+echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"live-1"}}'
+read -r line
+echo "note for the log" >&2
+text="arg=$1 token=${GH_TOKEN-unset} extra=$EXTRA key=$FIXTURE_KEY dir=${PWD##*/}"
+echo '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"'"$text"'"}}}}'
+echo '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
+while read -r line; do :; done
+echo ended > "$HOME/ended"
+"#
+
+@target(os: "linux")
+test "an agent process answers and ends with the last handle" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let program = dir.join("shell-agent")?
+        write_program(program, SHELL_AGENT)?
+        provide { std.sys.Env.Test, std.Log.Null, product.Naming.Live(.Stable), AgentProcesses.Live, ChatApprovals.Live, agent_tools.ChatToolServer.None } {
+            std.sys.Env.Test.set("HOME", dir.path())
+            std.sys.Env.Test.set("PATH", "/usr/bin:/bin")
+            std.sys.Env.Test.set("GH_TOKEN", "test-only-token")
+            let (handle, link) = connect(.Acp)
+            let config = core.config.Config.new()
+            config.chat.acp.agent = .Custom
+            config.chat.acp.command = .Some(program)
+            config.chat.acp.args = .Some(["a b; exit"])
+            config.chat.acp.env.insert("EXTRA", "set")
+            config.chat.acp.env.insert("FIXTURE_KEY", "opaque-fixture-value")
+            let setup = AcpSetup { config, version: "1.2.3" }
+            let seen: Vec<Event> = []
+            scope {
+                let running = fork { run(link, setup, core.path.Finder.new()) }
+                assert reaches(handle, mut seen, { all => has_ready(all, 1) })
+                assert (try handle.send(message("Hello"))) is .Ok(_)
+                assert reaches(handle, mut seen, { all => turns_done(all) == 1 })
+                handle.close()
+                running.join_ok()
+            }
+            link.close()
+            assert chat_errors(seen.view_of()).is_empty()
+            let rows = shown_rows(seen.view_of())
+            assert rows[1] == Entry.Assistant { text: "arg=a b; exit token=unset extra=set key=[redacted] dir=acp-workspace" }
+        }
+        assert std.sys.Fs.read_text(dir.join("ended")?)? == "ended\n"
+    }
+}
+
+test "credentials of the config and the environment are known before the agent starts" {
+    let config = core.config.Config.new()
+    config.github.token = .Some(core.Secret.new("from-the-file"))
+    config.chat.acp.env.insert("MODEL_KEY", "configured-key")
+    config.chat.acp.env.insert("my_password", "configured-password")
+    config.chat.acp.env.insert("LANG", "C")
+    let inherited: Vec<(str, str)> = [("GH_TOKEN", "inherited-token"), ("OPENAI_API_KEY", "provider-key"), ("HOME", "/home/me")]
+    let found: Vec<str> = [secret.expose().to_owned() for secret in known_secrets(config, inherited.view_of())]
+    assert found == ["from-the-file", "inherited-token", "provider-key", "configured-key", "configured-password"]
+}

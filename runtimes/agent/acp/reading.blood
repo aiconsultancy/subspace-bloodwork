@@ -1,0 +1,50 @@
+/// Readers for records that an agent writes. A field that is missing or has another type is absent, so an
+/// agent with extensions does not end a turn.
+namespace agent
+
+/// The value at `path`, copied.
+priv fn at_path(value: std.json.Value, path: [str]) -> Option<std.json.Value> {
+    if path.len() == 1 {
+        return match value.get_view(path[0]) { .Some(found) => .Some(found.to_owned()), .None => .None }
+    }
+    match value.get_view(path[0]) {
+        .Some(next) => at_path(next, path[1..]),
+        .None => .None,
+    }
+}
+
+priv fn text_at(value: std.json.Value, path: [str]) -> Option<str> {
+    let .Some(found) = at_path(value, path) else { return .None }
+    found.as_str()
+}
+
+/// As [[text_at]], without text that is only white space.
+priv fn filled_text_at(value: std.json.Value, path: [str]) -> Option<str> {
+    let .Some(text) = text_at(value, path) else { return .None }
+    if core.text.trim(text).is_empty() { .None } else { .Some(text) }
+}
+
+priv fn number_at(value: std.json.Value, path: [str]) -> Option<u64> {
+    let .Some(found) = at_path(value, path) else { return .None }
+    found.as_u64()
+}
+
+priv fn flag_at(value: std.json.Value, path: [str]) -> bool {
+    let .Some(found) = at_path(value, path) else { return false }
+    found.as_bool() ?? false
+}
+
+/// The items of the list at `path`; none when it is not a list.
+priv fn items_at(value: std.json.Value, path: [str]) -> Vec<std.json.Value> {
+    let .Some(found) = at_path(value, path) else { return [] }
+    let .List { items } = found else { return [] }
+    let out: Vec<std.json.Value> = []
+    for i in 0..items.len() { out.push(items.get(i).clone()) }
+    out
+}
+
+priv fn object(members: [(str, std.json.Value)]) -> std.json.Value { agent_tools.schema.object_of(members) }
+
+priv fn string(value: str) -> std.json.Value { .Str { value: value.clone() } }
+
+priv fn list(move items: Vec<std.json.Value>) -> std.json.Value { std.json.Value.List { items: items.items } }

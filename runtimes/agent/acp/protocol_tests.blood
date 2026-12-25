@@ -1,0 +1,236 @@
+namespace agent
+
+priv fn chunk(kind: str, text: str) -> std.json.Value {
+    object([("sessionUpdate", string(kind)), ("content", text_block(text))])
+}
+
+/// `chunk` as a part of the message `id`.
+priv fn chunk_of(kind: str, text: str, id: str) -> std.json.Value {
+    object([("sessionUpdate", string(kind)), ("content", text_block(text)), ("messageId", string(id))])
+}
+
+test "messages are classified by their json rpc shape" {
+    let response = classify(fake_json(r#"{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}"#))
+    assert response is .Response { id: 3, result: .Ok(result) } && text_at(result, ["stopReason"]) == .Some("end_turn")
+    let failure = classify(fake_json(r#"{"jsonrpc":"2.0","id":4,"error":{"code":-32000,"message":"Authentication required"}}"#))
+    assert failure is .Response { result: .Err(error), .. } && error.needs_sign_in() && error.message == "Authentication required"
+    let request = classify(fake_json(r#"{"jsonrpc":"2.0","id":"p-1","method":"session/request_permission","params":{}}"#))
+    assert request is .Request { method, .. } && method == "session/request_permission"
+    let update = classify(fake_json(r#"{"jsonrpc":"2.0","method":"session/update","params":{}}"#))
+    assert update is .Notification { method, .. } && method == "session/update"
+    assert classify(fake_json(r#"{"id":"text"}"#)) is .Invalid
+    assert classify(fake_json("[1]")) is .Invalid
+}
+
+test "initialize answers report protocol and capabilities" {
+    let found = read_capabilities(fake_json(
+        r#"{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":true}},"authMethods":[{"id":"login","name":"Log in","description":"Run `agent login`"}]}"#,
+    ))?
+    assert found.load_session
+    assert found.images
+    assert found.sign_in == .Some("Run `agent login`")
+    assert found.auth_method == .Some("login")
+    assert !found.system_prompt
+    let prompting = fake_json(r#"{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"systemPrompt":{}}}}"#)
+    assert read_capabilities(prompting)?.system_prompt
+    let error = (try read_capabilities(fake_json(r#"{"protocolVersion":2}"#))).err()
+    assert error is .Some(e) && e.message("Agent").contains("version 2")
+}
+
+test "approval answers pick one time options first" {
+    let options = fake_json(
+        r#"[{"optionId":"always","kind":"allow_always"},{"optionId":"once","kind":"allow_once"},{"optionId":"never","kind":"reject_always"}]"#,
+    )
+    assert permission_option(options, true) == .Some("once")
+    assert permission_option(options, false) == .Some("never")
+    assert permission_option(fake_json("[]"), true) is .None
+    assert permission_outcome(.Some("once")).encode() == r#"{"outcome":{"outcome":"selected","optionId":"once"}}"#
+    assert permission_outcome(.None).encode() == r#"{"outcome":{"outcome":"cancelled"}}"#
+    let params = fake_json(r#"{"toolCall":{"title":"Run tests","rawInput":{"command":"make test"}}}"#)
+    assert permission_summary("OpenCode", params) == "OpenCode asks to Run tests (command=make test)"
+}
+
+test "model choices come from select config options and their groups" {
+    let models = read_model_options(fake_json(
+        r#"[{"id":"mode","category":"mode","type":"select","currentValue":"ask","options":[]},{"id":"model","category":"model","type":"select","currentValue":"b","options":[{"group":"fast","name":"Fast","options":[{"value":"a","name":"Model A"}]},{"group":"deep","name":"Deep","options":[{"value":"b","name":"Model B"}]}]},{"id":"effort","category":"thought_level","type":"select","currentValue":"low","options":[{"value":"low","name":"Low"},{"value":"high","name":"High"}]}]"#,
+    ))
+    assert models.model_option == .Some("model")
+    assert models.current == .Some("b")
+    let ids: Vec<str> = [choice.id.clone() for choice in models.choices]
+    assert ids == ["a", "b"]
+    assert models.choices[0].label == "Model A"
+    assert models.choices[0].efforts == ["low", "high"]
+    assert models.effort_option == .Some("effort")
+    assert read_model_options(.Null).choices.is_empty()
+}
+
+test "commands usage and stop reasons are read" {
+    let found = read_commands(fake_json(r#"{"availableCommands":[{"name":"review","description":"Review changes"},{"description":"no name"}]}"#))
+    assert found == [SlashCommand { name: "review", description: "Review changes" }]
+    let result = fake_json(r#"{"stopReason":"max_tokens","usage":{"inputTokens":4,"outputTokens":9}}"#)
+    assert read_usage(result) == Usage { input_tokens: .Some(4), output_tokens: .Some(9) }
+    assert stop_problem(result) is .Some(_)
+    assert stop_problem(fake_json(r#"{"stopReason":"end_turn"}"#)) is .None
+    assert stop_problem(fake_json(r#"{"stopReason":"cancelled"}"#)) is .None
+}
+
+test "streamed text is confirmed before the tool call that follows it" {
+    let transcript = Transcript {}
+    let outputs = transcript.user("Find the risks")
+    outputs.append_move(transcript.apply(chunk("agent_thought_chunk", "Looking. "), false))
+    outputs.append_move(transcript.apply(chunk("agent_message_chunk", "Checking "), false))
+    outputs.append_move(transcript.apply(chunk("agent_message_chunk", "now."), false))
+    assert outputs.contains(Output.Delta { kind: .Assistant, text: "now." })
+    outputs.append_move(transcript.apply(fake_json(
+        r#"{"sessionUpdate":"tool_call","toolCallId":"c1","title":"github_read","status":"pending","rawInput":{"action":"scope"}}"#,
+    ), false))
+    outputs.append_move(transcript.apply(fake_json(
+        r#"{"sessionUpdate":"tool_call_update","toolCallId":"c1","status":"completed","content":[{"type":"content","content":{"type":"text","text":"2 repos"}},{"type":"diff","path":"/tmp/a.txt","newText":"x"}]}"#,
+    ), false))
+    outputs.append_move(transcript.finish(false))
+    let rows: Vec<TranscriptEntry> = []
+    fold_rows(mut rows, outputs.view_of())
+    let kinds: Vec<EntryKind> = [row.entry.kind() for row in rows]
+    assert kinds == [.User, .Thinking, .Assistant, .Tool]
+    assert rows[2].entry == Entry.Assistant { text: "Checking now." }
+    assert rows[3].entry == Entry.Tool {
+        call: ToolCall { call_id: "c1", title: "github_read", detail: "scope", status: .Done, result: "2 repos\nEdited /tmp/a.txt" },
+    }
+}
+
+test "a new message id starts a new row and replays keep user messages" {
+    let transcript = Transcript {}
+    let outputs = transcript.apply(chunk("user_message_chunk", "Earlier"), true)
+    outputs.append_move(transcript.apply(chunk_of("agent_message_chunk", "One", "m1"), true))
+    outputs.append_move(transcript.apply(chunk_of("agent_message_chunk", "Two", "m2"), true))
+    outputs.append_move(transcript.finish(false))
+    let rows: Vec<TranscriptEntry> = []
+    fold_rows(mut rows, outputs.view_of())
+    assert rows.len() == 3
+    assert rows[0].entry == Entry.User { text: "Earlier" }
+    // A live turn shows Subspace's own copy of the message.
+    assert transcript.apply(chunk("user_message_chunk", "echo"), false).is_empty()
+}
+
+test "a replayed first prompt hides subspace context" {
+    let block = text_at(context_block("Boards"), ["text"]) ?? ""
+    let transcript = Transcript {}
+    let outputs = transcript.apply(chunk("user_message_chunk", block), true)
+    // A block on its own adds no row.
+    assert outputs.is_empty()
+    outputs.append_move(transcript.apply(chunk("user_message_chunk", "Hello"), true))
+    outputs.append_move(transcript.apply(chunk("agent_message_chunk", "Hi"), true))
+    outputs.append_move(transcript.apply(chunk("user_message_chunk", "$block\n\nAgain"), true))
+    outputs.append_move(transcript.finish(false))
+    let rows: Vec<TranscriptEntry> = []
+    fold_rows(mut rows, outputs.view_of())
+    assert rows[0].entry == Entry.User { text: "Hello" }
+    assert rows[2].entry == Entry.User { text: "Again" }
+}
+
+test "plans update one row and stopped turns abort unfinished calls" {
+    let transcript = Transcript {}
+    let outputs = transcript.apply(fake_json(r#"{"sessionUpdate":"plan","entries":[{"content":"Read issues","status":"pending"}]}"#), false)
+    outputs.append_move(transcript.apply(fake_json(r#"{"sessionUpdate":"plan","entries":[{"content":"Read issues","status":"completed"}]}"#), false))
+    outputs.append_move(transcript.apply(fake_json(r#"{"sessionUpdate":"tool_call","toolCallId":"c2","title":"Run","status":"in_progress"}"#), false))
+    outputs.append_move(transcript.finish(true))
+    let rows: Vec<TranscriptEntry> = []
+    fold_rows(mut rows, outputs.view_of())
+    assert rows.len() == 2
+    assert rows[0].entry == Entry.Info { text: "Plan\n✓ Read issues" }
+    assert rows[1].entry is .Tool { call } && call.status is .Aborted
+}
+
+priv fn launch_with(config: core.config.AcpConfig, installed: [str]) -> Launch fails { ChatError } {
+    resolve_launch(config, { name => if installed.any({ known => known == name }) { .Some("/bin/$name") } else { .None } })?
+}
+
+test "presets resolve an installed adapter before npx" {
+    let config = core.config.AcpConfig.new()
+    assert launch_with(config, ["opencode"])? == Launch { executable: "/bin/opencode", args: ["acp"] }
+    config.agent = .Claude
+    assert launch_with(config, ["npx"])?.args == ["-y", "@agentclientprotocol/claude-agent-acp"]
+    assert launch_with(config, ["npx", "claude-agent-acp"])? == Launch { executable: "/bin/claude-agent-acp" }
+    let missing = (try launch_with(config, [])).err()
+    assert missing is .Some(e) && e.message(config.agent.label()).contains("Claude Code was not found")
+}
+
+test "a command override keeps the preset arguments unless args are set" {
+    let config = core.config.AcpConfig.new()
+    config.command = .Some("my-opencode")
+    assert launch_with(config, ["my-opencode"])?.args == ["acp"]
+    let custom = core.config.AcpConfig.new()
+    custom.agent = .Custom
+    let unset = (try launch_with(custom, ["opencode"])).err()
+    assert unset is .Some(e) && e.message("Custom agent").contains("chat.acp.command")
+    custom.command = .Some("my-agent")
+    // One argument with spaces and shell characters stays one argument.
+    custom.args = .Some(["--stdio", "a b; rm -rf /"])
+    assert launch_with(custom, ["my-agent"])?.args == ["--stdio", "a b; rm -rf /"]
+}
+
+test "session ids are printable and path free" {
+    assert is_session_id("ses_e2892aadaffemBkOwFQof0sMu2")
+    assert is_session_id("0b7c-41:2.x")
+    let invalid: Vec<str> = ["", "../etc", "a b", "a/b", "é", "x".repeat(129)]
+    for id in invalid { assert !is_session_id(id) }
+}
+
+test "the system prompt appends one text block" {
+    assert context_system_prompt("Boards").encode() == r#"{"mode":"append","content":[{"type":"text","text":"Boards"}]}"#
+}
+
+test "a replay drops the marked block and keeps the message" {
+    let block = text_at(context_block("Boards"), ["text"]) ?? ""
+    assert block.starts_with("<subspace-context>\nContext from Subspace")
+    assert without_context(block) == ""
+    assert without_context("$block\n\nHello") == "Hello"
+    assert without_context("Hello") == "Hello"
+    assert without_context("<subspace-context> unfinished") == "<subspace-context> unfinished"
+}
+
+test "http agents get the endpoint and others the relay" {
+    let endpoint = agent_tools.ChatToolEndpoint {
+        url: "http://127.0.0.1:9/mcp",
+        token: core.Secret.new("test-only-endpoint-token"),
+        lease: 1,
+    }
+    let http = http_tool_server(endpoint)
+    assert text_at(http, ["type"]) == .Some("http")
+    assert text_at(http, ["url"]) == .Some("http://127.0.0.1:9/mcp")
+    assert text_at(items_at(http, ["headers"])[0], ["value"]) == .Some("Bearer test-only-endpoint-token")
+    let relay = relay_tool_server(endpoint, "/app/subspace")
+    assert at_path(relay, ["type"]) is .None
+    assert text_at(relay, ["command"]) == .Some("/app/subspace")
+    let args = at_path(relay, ["args"]) ?? std.json.Value.Null
+    assert args.encode() == r#"["mcp","--attach","http://127.0.0.1:9/mcp"]"#
+    assert text_at(items_at(relay, ["env"])[0], ["name"]) == .Some("SUBSPACE_MCP_TOKEN")
+}
+
+test "an agent does not inherit service tokens and finds the runtime beside it" {
+    let configured: std.BTreeMap<str, str> = std.BTreeMap.new()
+    configured.insert("AGENT_HOME", "/custom")
+    let inherited: Vec<(str, str)> = [
+        ("GH_TOKEN", "a"), ("GITHUB_TOKEN", "b"), ("COPILOT_GITHUB_TOKEN", "c"), ("SUBSPACE_MCP_TOKEN", "d"),
+        ("HOME", "/home/me"), ("PATH", "/usr/bin"), ("AGENT_HOME", "/default"),
+    ]
+    let found = agent_environment(inherited.view_of(), [("PATH", "/opt/bin:/usr/bin")], configured, "/opt/node/bin/npx")
+    assert found == ["AGENT_HOME=/custom", "HOME=/home/me", "PATH=/opt/node/bin:/opt/bin:/usr/bin"]
+}
+
+test "records are split at lines and a bad one ends the output" {
+    let reader = RecordReader { pending: std.bytes.Bytes.new() }
+    let (first, none) = reader.feed("{\"id\":1}\r\n\n  \n{\"id\"")
+    assert first.len() == 1 && none is .None
+    let (second, still) = reader.feed(":2}\n")
+    assert second.len() == 1 && number_at(second[0], ["id"]) == .Some(2) && still is .None
+    let (_, bad) = reader.feed("not json\n")
+    assert bad is .Some(.InvalidRecord)
+    // The limit is for one record, and not for all that one read brings.
+    let many = RecordReader { pending: std.bytes.Bytes.new() }
+    let (_, fine) = many.feed("{\"a\":1}\n".repeat(RECORD_LIMIT / 8 + 1))
+    assert fine is .None
+    let long = RecordReader { pending: std.bytes.Bytes.new() }
+    let (_, too_long) = long.feed("x".repeat(RECORD_LIMIT + 1))
+    assert too_long is .Some(.LongRecord)
+}

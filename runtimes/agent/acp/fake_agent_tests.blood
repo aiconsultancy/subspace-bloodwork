@@ -1,0 +1,375 @@
+/// A scripted ACP agent in memory, and a panel to drive the engine by hand. No test here waits for a clock:
+/// each step handles all output of the agent before it returns.
+namespace agent
+
+/// What the fake agent does when it is asked to stop.
+@derive(Copy, Eq)
+priv enum OnCancel {
+    Reply
+    /// It says that it saw the request, and never ends its prompt.
+    Ignore
+    /// It asks for one more permission first, and ends when that is answered as cancelled.
+    AskFirst
+}
+
+/// How the fake agent differs from the plain one.
+priv struct FakeScript {
+    load_session: bool = true
+    system_prompt: bool = false
+    http: bool = false
+    start_fails: bool = false
+    setup_fails: bool = false
+    /// A request that Subspace does not offer.
+    unsupported: str = "fs/read_text_file"
+    noise: bool = false
+    /// The stop reason of a normal prompt; `rpc_error` answers with an error.
+    finish: str = "end_turn"
+    trailing: bool = false
+    on_cancel: OnCancel = .Reply
+    /// It has reasoning levels, and keeps the model and the level that it is given.
+    selects: bool = false
+}
+
+@derive(Copy, Eq)
+priv enum FakeStage {
+    Idle
+    AwaitRefusal { prompt: u64 }
+    AwaitPermission { prompt: u64 }
+    AwaitCancelled { prompt: u64 }
+}
+
+priv struct FakeProcess {
+    process: u64
+    stage: FakeStage = .Idle
+    waiting: u64 = 0
+    model: str = "fast"
+    effort: str = "low"
+}
+
+priv struct FakeWorld {
+    script: FakeScript = FakeScript {}
+    live: Vec<FakeProcess> = []
+    out: Vec<ProcessReport> = []
+    /// Everything that the agents read, in order.
+    read: Vec<std.json.Value> = []
+    first: Option<u64> = .None
+}
+
+/// The test's view of the fake agents.
+pub shareable service FakeAgents {
+    fn script(script: FakeScript)
+    fn started(process: u64) -> bool
+    fn received(process: u64, line: str) -> bool
+    fn stopped(process: u64)
+    fn is_live(process: u64) -> bool
+    fn take() -> Vec<ProcessReport>
+    fn read() -> Vec<std.json.Value>
+    /// Puts a record of `process` in the output, whether or not it still runs.
+    fn inject(process: u64, record: str)
+    fn first() -> u64
+    /// The process that started last and still runs.
+    fn latest() -> u64
+}
+
+priv fn new_world() -> std.sync.Mutex<FakeWorld> { std.sync.Mutex.new(FakeWorld {}) }
+
+pub layer FakeAgents.Memory: FakeAgents {
+    let world: std.sync.Mutex<FakeWorld> = new_world()
+
+    fn script(script: FakeScript) { world.with { mut w => w.script = script.clone() } }
+    fn started(process: u64) -> bool {
+        world.with { mut w =>
+            if w.first is .None { w.first = .Some(process) }
+            if !w.script.start_fails { w.live.push(FakeProcess { process }) }
+            !w.script.start_fails
+        }
+    }
+    fn received(process: u64, line: str) -> bool {
+        world.with { mut w =>
+            let at = w.live.find_index({ p => p.process == process }) ?? return false
+            let record = fake_json(line)
+            w.read.push(record.clone())
+            w.act(at, record)
+            true
+        }
+    }
+    fn stopped(process: u64) {
+        world.with { mut w =>
+            w.live.retain { p => p.process != process }
+            w.out.retain { report => match report { .Record { process: from, .. } | .Exited { process: from, .. } => from != process } }
+        }
+    }
+    fn is_live(process: u64) -> bool { world.with { mut w => w.live.any { p => p.process == process } } }
+    fn take() -> Vec<ProcessReport> { world.with { mut w => std.mem.take(mut w.out) } }
+    fn read() -> Vec<std.json.Value> { world.with { mut w => w.read.clone() } }
+    fn inject(process: u64, record: str) {
+        world.with { mut w => w.out.push(.Record { process, record: fake_json(record) }) }
+    }
+    fn first() -> u64 { world.with { mut w => w.first ?? 0 } }
+    fn latest() -> u64 { world.with { mut w => if w.live.is_empty() { 0 } else { w.live[w.live.len() - 1].process } } }
+}
+
+priv fn fake_json(text: str) -> std.json.Value {
+    let parsed: Option<std.json.Value> = try std.json.Value.parse(text)
+    parsed ?? std.json.Value.Null
+}
+
+priv layer FakeProcesses: AgentProcesses needs { FakeAgents } {
+    fn start(process: u64, _launch: Launch, _directory: str) fails { StartError } {
+        if !FakeAgents.started(process) { fail StartError { detail: "fixture spawn failed" } }
+    }
+    fn run(process: u64, reports: std.sync.Channel<ProcessReport>) {
+        while FakeAgents.is_live(process) {
+            for report in FakeAgents.take() { if reports.send(report.clone()) is .Err(_) { return } }
+            nap()
+        }
+    }
+    fn send(process: u64, line: str) -> bool { FakeAgents.received(process, line) }
+    fn stop(process: u64, _now: bool) { FakeAgents.stopped(process) }
+}
+
+priv fn nap() { let _ = std.sync.WaitFlag.new().wait_timeout(1_000_000) }
+
+priv fn FakeWorld.say(mut w: FakeWorld, at: u64, record: str) {
+    w.out.push(.Record { process: w.live[at].process, record: fake_json(record) })
+}
+
+priv fn FakeWorld.reply(mut w: FakeWorld, at: u64, id: u64, result: str) {
+    w.say(at, "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}")
+}
+
+priv fn FakeWorld.update(mut w: FakeWorld, at: u64, update: str) {
+    w.say(at, "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"fake-1\",\"update\":$update}}")
+}
+
+priv fn FakeWorld.text(mut w: FakeWorld, at: u64, kind: str, text: str) {
+    w.update(at, "{\"sessionUpdate\":\"$kind\",\"content\":{\"type\":\"text\",\"text\":\"$text\"}}")
+}
+
+priv fn FakeWorld.options(w: FakeWorld, at: u64) -> str {
+    let process = w.live[at].clone()
+    let model = "{\"id\":\"model\",\"name\":\"Model\",\"category\":\"model\",\"type\":\"select\",\"currentValue\":\"${process.model}\",\"options\":[{\"value\":\"fast\",\"name\":\"Fast\"},{\"value\":\"deep\",\"name\":\"Deep\"}]}"
+    let effort = "{\"id\":\"effort\",\"category\":\"thought_level\",\"type\":\"select\",\"currentValue\":\"${process.effort}\",\"options\":[{\"value\":\"low\"},{\"value\":\"high\"}]}"
+    if w.script.selects { "{\"configOptions\":[$model,$effort]" } else { "{\"configOptions\":[$model]" }
+}
+
+/// One record that the fake agent read.
+priv fn FakeWorld.act(mut w: FakeWorld, at: u64, record: std.json.Value) {
+    let id = number_at(record, ["id"]) ?? 0
+    match text_at(record, ["method"]) ?? "" {
+        "initialize" => if w.script.setup_fails {
+            w.say(at, "{\"id\":$id,\"error\":{\"code\":-32603,\"message\":\"fixture setup failed\"}}")
+        } else {
+            let session = if w.script.system_prompt { "{\"systemPrompt\":{}}" } else { "{}" }
+            w.reply(at, id, "{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":${w.script.load_session},\"sessionCapabilities\":$session,\"mcpCapabilities\":{\"http\":${w.script.http}}},\"authMethods\":[]}")
+        },
+        "session/new" => {
+            w.reply(at, id, "${w.options(at)},\"sessionId\":\"fake-1\"}")
+            w.update(at, r#"{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"review","description":"Review changes"}]}"#)
+        },
+        "session/load" => {
+            w.text(at, "user_message_chunk", "Earlier question")
+            w.text(at, "agent_message_chunk", "Earlier answer")
+            w.reply(at, id, "${w.options(at)}}")
+        },
+        "session/set_config_option" => {
+            let value = text_at(record, ["params", "value"]) ?? ""
+            if text_at(record, ["params", "configId"]) == .Some("effort") { w.live[at].effort = value } else { w.live[at].model = value }
+            w.reply(at, id, "${w.options(at)}}")
+        },
+        "session/cancel" => w.cancel(at),
+        "session/prompt" => w.prompt(at, id, record.encode()),
+        "" => w.answered(at, record),
+        _ => (),
+    }
+}
+
+priv fn FakeWorld.cancel(mut w: FakeWorld, at: u64) {
+    if !(w.live[at].stage is .Idle) { return }
+    let waiting = w.live[at].waiting
+    match w.script.on_cancel {
+        .Reply => w.reply(at, waiting, r#"{"stopReason":"cancelled"}"#),
+        .Ignore => (),
+        .AskFirst => {
+            w.live[at].stage = .AwaitCancelled { prompt: waiting }
+            w.say(at, r#"{"jsonrpc":"2.0","id":99,"method":"session/request_permission","params":{}}"#)
+        },
+    }
+}
+
+priv fn FakeWorld.prompt(mut w: FakeWorld, at: u64, id: u64, text: str) {
+    if text.contains("Again") {
+        w.text(at, "agent_message_chunk", "OK")
+        w.update(at, r#"{"sessionUpdate":"tool_call","toolCallId":"slow-1","title":"Next task","status":"completed"}"#)
+        w.reply(at, id, r#"{"stopReason":"end_turn"}"#)
+    } else if text.contains("Wait") {
+        w.live[at].waiting = id
+        w.text(at, "agent_message_chunk", "Working ")
+        w.update(at, r#"{"sessionUpdate":"tool_call","toolCallId":"slow-1","title":"Long task","status":"in_progress"}"#)
+    } else {
+        w.live[at].stage = .AwaitRefusal { prompt: id }
+        w.say(at, "{\"jsonrpc\":\"2.0\",\"id\":\"fs-1\",\"method\":\"${w.script.unsupported}\",\"params\":{\"sessionId\":\"fake-1\",\"path\":\"/etc/hosts\"}}")
+    }
+}
+
+/// Subspace answered a request of the agent.
+priv fn FakeWorld.answered(mut w: FakeWorld, at: u64, record: std.json.Value) {
+    match w.live[at].stage {
+        .Idle => (),
+        .AwaitRefusal { prompt } => {
+            if record.encode().contains("-32601") { w.text(at, "agent_thought_chunk", "No file access. ") }
+            w.text(at, "agent_message_chunk", "Writing ")
+            w.update(at, r#"{"sessionUpdate":"tool_call","toolCallId":"call-1","title":"Write notes.txt","kind":"edit","status":"pending","rawInput":{"path":"notes.txt"}}"#)
+            w.live[at].stage = .AwaitPermission { prompt }
+            w.say(at, r#"{"jsonrpc":"2.0","id":"perm-1","method":"session/request_permission","params":{"sessionId":"fake-1","toolCall":{"toolCallId":"call-1","title":"Write notes.txt","rawInput":{"path":"notes.txt"}},"options":[{"optionId":"yes","name":"Allow","kind":"allow_once"},{"optionId":"no","name":"Reject","kind":"reject_once"}]}}"#)
+        },
+        .AwaitPermission { prompt } => {
+            w.live[at].stage = .Idle
+            if text_at(record, ["result", "outcome", "optionId"]) == .Some("yes") {
+                w.update(at, r#"{"sessionUpdate":"tool_call_update","toolCallId":"call-1","status":"completed","content":[{"type":"content","content":{"type":"text","text":"wrote"}}]}"#)
+            } else {
+                w.update(at, r#"{"sessionUpdate":"tool_call_update","toolCallId":"call-1","status":"failed"}"#)
+            }
+            if w.script.noise {
+                w.update(at, r#"{"sessionUpdate":"future_update","anything":{"nested":true}}"#)
+                w.say(at, r#"{"jsonrpc":"2.0","method":"warning","params":{"message":"fixture marketplace warning"}}"#)
+            }
+            w.text(at, "agent_message_chunk", "done.")
+            if w.script.finish == "rpc_error" {
+                w.say(at, "{\"jsonrpc\":\"2.0\",\"id\":$prompt,\"error\":{\"code\":-32603,\"message\":\"fixture error\"}}")
+            } else {
+                w.reply(at, prompt, "{\"stopReason\":\"${w.script.finish}\",\"usage\":{\"inputTokens\":3,\"outputTokens\":5}}")
+            }
+            if w.script.trailing {
+                w.text(at, "agent_thought_chunk", "Late thought ")
+                w.update(at, r#"{"sessionUpdate":"session_info_update","title":"settled"}"#)
+            }
+        },
+        .AwaitCancelled { prompt } => {
+            w.live[at].stage = .Idle
+            if text_at(record, ["result", "outcome", "outcome"]) == .Some("cancelled") {
+                w.reply(at, prompt, r#"{"stopReason":"cancelled"}"#)
+            }
+        },
+    }
+}
+
+/// The app's tools for the tests: a fixed endpoint and token.
+priv const FAKE_TOKEN: str = "test-only-chat-endpoint-token"
+priv const FAKE_CONTEXT: str = "Subspace context fixture: boards github, irc."
+
+priv layer FakeTools: agent_tools.ChatToolServer needs { agent_tools.fixture.Recorder } {
+    fn is_available() -> bool { true }
+    fn open(chat: u64) -> agent_tools.ChatToolEndpoint fails { agent_tools.Error } {
+        agent_tools.fixture.Recorder.asked("open $chat")
+        agent_tools.ChatToolEndpoint { url: "http://127.0.0.1:9/mcp", token: core.Secret.new(FAKE_TOKEN.clone()), lease: 7 }
+    }
+    fn close(lease: u64) { agent_tools.fixture.Recorder.asked("close $lease") }
+    fn instructions() -> str { FAKE_CONTEXT.clone() }
+}
+
+priv bundle FakeHost = {
+    std.sys.MemFs, std.sys.Clock.Test, std.Log.Null, FakeAgents.Memory, FakeProcesses, ChatApprovals.Live,
+}
+
+/// The services of the engine, and the fake agents behind them.
+priv bundle Fakes = { EngineServices, FakeAgents }
+
+priv fn fake_engine() -> Engine {
+    Engine {
+        agent: "Fake agent",
+        launch: Launch { executable: "/fake/agent" },
+        files: EngineFiles { tabs: "/state/tabs.json", library: "/state/library.json", workspace: "/state/workspace" },
+        version: "1.2.3",
+        relay: .Some("/app/subspace"),
+    }
+}
+
+/// Lets the engine handle everything that the agents wrote.
+priv fn settle(mut e: Engine, events: EventQueue) needs { Fakes } {
+    while true {
+        let reports = FakeAgents.take()
+        if reports.is_empty() { return }
+        for report in reports { e.receive(report, events) }
+    }
+}
+
+/// An engine that restored its tabs, until its agents are quiet.
+priv fn start_engine(saved_tabs: str, events: EventQueue) -> Engine needs { Fakes } fails { ChatError, std.sys.IoError } {
+    if !saved_tabs.is_empty() {
+        std.sys.Fs.make_dir_all("/state")?
+        std.sys.write_text("/state/tabs.json", saved_tabs)?
+    }
+    let engine = fake_engine()
+    engine.restore(ChatPreferences {}, events)?
+    settle(mut engine, events)
+    engine
+}
+
+priv fn send(mut e: Engine, command: Command, events: EventQueue) needs { Fakes } {
+    e.dispatch(command, ChatPreferences {}, events)
+    settle(mut e, events)
+}
+
+priv fn in_first(command: ChatCommand) -> Command { .Chat { chat: tab(1), command: command.clone() } }
+
+priv fn say(mut e: Engine, text: str, events: EventQueue) needs { Fakes } {
+    send(mut e, in_first(.Send { text: text.clone(), context: [], images: [] }), events)
+}
+
+/// Answers the last card in `seen`, and gives back its text.
+priv fn answer_last(mut e: Engine, seen: [Event], allow: bool, events: EventQueue) -> str needs { Fakes } {
+    let id: str = ""
+    let shown: str = ""
+    for event in seen {
+        if event is .Chat { event: .Approval { request_id, summary }, .. } {
+            id = request_id.clone()
+            shown = summary.clone()
+        }
+    }
+    send(mut e, .Approve { request_id: id, allow }, events)
+    shown
+}
+
+/// Sends one message that needs an approval, and answers it. All events go to `seen`.
+priv fn approved_turn(mut e: Engine, allow: bool, mut seen: Vec<Event>, events: EventQueue) -> str needs { Fakes } {
+    say(mut e, "Write my notes", events)
+    let asked = events.take()
+    let shown = answer_last(mut e, asked.view_of(), allow, events)
+    seen.append_move(move asked)
+    seen.append_move(events.take())
+    shown
+}
+
+/// The rows that the panel shows, where a later row replaces the one with its id.
+priv fn shown_rows(seen: [Event]) -> Vec<Entry> {
+    let rows: Vec<TranscriptEntry> = []
+    for event in seen {
+        if event is .Chat { event: .Entry { entry }, .. } { fold_rows(mut rows, [.Row { row: entry.clone() }]) }
+    }
+    [row.entry.clone() for row in rows]
+}
+
+priv fn turns_done(seen: [Event]) -> u64 {
+    let count: u64 = 0
+    for event in seen { if event is .Chat { event: .TurnDone, .. } { count += 1 } }
+    count
+}
+
+/// The errors that a chat showed.
+priv fn chat_errors(seen: [Event]) -> Vec<str> {
+    let out: Vec<str> = []
+    for event in seen { if event is .Chat { event: .Error { message }, .. } { out.push(message.clone()) } }
+    out
+}
+
+priv fn tool_status(rows: [Entry]) -> Vec<ToolStatus> {
+    let out: Vec<ToolStatus> = []
+    for row in rows { if row is .Tool { call } { out.push(call.status) } }
+    out
+}
+
+/// The requests with `method` that the agents read.
+priv fn requests(method: str) -> Vec<std.json.Value> needs { FakeAgents } {
+    FakeAgents.read().filter { record => text_at(record, ["method"]) == .Some(method.clone()) }
+}

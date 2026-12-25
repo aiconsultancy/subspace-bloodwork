@@ -1,0 +1,39 @@
+namespace agent
+
+test "saved tabs round trip and damaged files start empty" {
+    provide { std.sys.MemFs } {
+        assert read_tabs("/state/tabs.json") == SavedTabs {}
+        let tabs = SavedTabs { sessions: ["abc-123"], active: .Some("abc-123") }
+        save_tabs("/state/tabs.json", tabs)?
+        assert read_tabs("/state/tabs.json") == tabs
+        std.sys.write_text("/state/tabs.json", "not json")?
+        assert read_tabs("/state/tabs.json") == SavedTabs {}
+    }
+}
+
+test "only the sdk session id is persisted" {
+    provide { std.sys.MemFs } {
+        save_tabs("/state/tabs.json", SavedTabs { sessions: ["abc-123"], active: .Some("abc-123") })?
+        assert std.sys.Fs.read_text("/state/tabs.json")? == r#"{"sessions":["abc-123"],"active":"abc-123"}"#
+    }
+}
+
+test "the restore selects the saved tab or the first that reopened" {
+    let restored: Vec<RestoredTab> = [RestoredTab { chat: tab(1), session: "one" }, RestoredTab { chat: tab(2), session: "two" }]
+    assert active_tab(restored.view_of(), .Some("two")) == tab(2)
+    assert active_tab(restored.view_of(), .Some("one")) == tab(1)
+    // The saved chat did not open again.
+    assert active_tab(restored.view_of(), .Some("gone")) == tab(1)
+    assert active_tab([], .None) == tab(1)
+}
+
+test "saved chats are listed with the newest first" {
+    let library = ChatLibrary {}
+    let item = LibraryItem { title: "Older", path: "", modified_at: "2026-10-01T12:00:00Z", created_at: "2026-10-01T09:00:00Z" }
+    library.items.insert("older", item.clone())
+    library.items.insert("newer", LibraryItem { title: "Newer", modified_at: "2026-10-05T11:30:00Z", ..item })
+    let listed = library.summaries(std.time.parse_rfc3339("2026-10-05T12:00:00Z")?)
+    let titles: Vec<str> = [summary.title.clone() for summary in listed]
+    assert titles == ["Newer", "Older"]
+    assert listed[0].modified == "30 min ago"
+}

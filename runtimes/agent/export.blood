@@ -1,0 +1,66 @@
+/// A chat as Markdown: the transcript as the person saw it, with attached references folded to their
+/// labels and one line for each tool call.
+namespace agent
+
+priv fn markdown_of(title: str, entries: [TranscriptEntry], assistant: str) -> str {
+    let out = "# ${core.text.trim(title)}\n"
+    for row in entries { out.push("\n${markdown_block(row.entry, assistant)}\n") }
+    out
+}
+
+priv fn markdown_block(entry: Entry, assistant: str) -> str {
+    match entry {
+        .User { text } => "## You\n\n${folded(text)}\n",
+        .Assistant { text } => "## $assistant\n\n${core.text.trim_end(text)}\n",
+        .Info { text } => "> ${core.text.trim_end(text)}\n",
+        .Thinking { .. } => "_Thought_\n",
+        .Tool { call } => "- ${tool_line(call)}\n",
+    }
+}
+
+/// The title of a call, then its arguments when they add something.
+priv fn tool_line(call: ToolCall) -> str {
+    let line = "`${core.text.trim(call.title)}`"
+    let detail = call.shown_detail()
+    if !detail.is_empty() { line.push(" $detail") }
+    if call.status is .Aborted { line.push(" (did not finish)") }
+    line
+}
+
+/// Folds each attached reference to its label, so an export has no copied service content.
+priv fn folded(text: str) -> str {
+    let out: str = ""
+    let blocks = text.split(ATTACHMENT_MARKER)
+    for i in 0..blocks.len() {
+        if i == 0 {
+            out.push(core.text.trim_end(blocks[i]))
+        } else {
+            let lines = blocks[i].lines()
+            let label = if lines.is_empty() { "" } else { core.text.trim(lines[0]) }
+            out.push("\n\n_Attached: ${label}_")
+        }
+    }
+    out
+}
+
+/// A file name for the save dialog: the chat's name without path separators, and without the ellipsis of
+/// a name that was cut.
+pub fn export_file_name(title: str) -> str {
+    let safe: str = ""
+    for c in without_ellipsis(title).chars() {
+        let text = std.text.from_scalar(c)
+        if "/\\:*?\"<>|".contains(text) {
+            safe.push("-")
+        } else {
+            safe.push(if c < 32 || (c >= 127 && c < 160) { " " } else { text })
+        }
+    }
+    let bare = core.text.trim(std.text.trim_matches(core.text.trim(safe), "."))
+    if bare.is_empty() { "chat.md" } else { "$bare.md" }
+}
+
+priv fn without_ellipsis(title: str) -> str {
+    let text = core.text.trim_end(title)
+    while text.ends_with("…") { text = text[0..text.len() - "…".len()].clone() }
+    core.text.trim_end(text)
+}

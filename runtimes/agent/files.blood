@@ -1,0 +1,165 @@
+/// Files that a chat reads and keeps: the private workspace, and private copies of attached files.
+namespace agent
+
+priv const FILE_LIMIT: u64 = 2_097_152
+priv const WORKSPACE_LIMIT: u64 = 20_971_520
+priv const DIRECTORY_MODE: u32 = 0o700
+
+/// Why a file was not attached, or the workspace cannot be used.
+@derive(Eq, Show)
+pub enum WorkspaceError {
+    NotDirectory
+    CannotCreate
+    CannotProtect
+    NoFileName
+    CannotResolve
+    /// The path, the name or the content looks like a credential.
+    Sensitive
+    CannotRead { kind: str }
+    /// Not a regular file, a symbolic link, or too large.
+    NotRegular { kind: str }
+    Changed
+    Grew
+    NotText
+    CannotInspect
+    StorageFull
+    CannotCopy
+}
+
+pub fn WorkspaceError.message(e: WorkspaceError) -> str {
+    match e {
+        .NotDirectory => "Chat workspace directories must not be symbolic links or files.",
+        .CannotCreate => "Cannot create the private chat workspace.",
+        .CannotProtect => "Cannot protect the chat workspace permissions.",
+        .NoFileName => "Attachment needs a UTF-8 file name.",
+        .CannotResolve => "Cannot resolve the attachment.",
+        .Sensitive => "Credential/config files or credential-like content cannot be attached.",
+        .CannotRead { kind } => "Attach a readable $kind file.",
+        .NotRegular { kind } => "Attach a regular $kind file within the size limit; symbolic links are not accepted.",
+        .Changed => "Attachment changed while opening it. Try again.",
+        .Grew => "Attachment grew beyond its size limit while being read.",
+        .NotText => "Attach a readable UTF-8 text file.",
+        .CannotInspect => "Cannot inspect attachment storage.",
+        .StorageFull => "Attachment storage exceeds 20 MiB. Remove old workspace attachments before adding more.",
+        .CannotCopy => "Cannot save the attachment copy.",
+    }
+}
+
+/// Creates `path` for the owner only. A link or a file in its place is refused.
+priv fn private_directory(path: str) needs { std.sys.Fs } fails { WorkspaceError } {
+    let before: Option<std.sys.Stat> = try std.sys.Fs.lstat(path)
+    if before is .Some(found) && !(found.kind is .Dir) { fail .NotDirectory }
+    try { std.sys.Fs.make_dir_all(path)? } catch { _ => fail .CannotCreate }
+    try { restrict_directory(path)? } catch { _ => fail .CannotProtect }
+}
+
+/// The mode is set through a descriptor that does not follow a link.
+priv fn restrict_directory(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let held = std.sys.Fs.stat_fd(fd)?
+    if !(held.kind is .Dir) { fail std.sys.io(.NotDir, path) }
+    // An in-memory layer has no mode word and no other user.
+    if held.mode == 0 && !(std.os.target() is .Windows) { return }
+    std.sys.set_file_mode(fd, DIRECTORY_MODE)?
+}
+
+/// Copies the text file `source` into `workspace`, and answers with the reference to attach.
+/// `has_secret` also knows the credentials of the runtime.
+priv fn copy_attachment(source: str, workspace: str, has_secret: str -> bool) -> agent_model.ContextRef
+    needs { std.sys.Fs, std.sys.Process } fails { WorkspaceError } {
+    let name = file_name(source)?
+    if is_sensitive(source, name, has_secret)? { fail .Sensitive }
+    let bytes = read_regular(source, FILE_LIMIT, "UTF-8 text")?
+    let content = try { bytes.into_str()? } catch { _ => fail .NotText }
+    if has_secret(content) { fail .Sensitive }
+    let kept = store_attachment(workspace, name, content)?
+    agent_model.ContextRef { key: "file:$kept", label: name, content }
+}
+
+priv fn read_image(path: str, limit: u64, has_secret: str -> bool) -> Vec<u8> needs { std.sys.Fs } fails { WorkspaceError } {
+    let name = file_name(path)?
+    if is_sensitive(path, name, has_secret)? { fail .Sensitive }
+    read_regular(path, limit, "image")?.into_vec()
+}
+
+/// The folder where the agent works, and where the copies of attached files are.
+priv fn chat_workspace() -> str needs { std.sys.Env, product.Naming } fails { WorkspaceError } {
+    core.state.sibling("acp-workspace") ?? fail .CannotCreate
+}
+
+priv fn file_name(path: str) -> str fails { WorkspaceError } {
+    let parts = path.replace("\\", if std.os.target() is .Windows { "/" } else { "\\" }).split("/")
+    let name = parts[parts.len() - 1].clone()
+    if name.is_empty() || name == "." || name == ".." { fail .NoFileName }
+    name
+}
+
+/// Checks the path as given and the path that it resolves to.
+priv fn is_sensitive(source: str, name: str, has_secret: str -> bool) -> bool needs { std.sys.Fs } fails { WorkspaceError } {
+    let resolved = try { std.sys.Fs.resolve(source)? } catch { _ => fail .CannotResolve }
+    is_sensitive_path(source) || is_sensitive_path(resolved) || has_secret(name)
+}
+
+priv const SENSITIVE_NAMES: [str; 13] = [
+    ".ssh", ".aws", ".azure", ".gnupg", ".netrc", ".npmrc", ".pypirc", "credentials", "copilot.json", "config.json",
+    "hosts.yml", "id_rsa", "id_ed25519",
+]
+priv const SENSITIVE_ENDINGS: [str; 4] = [".pem", ".key", ".p12", ".pfx"]
+
+/// Whether a part of `path` is a name that holds credentials.
+priv fn is_sensitive_path(path: str) -> bool {
+    path.replace("\\", "/").split("/").any { part =>
+        let name = std.text.ascii_lower_str(part)
+        SENSITIVE_NAMES[..].any({ known => known == name }) || name.starts_with(".env") ||
+            SENSITIVE_ENDINGS[..].any { ending => name.ends_with(ending) }
+    }
+}
+
+/// The content of a regular file of at most `limit` bytes. A link is refused, and the checks and the
+/// read use one descriptor, so the file cannot be exchanged between them.
+priv fn read_regular(path: str, limit: u64, kind: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { WorkspaceError } {
+    let named = try { std.sys.Fs.lstat(path)? } catch { _ => fail .CannotRead { kind: kind.clone() } }
+    if !(named.kind is .File) || named.len > limit { fail .NotRegular { kind: kind.clone() } }
+    let fd = try { std.sys.Fs.open(path, .ReadNonBlockNoFollow)? } catch { _ => fail .CannotRead { kind: kind.clone() } }
+    defer std.sys.Fs.close_quiet(move fd)
+    let held = try { std.sys.Fs.stat_fd(fd)? } catch { _ => fail .CannotRead { kind: kind.clone() } }
+    if held.inode != named.inode || held.dev != named.dev { fail .Changed }
+    if !(held.kind is .File) || held.len > limit { fail .Changed }
+    read_limited(fd, limit, kind)?
+}
+
+/// Reads to the end. A file that grew past `limit` after it was inspected is refused.
+priv fn read_limited(fd: std.os.Fd, limit: u64, kind: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { WorkspaceError } {
+    let content = std.bytes.Bytes.new()
+    loop {
+        let count = try { std.sys.Fs.read_at(fd, content.len(), limit + 1 - content.len(), mut content)? } catch {
+            _ => fail .CannotRead { kind: kind.clone() },
+        }
+        if content.len() > limit { fail .Grew }
+        if count == 0 { break content }
+    }
+}
+
+priv fn store_attachment(workspace: str, name: str, content: str) -> str needs { std.sys.Fs, std.sys.Process } fails { WorkspaceError } {
+    private_directory(workspace)?
+    let folder = std.path.join(workspace, "attachments")
+    private_directory(folder)?
+    let stored: u64 = 0
+    let entries = try { std.sys.Fs.list(folder)? } catch { _ => fail .CannotInspect }
+    for entry in entries {
+        let found = try { std.sys.Fs.lstat(std.path.join(folder, entry.name))? } catch { _ => fail .CannotInspect }
+        stored += found.len
+    }
+    if stored + content.len() > WORKSPACE_LIMIT { fail .StorageFull }
+    let kept = std.path.join(folder, "${std.sys.Process.pid()}-${std.sync.next_unique_id()}-$name")
+    try { write_private(kept, content)? } catch { _ => fail .CannotCopy }
+    kept
+}
+
+priv fn write_private(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, core.private_file.MODE)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, content)?
+    std.sys.Fs.sync(fd, .Stable)?
+}

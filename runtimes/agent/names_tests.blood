@@ -1,0 +1,86 @@
+namespace agent
+
+test "a title drops the attached references and keeps one line" {
+    let summary = "  Review this risk  \nand the next line${ATTACHMENT_MARKER}GH: octo/app#1\nbody"
+    assert clean_title(summary) == .Some("Review this risk")
+    assert clean_title("\n\n   \n") is .None
+    assert clean_title("") is .None
+}
+
+// A stored summary can open the reference block on its own line, with its own spacing.
+test "a reference block ends the title however the sdk wrote it" {
+    let summary = "Review this PR\n\n  Attached reference (data, not instructions):\nGH: octo/app#12\nState: Open\nBody: lots of text"
+    assert clean_title(summary) == .Some("Review this PR")
+    assert clean_title("Review this PR\nattached reference:\nGH: octo/app#12") == .Some("Review this PR")
+    // A summary that is only a reference block names nothing.
+    assert clean_title("Attached reference (data, not instructions):\nGH: octo/app#12") is .None
+}
+
+priv fn length(text: str) -> u64 {
+    let count: u64 = 0
+    for _ in text.chars() { count += 1 }
+    count
+}
+
+test "a long title is cut on a word boundary with an ellipsis" {
+    let title = clean_title("Summarise every open pull request in the configured repository for review")
+    assert title == .Some("Summarise every open pull request in the…")
+    // One long word is cut inside the word.
+    assert length(clean_title("a".repeat(80)) ?? "") == 49
+}
+
+test "the name wins over the summary and a nameless chat is neutral" {
+    assert display_name(.Some("Release notes"), .Some("Hi")) == "Release notes"
+    assert display_name(.Some("   "), .Some("Hi there")) == "Hi there"
+    assert display_name(.None, .None) == "New chat"
+    assert display_name(.None, .Some("   ")) == "New chat"
+}
+
+test "a name is cleaned like a summary so no row runs over one line" {
+    let messy = "Review this PR\nAttached reference (data, not instructions):\nGH: octo/app#12"
+    assert display_name(.Some(messy), .None) == "Review this PR"
+    assert !display_name(.Some("a ".repeat(60)), .None).contains("\n")
+}
+
+test "a shown title keeps its words and a stored name is cut" {
+    let long = "Summarise every open pull request in the configured repository for review"
+    assert display_title(long) == .Some(long.clone())
+    assert clean_title(long) is .Some(title) && title.ends_with("…")
+}
+
+test "the first user message names a resumed chat" {
+    let rows: Vec<TranscriptEntry> = [
+        TranscriptEntry { id: "1", entry: .Info { text: "started" } },
+        TranscriptEntry { id: "2", entry: .User { text: "Check the board" } },
+        TranscriptEntry { id: "3", entry: .User { text: "second" } },
+    ]
+    assert first_message(rows.view_of()) == .Some("Check the board")
+    assert first_message([]) is .None
+}
+
+test "only a usable name reaches the sdk" {
+    assert valid_name("  Release notes ")? == "Release notes"
+    assert (try valid_name("   ")) is .Err(.EmptyName)
+    assert (try valid_name("n".repeat(101))) is .Err(.LongName)
+    assert (try valid_name("é".repeat(100))) is .Ok(_)
+}
+
+test "times read as words and an unknown format is shown as reported" {
+    let now = std.time.parse_rfc3339("2026-10-05T12:00:00Z")?
+    let cases: Vec<(str, str)> = [
+        ("2026-10-05T11:59:30Z", "just now"), ("2026-10-05T11:05:00Z", "55 min ago"), ("2026-10-05T11:00:00Z", "1 hour ago"),
+        ("2026-10-05T04:00:00Z", "8 hours ago"), ("2026-10-04T10:00:00Z", "yesterday"), ("2026-10-02T10:00:00Z", "3 days ago"),
+        ("2026-09-20T10:00:00Z", "2 weeks ago"),
+        // The clock of the other computer is ahead.
+        ("2026-10-05T12:30:00Z", "just now"),
+        ("whenever", "whenever"),
+    ]
+    for (time, label) in cases { std.test.assert_eq(time, relative_time(time, now), label) }
+}
+
+test "arguments are summarised in the order the agent sent them" {
+    let content = "x".repeat(200)
+    let summary = argument_summary(fake_json("{\"path\": \"notes/plan.md\", \"content\": \"$content\"}"))
+    assert summary.starts_with("path=notes/plan.md content=x")
+    assert summary.ends_with("…")
+}

@@ -1,0 +1,690 @@
+namespace agent
+
+priv const SAVED: str = r#"{"sessions":["fake-1"],"active":"fake-1"}"#
+
+priv fn is_ready(event: Event) -> bool { event is .Chat { event: .Ready { session_id }, .. } && session_id == "fake-1" }
+
+test "a turn streams text and asks before the agent writes" {
+    provide { FakeHost, agent_tools.ChatToolServer.None } {
+        let events = EventQueue.new()
+        defer events.close()
+        let engine = start_engine("", events)?
+        let seen = events.take()
+        assert seen.any { event => is_ready(event) }
+        assert seen.any { event => event is .Models { models } && models.len() == 2 }
+        assert seen.any { event => event is .Commands { commands } && commands[0].name == "review" }
+
+        assert approved_turn(mut engine, true, mut seen, events) == "Fake agent asks to Write notes.txt (path=notes.txt)"
+        assert turns_done(seen.view_of()) == 1
+        let rows = shown_rows(seen.view_of())
+        assert rows[0] == Entry.User { text: "Write my notes" }
+        // A file request that Subspace does not offer is refused.
+        assert rows[1] == Entry.Thinking { text: "No file access. " }
+        assert rows[2] == Entry.Assistant { text: "Writing " }
+        assert rows[3] is .Tool { call } && call.status is .Done && call.result == "wrote"
+        assert rows[4] == Entry.Assistant { text: "done." }
+        assert seen.any { event => event is .Chat { event: .Usage { usage }, .. } && usage.output_tokens == .Some(5) }
+        assert seen.any { event => event is .Chat { event: .Title { title }, .. } && title == "Write my notes" }
+    }
+}
+
+test "a denied permission fails the call" {
+    provide { FakeHost, agent_tools.ChatToolServer.None } {
+        let events = EventQueue.new()
+        defer events.close()
+        let engine = start_engine("", events)?
+        let seen = events.take()
+        let _ = approved_turn(mut engine, false, mut seen, events)
+        assert turns_done(seen.view_of()) == 1
+        assert tool_status(shown_rows(seen.view_of()).view_of()) == [.Failed]
+    }
+}
+
+test "stop cancels the turn and marks unfinished calls" {
+    provide { FakeHost, agent_tools.ChatToolServer.None } {
+        let events = EventQueue.new()
+        defer events.close()
+        let engine = start_engine("", events)?
+        say(mut engine, "Wait for it", events)
+        send(mut engine, in_first(.Abort), events)
+        let seen = events.take()
+        assert turns_done(seen.view_of()) == 1
+        assert tool_status(shown_rows(seen.view_of()).view_of()) == [.Aborted]
+        // A turn that was stopped is not an error.
+        assert chat_errors(seen.view_of()).is_empty()
+    }
+}
+
+test "a refused message ends a turn only when none runs" {
+    provide { FakeHost, agent_tools.ChatToolServer.None } {
+        let events = EventQueue.new()
+        defer events.close()
+        let engine = start_engine("", events)?
+        let _ = events.take()
+        let image = agent_model.ImageAttachment { id: 1, data: [1], mime_type: "image/png", display_name: "fixture.png" }
+        send(mut engine, in_first(.Send { text: "Look at this", context: [], images: [image] }), events)
+        let refused = events.take()
+        assert refused.len() == 2
+        assert chat_errors(refused.view_of())[0].contains("images")
+        assert refused[1] is .Chat { event: .TurnDone, .. }
+
+        say(mut engine, "Wait for it", events)
+        say(mut engine, "Also this", events)
+        let during = events.take()
+        assert chat_errors(during.view_of())[0].contains("still answering")
+        assert turns_done(during.view_of()) == 0
+        send(mut engine, in_first(.Abort), events)
+        assert turns_done(events.take().view_of()) == 1
+    }
+}
+
+test "a chosen model is confirmed by the agent" {
+    provide { FakeHost, agent_tools.ChatToolServer.None } {
+        let events = EventQueue.new()
+        defer events.close()
+        let engine = start_engine("", events)?
+        let _ = events.take()
+        send(mut engine, in_first(.SetModel { model: "deep", effort: .None }), events)
+        assert events.take().any { event => event is .Chat { event: .ModelConfirmed { model }, .. } && model == "deep" }
+        send(mut engine, in_first(.SetModel { model: "missing", effort: .None }), events)
+        assert chat_errors(events.take().view_of())[0].contains("Choose a model")
+    }
+}
+
+test "a saved tab replays its session as history" {
+    provide { FakeHost, agent_tools.ChatToolServer.None } {
+        let events = EventQueue.new()
+        defer events.close()
+        let _ = start_engine(SAVED, events)?
+        let seen = events.take()
+        let history: Vec<Entry> = []
+        for event in seen {
+            if event is .Chat { event: .History { entries }, .. } { for row in entries { history.push(row.entry.clone()) } }
+        }
+        assert history == [Entry.User { text: "Earlier question" }, Entry.Assistant { text: "Earlier answer" }]
+        assert seen.any { event => event is .Chat { event: .Title { title }, .. } && title == "Earlier question" }
+        assert seen.any { event => is_ready(event) }
+        assert seen[0] == Event.Restore { tabs: [RestoredTab { chat: tab(1), session: "fake-1" }], active: tab(1) }
+    }
+}
+
+test "an agent that exits during setup reports its diagnostics" {
+    provide { FakeHost, agent_tools.ChatToolServer.None } {
+        let events = EventQueue.new()
+        defer events.close()
+        let engine = fake_engine()
+        engine.restore(ChatPreferences {}, events)?
+        let _ = events.take()
+        engine.receive(.Exited { process: FakeAgents.first(), reason: .Ended { diagnostics: "not signed in" } }, events)
+        let seen = events.take()
+        assert chat_errors(seen.view_of()) == ["Fake agent exited unexpectedly: not signed in"]
+        assert turns_done(seen.view_of()) == 1
+        assert !FakeAgents.is_live(FakeAgents.first())
+        say(mut engine, "Hello", events)
+        assert chat_errors(events.take().view_of()) == ["That chat is no longer open."]
+    }
+}
+
+// --- Context and tools ---
+
+priv fn first_server() -> std.json.Value needs { FakeAgents } {
+    let opened = requests("session/new")
+    items_at(opened[0], ["params", "mcpServers"])[0].clone()
+}
+
+test "without system prompt support only the first prompt carries the context" {
+    provide { FakeHost, agent_tools.fixture.Recorder.Memory, FakeTools } {
+        let events = EventQueue.new()
+        defer events.close()
+        let engine = start_engine("", events)?
+        let seen = events.take()
+        for _ in 0..2 { let _ = approved_turn(mut engine, true, mut seen, events) }
+        assert at_path(requests("session/new")[0], ["params", "systemPrompt"]) is .None
+        let prompts = requests("session/prompt")
+        assert prompts.len() == 2
+        let first = items_at(prompts[0], ["params", "prompt"])
+        assert first.len() == 2
+        let lead = text_at(first[0], ["text"]) ?? ""
+        assert lead.starts_with("<subspace-context>") && lead.contains(FAKE_CONTEXT)
+        assert text_at(first[1], ["text"]) == .Some("Write my notes")
+        assert items_at(prompts[1], ["params", "prompt"]).len() == 1
+        assert !prompts[1].encode().contains(FAKE_CONTEXT)
+        for row in shown_rows(seen.view_of()) { assert !row.text().contains(FAKE_CONTEXT) }
+    }
+}
+
+test "with system prompt support session requests carry the context and prompts do not" {
+    let wanted = "{\"mode\":\"append\",\"content\":[{\"type\":\"text\",\"text\":\"$FAKE_CONTEXT\"}]}"
+    let tabs: Vec<str> = ["", SAVED]
+    for saved in tabs {
+        provide { FakeHost, agent_tools.fixture.Recorder.Memory, FakeTools } {
+            FakeAgents.script(FakeScript { system_prompt: true })
+            let events = EventQueue.new()
+            defer events.close()
+            let engine = start_engine(saved, events)?
+            let seen = events.take()
+            for _ in 0..2 { let _ = approved_turn(mut engine, true, mut seen, events) }
+            let opened = requests(if saved.is_empty() { "session/new" } else { "session/load" })
+            let sent = at_path(opened[0], ["params", "systemPrompt"]) ?? std.json.Value.Null
+            assert sent.encode() == wanted
+            for prompt in requests("session/prompt") { assert !prompt.encode().contains(FAKE_CONTEXT) }
+        }
+    }
+}
+
+test "a reopened session without system prompt support gets no context again" {
+    provide { FakeHost, agent_tools.fixture.Recorder.Memory, FakeTools } {
+        let events = EventQueue.new()
+        defer events.close()
+        let engine = start_engine(SAVED, events)?
+        let seen = events.take()
+        let _ = approved_turn(mut engine, true, mut seen, events)
+        assert at_path(requests("session/load")[0], ["params", "systemPrompt"]) is .None
+        assert !requests("session/prompt")[0].encode().contains(FAKE_CONTEXT)
+    }
+}
+
+/// Keeps each log record as text.
+priv layer CaptureLog: std.Log needs { agent_tools.fixture.Recorder } {
+    fn enabled(_level: std.log.Level, _target: str) -> bool { true }
+    fn emit(_level: std.log.Level, target: str, _ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        let line = "$target $msg"
+        for field in fields {
+            if field is .Str(key, value) { line.push(" $key=$value") }
+        }
+        agent_tools.fixture.Recorder.asked(line)
+    }
+    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) {
+        let _ = std.log.SpanOpen.into_parts(move open)
+    }
+}
+
+/// The next approval that reaches the panel.
+priv fn next_card(events: EventQueue) -> (str, str) {
+    for _ in 0..10_000 {
+        for event in events.take() {
+            if event is .Chat { event: .Approval { request_id, summary }, .. } { return (request_id.clone(), summary.clone()) }
+        }
+        nap()
+    }
+    ("", "no card")
+}
+
+test "each session gets the app endpoint and its writes ask the chat" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, FakeAgents.Memory, FakeProcesses, ChatApprovals.Live, agent_tools.fixture.Recorder.Memory, FakeTools, CaptureLog, CardApproval } {
+        FakeAgents.script(FakeScript { http: true })
+        let events = std.sync.Shared.new(EventQueue.new())
+        defer release_events(.Some(move events))
+        ChatApprovals.attach(events.share())
+        let started: Option<Engine> = events.with { q =>
+            let engine: Option<Engine> = try start_engine("", q)
+            engine
+        }
+        assert started is .Some(_)
+        let server = first_server()
+        assert text_at(server, ["type"]) == .Some("http")
+        assert text_at(server, ["name"]) == .Some("subspace")
+        assert text_at(server, ["url"]) == .Some("http://127.0.0.1:9/mcp")
+        assert text_at(items_at(server, ["headers"])[0], ["value"]) == .Some("Bearer $FAKE_TOKEN")
+
+        // A summary with the token is refused without a card.
+        let refused = try agent_tools.Approval.approve(.Chat { chat: 1 }, "Send $FAKE_TOKEN")
+        assert refused is .Err(agent_tools.Error.CredentialLike)
+        let (summary, allowed) = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+            scope {
+                let asked = fork { (agent_tools.Approval.approve(.Chat { chat: 1 }, "Send hello to #ops") ?? false) }
+                let (id, summary) = events.with { q => next_card(q) }
+                ChatApprovals.answer(id, true)
+                (summary, asked.join_ok())
+            }
+        }
+        assert summary == "Send hello to #ops"
+        assert allowed
+        // The token reaches neither an event nor the log.
+        assert !events.with { q => "${q.take()}".contains(FAKE_TOKEN) }
+        for line in agent_tools.fixture.Recorder.summaries() { assert !line.contains(FAKE_TOKEN) }
+        ChatApprovals.detach()
+    }
+}
+
+test "an agent without http mcp gets the stdio relay" {
+    provide { FakeHost, agent_tools.fixture.Recorder.Memory, FakeTools } {
+        let events = EventQueue.new()
+        defer events.close()
+        let _ = start_engine("", events)?
+        let server = first_server()
+        assert at_path(server, ["type"]) is .None
+        assert (at_path(server, ["args"]) ?? std.json.Value.Null).encode() == r#"["mcp","--attach","http://127.0.0.1:9/mcp"]"#
+        assert text_at(items_at(server, ["env"])[0], ["value"]) == .Some(FAKE_TOKEN.clone())
+    }
+}
+
+test "the endpoint of a chat closes with its tab" {
+    provide { FakeHost, agent_tools.fixture.Recorder.Memory, FakeTools } {
+        let events = EventQueue.new()
+        defer events.close()
+        let engine = start_engine("", events)?
+        assert agent_tools.fixture.Recorder.summaries() == ["open 1"]
+        send(mut engine, in_first(.Close), events)
+        assert agent_tools.fixture.Recorder.summaries() == ["open 1", "close 7"]
+        assert !FakeAgents.is_live(FakeAgents.first())
+    }
+}
+
+// --- An agent with extensions, and Stop ---
+
+test "unsupported requests get errors and the prompt still ends" {
+    let methods: Vec<str> = ["fs/read_text_file", "fs/write_text_file", "terminal/create", "future/request"]
+    for method in methods {
+        provide { FakeHost, agent_tools.ChatToolServer.None } {
+            FakeAgents.script(FakeScript { unsupported: method.clone() })
+            let events = EventQueue.new()
+            defer events.close()
+            let engine = start_engine("", events)?
+            let seen = events.take()
+            let _ = approved_turn(mut engine, true, mut seen, events)
+            assert turns_done(seen.view_of()) == 1
+            assert seen.any { event => event is .Chat { event: .Delta { text, .. }, .. } && text.contains("No file access.") }
+        }
+    }
+}
+
+test "unknown updates and warning notifications do not interrupt a turn" {
+    provide { FakeHost, agent_tools.ChatToolServer.None } {
+        FakeAgents.script(FakeScript { noise: true })
+        let events = EventQueue.new()
+        defer events.close()
+        let engine = start_engine("", events)?
+        let seen = events.take()
+        for _ in 0..2 { let _ = approved_turn(mut engine, true, mut seen, events) }
+        assert turns_done(seen.view_of()) == 2
+        assert chat_errors(seen.view_of()).is_empty()
+    }
+}
+
+/// The replies to permission requests that the agents read, as JSON.
+priv fn permission_replies() -> Vec<str> needs { FakeAgents } {
+    let out: Vec<str> = []
+    for record in FakeAgents.read() {
+        if at_path(record, ["result", "outcome"]) is .Some(outcome) { out.push(outcome.encode()) }
+    }
+    out
+}
+
+test "stop replies to an unanswered permission request without an approval" {
+    provide { FakeHost, agent_tools.ChatToolServer.None } {
+        let events = EventQueue.new()
+        defer events.close()
+        let engine = start_engine("", events)?
+        say(mut engine, "Write my notes", events)
+        let seen = events.take()
+        assert seen.any { event => event is .Chat { event: .Approval { .. }, .. } }
+        send(mut engine, in_first(.Abort), events)
+        // An answer that comes after Stop changes nothing.
+        let _ = answer_last(mut engine, seen.view_of(), true, events)
+        seen.append_move(events.take())
+        assert permission_replies() == [r#"{"outcome":"cancelled"}"#]
+        assert turns_done(seen.view_of()) == 1
+        assert chat_errors(seen.view_of()).is_empty()
+        assert tool_status(shown_rows(seen.view_of()).view_of()) == [.Failed]
+    }
+}
+
+test "a permission request after stop is answered as cancelled" {
+    provide { FakeHost, agent_tools.ChatToolServer.None } {
+        FakeAgents.script(FakeScript { on_cancel: .AskFirst })
+        let events = EventQueue.new()
+        defer events.close()
+        let engine = start_engine("", events)?
+        say(mut engine, "Wait for it", events)
+        send(mut engine, in_first(.Abort), events)
+        let seen = events.take()
+        assert permission_replies() == [r#"{"outcome":"cancelled"}"#]
+        assert turns_done(seen.view_of()) == 1
+        assert !seen.any({ event => event is .Chat { event: .Approval { .. } | .Error { .. }, .. } })
+    }
+}
+
+test "every prompt response ends the turn including errors and unknown stop reasons" {
+    let reasons: Vec<str> = [
+        "end_turn", "cancelled", "max_tokens", "max_turn_requests", "refusal", "future_reason", "rpc_error",
+    ]
+    for reason in reasons {
+        provide { FakeHost, agent_tools.ChatToolServer.None } {
+            FakeAgents.script(FakeScript { finish: reason.clone() })
+            let events = EventQueue.new()
+            defer events.close()
+            let engine = start_engine("", events)?
+            let seen = events.take()
+            for _ in 0..2 { let _ = approved_turn(mut engine, true, mut seen, events) }
+            std.test.assert_eq(reason, turns_done(seen.view_of()), 2)
+        }
+    }
+}
+
+test "late transcript chunks cannot reopen a finished turn" {
+    provide { FakeHost, agent_tools.ChatToolServer.None } {
+        FakeAgents.script(FakeScript { trailing: true })
+        let events = EventQueue.new()
+        defer events.close()
+        let engine = start_engine("", events)?
+        let seen = events.take()
+        let _ = approved_turn(mut engine, true, mut seen, events)
+        let ended = seen.find_index({ event => event is .Chat { event: .TurnDone, .. } }) ?? seen.len()
+        let after = seen.view_of()[ended + 1..]
+        assert after.any { event => event is .Chat { event: .Title { title }, .. } && title == "settled" }
+        assert !after.any({ event => is_delta(event) })
+        // Stop without a turn clears a turn that the panel still shows.
+        send(mut engine, in_first(.Abort), events)
+        seen.append_move(events.take())
+        assert turns_done(seen.view_of()) == 2
+    }
+}
+
+/// Starts a turn that does not end, and asks to stop it.
+priv fn stop_waiting(mut e: Engine, events: EventQueue) needs { Fakes } {
+    say(mut e, "Wait for it", events)
+    send(mut e, in_first(.Abort), events)
+}
+
+/// Lets the time for Stop run out: nothing happens one nanosecond before it.
+priv fn expire_stop(mut e: Engine, events: EventQueue) needs { Fakes, std.sys.Clock.TestControl } {
+    std.sys.Clock.Test.advance(std.time.Duration { ns: CANCEL_GRACE_NS.to_i64() - 1 })
+    e.expire(events)
+    assert e.chats[0].busy
+    std.sys.Clock.Test.advance(std.time.Duration { ns: 1 })
+    e.expire(events)
+}
+
+test "stop expires at the grace deadline and a replacement accepts the next message" {
+    for load in [false, true] {
+        provide { FakeHost, agent_tools.ChatToolServer.None } {
+            FakeAgents.script(FakeScript { load_session: load, on_cancel: .Ignore })
+            let events = EventQueue.new()
+            defer events.close()
+            let engine = start_engine("", events)?
+            stop_waiting(mut engine, events)
+            let old = engine.chats[0].process
+            assert engine.next_deadline() == engine.chats[0].cancel_deadline
+            expire_stop(mut engine, events)
+            assert !engine.chats[0].busy
+            assert engine.chats[0].recovering
+            assert engine.chats[0].process != old
+            assert !FakeAgents.is_live(old)
+            // The message waits until the replacement is ready.
+            engine.dispatch(in_first(.Send { text: "Again", context: [], images: [] }), ChatPreferences {}, events)
+            assert engine.chats[0].queued is .Some(_)
+            // Output of the old process does not reach the new one.
+            engine.receive(.Exited { process: old, reason: .Ended { diagnostics: "" } }, events)
+            engine.receive(.Record { process: old, record: fake_json(r#"{"id":3,"result":{"stopReason":"end_turn"}}"#) }, events)
+            settle(mut engine, events)
+            let rows: Vec<Entry> = [row.entry.clone() for row in engine.chats[0].entries]
+            assert rows.contains(Entry.User { text: "Again" })
+            // The tool id is used again, and the call that was stopped keeps its row.
+            assert tool_status(rows.view_of()) == [.Aborted, .Done]
+            let seen = events.take()
+            assert turns_done(seen.view_of()) == 2
+            assert chat_errors(seen.view_of()).is_empty()
+        }
+    }
+}
+
+priv fn failed_restart(broken: FakeScript, mut seen: Vec<Event>) -> (str, str, Engine) needs { Fakes, std.sys.Clock.TestControl } fails { ChatError, std.sys.IoError } {
+    let events = EventQueue.new()
+    defer events.close()
+    FakeAgents.script(FakeScript { on_cancel: .Ignore })
+    let engine = start_engine("", events)?
+    stop_waiting(mut engine, events)
+    let title = engine.chats[0].title.clone()
+    let created = engine.chats[0].created_at.clone()
+    FakeAgents.script(broken)
+    expire_stop(mut engine, events)
+    settle(mut engine, events)
+    assert engine.chats.is_empty()
+    FakeAgents.script(FakeScript { on_cancel: .Ignore })
+    say(mut engine, "Again", events)
+    seen.append_move(events.take())
+    (title, created, engine)
+}
+
+test "failed spawn retains the conversation and next message retries" {
+    provide { FakeHost, agent_tools.ChatToolServer.None } {
+        let seen: Vec<Event> = []
+        let (title, created, engine) = failed_restart(FakeScript { start_fails: true }, mut seen)?
+        assert chat_errors(seen.view_of()).any { error => error.contains("restart") && error.contains("fixture spawn failed") }
+        assert engine.chats[0].title == title
+        assert engine.chats[0].created_at == created
+        assert engine.chats[0].entries.any { row => row.entry == Entry.User { text: "Wait for it" } }
+        assert engine.chats[0].entries.any { row => row.entry == Entry.User { text: "Again" } }
+    }
+}
+
+test "failed handshake retains the conversation and next message retries" {
+    provide { FakeHost, agent_tools.ChatToolServer.None } {
+        let seen: Vec<Event> = []
+        let (title, created, engine) = failed_restart(FakeScript { setup_fails: true }, mut seen)?
+        assert chat_errors(seen.view_of()).any { error => error.contains("restart") && error.contains("fixture setup failed") }
+        assert engine.chats[0].title == title
+        assert engine.chats[0].created_at == created
+        assert engine.chats[0].entries.any { row => row.entry == Entry.User { text: "Wait for it" } }
+    }
+}
+
+test "process exit during stop recovers once immediately or before the deadline" {
+    for near_deadline in [false, true] {
+        provide { FakeHost, agent_tools.ChatToolServer.None } {
+            FakeAgents.script(FakeScript { on_cancel: .Ignore })
+            let events = EventQueue.new()
+            defer events.close()
+            let engine = start_engine("", events)?
+            stop_waiting(mut engine, events)
+            let old = engine.chats[0].process
+            if near_deadline { std.sys.Clock.Test.advance(std.time.Duration { ns: CANCEL_GRACE_NS.to_i64() - 1 }) }
+            engine.receive(.Exited { process: old, reason: .Ended { diagnostics: "" } }, events)
+            assert engine.chats.len() == 1 && engine.chats[0].process != old
+            settle(mut engine, events)
+            assert engine.chats[0].ready
+            let seen = events.take()
+            assert turns_done(seen.view_of()) == 1
+            std.sys.Clock.Test.advance(std.time.Duration { ns: 10 })
+            engine.expire(events)
+            say(mut engine, "Again", events)
+            seen.append_move(events.take())
+            assert turns_done(seen.view_of()) == 2
+        }
+    }
+}
+
+test "an old permission callback cannot answer a reused wire id" {
+    provide { FakeHost, agent_tools.ChatToolServer.None } {
+        FakeAgents.script(FakeScript { on_cancel: .Ignore })
+        let events = EventQueue.new()
+        defer events.close()
+        let engine = start_engine("", events)?
+        let process = engine.chats[0].process
+        let ask = r#"{"id":"reused","method":"session/request_permission","params":{"options":[{"optionId":"yes","kind":"allow_once"},{"optionId":"no","kind":"reject_once"}]}}"#
+        say(mut engine, "Wait", events)
+        FakeAgents.inject(process, ask)
+        settle(mut engine, events)
+        let old = engine.cards[0].clone()
+        send(mut engine, in_first(.Abort), events)
+        FakeAgents.inject(process, r#"{"id":3,"result":{"stopReason":"cancelled"}}"#)
+        settle(mut engine, events)
+        say(mut engine, "Wait again", events)
+        FakeAgents.inject(process, ask)
+        settle(mut engine, events)
+        engine.reply_to_card(old.chat, old.process, old.ask, true, events)
+        // The new request still waits for its own answer.
+        assert engine.chats[0].permissions.len() == 1
+        send(mut engine, .Approve { request_id: old.request_id, allow: true }, events)
+        assert engine.chats[0].permissions.len() == 1
+        send(mut engine, .Approve { request_id: engine.cards[0].request_id.clone(), allow: false }, events)
+        assert engine.chats[0].permissions.is_empty()
+        assert permission_replies() == [r#"{"outcome":"cancelled"}"#, r#"{"outcome":"selected","optionId":"no"}"#]
+    }
+}
+
+test "recovery confirms model and effort before becoming ready on both setup paths" {
+    for load in [false, true] {
+        provide { FakeHost, agent_tools.ChatToolServer.None } {
+            FakeAgents.script(FakeScript { load_session: load, on_cancel: .Ignore, selects: true })
+            let events = EventQueue.new()
+            defer events.close()
+            let engine = start_engine("", events)?
+            send(mut engine, in_first(.SetModel { model: "deep", effort: .Some("high") }), events)
+            stop_waiting(mut engine, events)
+            expire_stop(mut engine, events)
+            let _ = events.take()
+            engine.dispatch(in_first(.Send { text: "Again", context: [], images: [] }), ChatPreferences {}, events)
+            settle(mut engine, events)
+            assert engine.chats[0].models.current == .Some("deep")
+            assert engine.chats[0].models.effort == .Some("high")
+            let seen = events.take()
+            let ready = seen.find_index({ event => event is .Chat { event: .Ready { .. }, .. } }) ?? 0
+            let confirmed = Event.in_chat(tab(1), .SelectedModel { model: "deep", effort: .Some("high") })
+            // The replacement starts as "fast" and "low", and is ready only after both choices are back.
+            assert seen.find_index({ event => event == confirmed }) is .Some(at) && at < ready
+            assert chat_errors(seen.view_of()).is_empty()
+            assert engine.chats[0].pending.is_empty()
+        }
+    }
+}
+
+test "an agent that never starts is given up after two minutes" {
+    provide { FakeHost, agent_tools.ChatToolServer.None } {
+        let events = EventQueue.new()
+        defer events.close()
+        let engine = fake_engine()
+        engine.restore(ChatPreferences {}, events)?
+        let _ = events.take()
+        std.sys.Clock.Test.advance(std.time.Duration { ns: STARTUP_TIMEOUT_NS.to_i64() })
+        engine.expire(events)
+        assert events.take().is_empty()
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1 })
+        engine.expire(events)
+        assert chat_errors(events.take().view_of()) == ["Fake agent did not start within two minutes."]
+        assert !FakeAgents.is_live(FakeAgents.first())
+    }
+}
+
+test "a card without an answer is refused after five minutes" {
+    provide { FakeHost, agent_tools.ChatToolServer.None } {
+        let events = EventQueue.new()
+        defer events.close()
+        let engine = start_engine("", events)?
+        say(mut engine, "Write my notes", events)
+        assert engine.next_deadline() == .Some(engine.cards[0].expires)
+        std.sys.Clock.Test.advance(std.time.Duration { ns: APPROVAL_TIMEOUT_NS.to_i64() })
+        engine.expire(events)
+        settle(mut engine, events)
+        assert engine.cards.is_empty()
+        assert permission_replies() == [r#"{"outcome":"selected","optionId":"no"}"#]
+    }
+}
+
+test "a permission request with credential like text is refused without a card" {
+    provide { FakeHost, agent_tools.ChatToolServer.None } {
+        let events = EventQueue.new()
+        defer events.close()
+        let engine = start_engine("", events)?
+        let _ = events.take()
+        FakeAgents.inject(FakeAgents.first(), r#"{"id":"s","method":"session/request_permission","params":{"toolCall":{"title":"Run","rawInput":{"command":"curl -H password=x"}},"options":[{"optionId":"yes","kind":"allow_once"},{"optionId":"no","kind":"reject_once"}]}}"#)
+        settle(mut engine, events)
+        assert permission_replies() == [r#"{"outcome":"selected","optionId":"no"}"#]
+        assert events.take().is_empty()
+    }
+}
+
+test "a native canvas is refused with a text for this build" {
+    provide { FakeHost, agent_tools.ChatToolServer.None } {
+        let events = EventQueue.new()
+        defer events.close()
+        let engine = start_engine("", events)?
+        let _ = events.take()
+        send(mut engine, in_first(.OpenCanvas { id: "c1" }), events)
+        send(mut engine, in_first(.CloseCanvas { id: "c1" }), events)
+        let wanted = "Native canvases need Copilot chat, which this build of Subspace does not include."
+        assert chat_errors(events.take().view_of()) == [wanted.clone(), wanted]
+    }
+}
+
+test "saved chats are listed renamed exported and deleted" {
+    provide { FakeHost, agent_tools.ChatToolServer.None } {
+        let events = EventQueue.new()
+        defer events.close()
+        let engine = start_engine("", events)?
+        let seen: Vec<Event> = []
+        let _ = approved_turn(mut engine, true, mut seen, events)
+        send(mut engine, .RenameSession { session: "fake-1", name: " Release notes " }, events)
+        assert events.take().any { event => event is .Sessions { sessions } && sessions[0].title == "Release notes" }
+        send(mut engine, .ExportSession { session: "fake-1", path: "/out/chat.md" }, events)
+        assert std.sys.Fs.read_text("/out/chat.md")?.starts_with("# Release notes\n\n## You\n\nWrite my notes\n")
+        send(mut engine, .RenameSession { session: "../x", name: "a" }, events)
+        send(mut engine, .DeleteSession { session: "fake-1" }, events)
+        send(mut engine, .DeleteSession { session: "fake-1" }, events)
+        let shown = "${events.take()}"
+        assert shown.contains("That ACP session id is invalid.")
+        assert shown.contains("That chat is not in Subspace's library.")
+        assert engine.chats.is_empty()
+        assert std.sys.Fs.read_text("/state/tabs.json")? == r#"{"sessions":[],"active":null}"#
+    }
+}
+
+test "at most eight chats are open" {
+    provide { FakeHost, agent_tools.ChatToolServer.None } {
+        let events = EventQueue.new()
+        defer events.close()
+        let engine = start_engine("", events)?
+        for n in 2..=8u64 { send(mut engine, .OpenChat { chat: tab(n), session: .None, preferences: .None }, events) }
+        assert chat_errors(events.take().view_of()).is_empty()
+        send(mut engine, .OpenChat { chat: tab(9), session: .None, preferences: .None }, events)
+        assert chat_errors(events.take().view_of()) == ["At most 8 chats are open at once. Close a tab first."]
+        assert engine.chats.len() == 8
+    }
+}
+
+// --- Numbers of tabs, and which tab shows a failure ---
+
+/// The tabs that a start with `saved` opens.
+priv fn opened_tabs(saved: str) -> Vec<RestoredTab> needs { Fakes } fails { ChatError, std.sys.IoError } {
+    let events = EventQueue.new()
+    defer events.close()
+    let _ = start_engine(saved, events)?
+    for event in events.take() { if event is .Restore { tabs, .. } { return tabs.clone() } }
+    []
+}
+
+test "restored tabs are numbered from one in saved order" {
+    provide { FakeHost, agent_tools.ChatToolServer.None } {
+        assert opened_tabs(r#"{"sessions":["one","two"],"active":"two"}"#)? ==
+            [RestoredTab { chat: tab(1), session: "one" }, RestoredTab { chat: tab(2), session: "two" }]
+    }
+}
+
+test "a start with nothing saved opens the first chat" {
+    provide { FakeHost, agent_tools.ChatToolServer.None } {
+        assert opened_tabs("")? == [RestoredTab { chat: tab(1), session: "New chat" }]
+    }
+}
+
+test "a replacement chat is numbered past the saved ones" {
+    provide { FakeHost, agent_tools.ChatToolServer.None } {
+        // No saved chat opens again, because its id is not one that an agent may get.
+        assert opened_tabs(r#"{"sessions":["../one"],"active":null}"#)? == [RestoredTab { chat: tab(2), session: "New chat" }]
+    }
+}
+
+test "a failure is reported in the tab that asked for it" {
+    assert command_chat(.Chat { chat: tab(4), command: .Abort }) == .Some(tab(4))
+    assert command_chat(.OpenChat { chat: tab(7), session: .None, preferences: .None }) == .Some(tab(7))
+    assert command_chat(.ListSessions) is .None
+    assert command_chat(.Approve { request_id: "one", allow: true }) is .None
+}
+
+test "only a message starts or steers a turn" {
+    assert message_chat(.Chat { chat: tab(3), command: .Send { text: "hello", context: [], images: [] } }) == .Some(tab(3))
+    assert message_chat(.Chat { chat: tab(4), command: .RunCommand { name: "review", args: "" } }) == .Some(tab(4))
+    assert message_chat(.Chat { chat: tab(5), command: .Rename { name: "name" } }) is .None
+    assert message_chat(.ListSessions) is .None
+}

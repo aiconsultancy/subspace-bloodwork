@@ -1,0 +1,169 @@
+/// The task of the ACP engine.
+namespace agent
+
+/// The most reports that wait for the engine. A process that writes more waits.
+priv const REPORT_LIMIT: u64 = 256
+
+/// What the host gives to [[run]].
+pub struct AcpSetup {
+    /// The agent comes from `chat.acp`. The credentials of the file are masked in every event.
+    pub config: core.config.Config
+    /// The app's version, which the agent sees.
+    pub version: str
+    pub preferences: ChatPreferences = ChatPreferences {}
+    /// Changes to the environment for child processes, such as the `PATH` of [[core.path.Resolved]].
+    pub environment: Vec<(str, str)> = []
+}
+
+/// Runs the configured agent until the last [[Handle]] closes or [[Command.Shutdown]] comes. Call it on a
+/// task of its own, after [[check_engine]], and close `link` when that task ended. A failure goes to the panel
+/// as [[Event.Error]].
+pub fn run(link: Link, setup: AcpSetup, move finder: core.path.Finder)
+    needs { EngineServices, std.tasks.Tasks, std.sys.Poll, std.sys.Env, std.sys.Process, product.Naming } {
+    let secrets = known_secrets(setup.config, inherited_environment().view_of())
+    link.events.with { events => for secret in secrets { events.remember_secret(secret) } }
+    let search = finder
+    let failure: Option<str> = match try prepare_engine(setup, mut search) {
+        .Ok(engine) => {
+            let running = engine.clone()
+            listen(mut running, link, setup.preferences)
+        },
+        .Err(error) => .Some(error.message(setup.config.chat.acp.agent.label())),
+    }
+    if failure is .Some(message) { link.events.with { events => events.fail_with(message) } }
+    link.events.with { events => events.mark_stopped() }
+}
+
+priv fn prepare_engine(setup: AcpSetup, mut finder: core.path.Finder) -> Engine
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, product.Naming } fails { ChatError } {
+    let config = setup.config.chat.acp
+    let agent = config.agent
+    let workspace = chat_workspace() catch { error => fail .Workspace { error } }
+    private_directory(workspace) catch { error => fail .Workspace { error } }
+    let launch = resolve_launch(config, { name =>
+        let found: Option<str> = try finder.find_tool(name)
+        found
+    })?
+    launch.environment = agent_environment(inherited_environment().view_of(), setup.environment.view_of(), config.env, launch.executable)
+    let relay: Option<str> = try std.sys.Process.self_path()
+    Engine {
+        agent: agent.label(),
+        launch,
+        files: EngineFiles {
+            tabs: stored_beside_state("acp-${agent.id()}-tabs.json")?,
+            library: stored_beside_state("acp-${agent.id()}-library.json")?,
+            workspace,
+        },
+        version: setup.version.clone(),
+        relay,
+    }
+}
+
+priv fn stored_beside_state(name: str) -> str needs { std.sys.Env, product.Naming } fails { ChatError } {
+    core.state.sibling(name) ?? fail .Workspace { error: .CannotCreate }
+}
+
+/// The variables of this process that are text. One that is not UTF-8 is left out.
+priv fn inherited_environment() -> Vec<(str, str)> needs { std.sys.Env } {
+    let out: Vec<(str, str)> = []
+    for entry in std.sys.Env.vars_bytes() {
+        let name: Option<str> = try entry.key.to_str()
+        let value: Option<str> = try entry.value.to_str()
+        if name is .Some(n) && value is .Some(v) { out.push((n.clone(), v.clone())) }
+    }
+    out
+}
+
+/// Variables of this process whose values are credentials: the service tokens, which no agent inherits, and
+/// the keys of model providers, which an agent may need.
+priv const SECRET_VARIABLES: [str; 21] = [
+    "COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN", core.mcp_token.TOKEN_VARIABLE, "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_API_KEY", "ANTHROPIC_OAUTH_TOKEN", "OPENAI_API_KEY", "AZURE_OPENAI_API_KEY", "DEEPSEEK_API_KEY",
+    "GEMINI_API_KEY", "GROQ_API_KEY", "XAI_API_KEY", "OPENROUTER_API_KEY", "AI_GATEWAY_API_KEY", "ZAI_API_KEY",
+    "MISTRAL_API_KEY", "OPENCODE_API_KEY", "KIMI_API_KEY", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY",
+]
+/// A configured variable with one of these in its name holds a credential.
+priv const SECRET_MARKERS: [str; 4] = ["KEY", "TOKEN", "SECRET", "PASSWORD"]
+
+/// The credentials that no event may show: those of the config file and of the environment.
+priv fn known_secrets(config: core.config.Config, inherited: [(str, str)]) -> Vec<core.Secret> {
+    let out: Vec<core.Secret> = []
+    if config.github.token is .Some(token) { out.push(token.clone()) }
+    for (name, value) in inherited {
+        if SECRET_VARIABLES[..].any({ known => known == name }) { out.push(core.Secret.new(value.clone())) }
+    }
+    for (name, value) in config.chat.acp.env.entries_cloned() {
+        let upper = std.text.ascii_upper_str(name)
+        if SECRET_MARKERS[..].any({ marker => upper.contains(marker) }) { out.push(core.Secret.new(value.clone())) }
+    }
+    out
+}
+
+priv enum Wake {
+    Command
+    Report
+    Deadline
+    Cancelled
+}
+
+priv fn wait_for(mut slot: std.sync.IoSlot, sources: [std.sync.WaitSource], deadline: Option<u64>) -> Wake needs { std.sys.Poll, std.sys.Clock } {
+    let until: Option<u64> = match deadline {
+        .Some(at) => .Some(std.sync.wait_clock_ns().saturating_add(at.saturating_sub(std.sys.Clock.now()))),
+        .None => .None,
+    }
+    try {
+        match std.sync.wait_any(mut slot, sources, until)? {
+            .Some(source) => if source == 0 { .Command } else { .Report },
+            .None => .Deadline,
+        }
+    } catch {
+        std.sys.IoError { .. } => .Cancelled,
+        std.tasks.Cancelled { .. } => .Cancelled,
+    }
+}
+
+/// Handles commands, reports and deadlines one at a time. A command goes before a report, so an agent
+/// that writes without end cannot hold Stop back. Answers with the failure that ended the engine.
+priv fn listen(mut e: Engine, link: Link, preferences: ChatPreferences) -> Option<str>
+    needs { EngineServices, std.tasks.Tasks, std.sys.Poll } {
+    ChatApprovals.attach(link.events.share())
+    let reports = std.sync.Channel.new<ProcessReport>(REPORT_LIMIT)
+    let failure = scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        let slot = std.sync.IoSlot.new()
+        let commands = link.commands.with_receiver { r => slot.chan<Command>(r) }
+        let output = reports.with_receiver { r => slot.chan<ProcessReport>(r) }
+        let sources: Vec<std.sync.WaitSource> = [commands.source(), output.source()]
+        let restored = link.events.with { events => try e.restore(preferences, events) }
+        let failure: Option<str> = match restored { .Ok(_) => .None, .Err(error) => .Some(error.message(e.agent)) }
+        while failure is .None {
+            for process in e.take_started() { tasks.push_linear(fork { AgentProcesses.run(process, reports) }) }
+            match wait_for(mut slot, sources.view_of(), e.next_deadline()) {
+                .Command => match slot.chan_recv(commands) {
+                    .Ok(command) => {
+                        if command is .Shutdown { break }
+                        link.events.with { events => e.dispatch(command, preferences, events) }
+                    },
+                    .Err(.Closed) => break,
+                    .Err(.Empty) => (),
+                },
+                .Report => if slot.chan_recv(output) is .Ok(report) {
+                    link.events.with { events => e.receive(report, events) }
+                },
+                .Deadline => (),
+                .Cancelled => break,
+            }
+            link.events.with { events => e.expire(events) }
+        }
+        e.shutdown()
+        // A task that waits to report sees the end here, and then stops its process.
+        reports.close()
+        let _ = slot.remove_chan(move commands)
+        let _ = slot.remove_chan(move output)
+        let _ = try slot.close()
+        Vec.drain_with(move tasks) { move task => task.join_ok() }
+        failure
+    }
+    std.sync.Channel.release(move reports)
+    failure
+}
