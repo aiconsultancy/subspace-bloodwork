@@ -9,6 +9,7 @@ Package {
         Dep { name: "product", caps: [] }
         Dep { name: "shell", caps: [] }
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        // Used through `shell`. The package that builds the program must allow its native code.
         Dep { name: "ui.app", source: .Blood, allow_ffi: true }
     ]
 }
