@@ -38,7 +38,7 @@ jobs:
           sudo apt-get install -yq --no-install-recommends clang-19 ffmpeg \
             libwayland-dev libxcb1-dev libxcb-randr0-dev libxkbcommon-dev \
             libfreetype-dev libharfbuzz-dev libfontconfig-dev \
-            libvulkan1 mesa-vulkan-drivers fonts-liberation fonts-jetbrains-mono
+            libvulkan1 mesa-vulkan-drivers fonts-dejavu-core
       - name: Install Blood
         run: |
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/install.sh" \
@@ -51,7 +51,6 @@ jobs:
           . "$RUNNER_TEMP/ui.env"
           echo "BLOOD_CC=$BLOOD_CC" >> "$GITHUB_ENV"
       - run: blood pkg fetch
-      - run: ls /usr/share/vulkan/icd.d && ldconfig -p | grep libvulkan
       - run: ./scripts/capture.sh
       - name: Draw again and compare
         run: |
