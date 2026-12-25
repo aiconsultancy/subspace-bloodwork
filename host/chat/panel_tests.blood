@@ -62,6 +62,7 @@ test "every end clears the open requests" {
     assert running.cards.is_empty() && running.run is .Idle
 
     let lost = ready_panel()
+    lost.hear(.Delta { kind: .Assistant, text: "Hello " })
     lost.hear(approval("write-1"))
     lost.tell(.Stopped)
     assert lost.cards.is_empty() && lost.run is .Disconnected

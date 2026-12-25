@@ -282,3 +282,12 @@ test "an engine that this build does not have shows as off and is kept" {
         }
     }
 }
+
+test "unchanged chat engine does not block saving other settings" {
+    let off = ChatChoice {}
+    let acp = ChatChoice { engine: .Acp }
+    let pi = ChatChoice { engine: .Pi }
+    assert chat_refusal(pi, pi) is .None
+    assert chat_refusal(acp, acp) is .None
+    assert chat_refusal(acp, off) is .Some(why) && why.contains("experimental and disabled")
+}
