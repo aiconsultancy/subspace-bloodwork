@@ -105,44 +105,44 @@ To undo the check, choose *Off* on the page *Chat* and remove `opencode.json` fr
 
 ## Does the window stay responsive?
 
-Yes. While the scripted agent streams as fast as it can, the window draws 60 frames each second, and a typed
-letter is drawn within one or two frames.
+Yes, at any speed that a real agent reaches. While an agent streams 300 KB each second, the window draws 60 frames
+each second, and a typed letter is drawn within one or two frames. A flood of megabytes each second slows it down.
 
 Each run types 77 keys, one each 120 ms. *Input delay* is the time from the key that the test program sends to
-the next frame that the app gives to the compositor. *Frame time* is the time between two such frames.
+the next frame that the app gives to the compositor. *Frame time* is the time between two such frames. The load
+average of the computer was 6 to 10 on 16 threads.
 
 | Run | Input delay p50 / p95 / max | Frame time p50 / p95 / max |
 | --- | --- | --- |
-| Nothing streams | 0.9 / 1.1 / 1.5 ms | one frame for each key |
-| 24 characters each 5 ms | 9.5 / 17.2 / 17.6 ms | 16.7 / 16.9 / 20.7 ms |
-| 4000 KiB without a pause | 9.5 / 17.6 / 18.0 ms | 16.7 / 16.9 / 17.4 ms |
-| 400 KiB in the transcript, nothing streams | 1.3 / 1.5 / 1.6 ms | one frame for each key |
+| Nothing streams | 1.0 / 1.1 / 3.9 ms | one frame for each key |
+| 24 characters each 5 ms (`stream 100 5`) | 9.5 / 17.2 / 17.6 ms | 16.7 / 16.8 / 17.8 ms |
+| 370 characters each millisecond (`stream 8000 1 370`) | 9.3 / 16.8 / 17.2 ms | 16.7 / 16.8 / 18.0 ms |
+| 40 MB as fast as the agent can (`stream 40000 0`) | 30 / 87 / 188 ms | 52 / 121 / 193 ms |
+| 400 KiB in the transcript, nothing streams | 1.4 / 1.8 / 2.1 ms | one frame for each key |
+| 4000 KiB in the transcript, nothing streams | 5.2 / 9.7 / 13.7 ms | one frame for each key |
+| A card with 256 KiB of text is open | 10.1 / 14.0 / 16.7 ms | one frame for each key |
 
-The same runs with the final build, while other programs kept the computer busy (load average 6 to 18 on 16
-threads):
+`stream 100 5` was done 13 times. One time, a frame came 127 ms after the one before it, and
+the reason is not known. In the 12 other runs the longest time was 24 ms.
 
-| Run | Input delay p50 / p95 / max | Frame time p50 / p95 / max |
-| --- | --- | --- |
-| Nothing streams | 1.1 / 4.3 / 10.1 ms | one frame for each key |
-| 24 characters each 5 ms | 9.8 / 22.0 / 43.7 ms | 16.6 / 21.4 / 39.0 ms |
-| 4000 KiB without a pause | 10.2 / 17.9 / 19.7 ms | 16.6 / 19.8 / 27.8 ms |
-| 400 KiB in the transcript, nothing streams | 1.4 / 5.2 / 10.3 ms | one frame for each key |
+Four things make this possible:
 
-Two things made this possible:
-
-- The engine runs on its own task. The window takes the events that wait, one time for each frame.
-- The window draws only the parts of the transcript near it. `ui` lays out and paints each node of a scroll
-  container, also far outside the window. With all parts, 400 KiB had an input delay of 32.9 / 53.7 / 62.6 ms
-  and used 215 MB. Now the app uses 118 MB.
+- The engine runs on its own task. It wakes the window when events wait, and the window has no timer. An idle chat
+  uses no processor time that can be measured in five seconds.
+- The engine adds each piece of text in place. Before, it copied the whole message for each piece, and 4000 KiB took
+  22 to 40 seconds with a full processor core. Now they arrive in about one second.
+- The panel takes at most 64 KiB of streamed text in one turn. Without this limit, the faster engine made the window
+  wait for up to 1.3 seconds in the run with 40 MB, and the app used 1.5 GB. Now it uses 0.4 GB.
+- The window draws only the parts of the transcript, and of a request, near it. `ui` lays out and paints each
+  node of a scroll container, also far outside the window. With all parts, a transcript of 400 KiB had an input delay
+  of 32.9 / 53.7 / 62.6 ms.
 
 What the numbers do not say:
 
 - They do not include the display, which adds up to one refresh.
 - They come from one computer: AMD Ryzen 7 H 255 with its Radeon 780M, and a compositor (Hyprland) without a
   screen, at 1280 by 800 and 60 Hz.
-- They are from before a fix in the engine. It copied the whole message for each piece, so 4000 KiB took 22 to 40
-  seconds with a full processor core. Now it takes 0.7 to 1.6 seconds, on the same computer with a load average of 10
-  to 26. This was measured without a window, with a program that takes the events each 16 ms.
+- A frame gets slower with the length of the transcript, because each part that is not drawn is still an empty box.
 
 To measure again, run the app and `wtype` with `WAYLAND_DEBUG=1` in a compositor of its own, and compare the
 times of `zwp_virtual_keyboard_v1.key` and the next `wl_surface.commit`.

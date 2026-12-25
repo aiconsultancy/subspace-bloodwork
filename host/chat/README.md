@@ -76,6 +76,8 @@ line about the rest is then yellow.
 - After Stop the status line says that the agent stopped, until its next answer or its next start. The engine can be
   replacing it, and says only when the new one is ready.
 - A message that the engine refuses goes back to the field.
+- A tool call finds its row by the id of the row, not by its `call_id`. An agent that replaced another one can use the
+  same `call_id` again, and would then change an old row.
 - A message during a turn is not sent, and the panel says why. In Rust it can steer a Copilot turn.
 - A text block has one style, because a text node of `ui` has one. Bold and italic text looks like the text
   around it, inline code keeps its backticks, and a link shows its address and cannot be opened.
