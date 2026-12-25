@@ -103,7 +103,7 @@ SUBSPACE_KEYRING_TESTS=require blood test services/core-secret-service
 | Against | What |
 | --- | --- |
 | GNOME Keyring | Save, read, replace, delete, missing, odd values and names, 1 MiB, locked, wrong password, an answer after 12 seconds, cancelled, the first secret of a new user, 200 operations that leave no file or thread open |
-| The scripted keyring | Locked without a prompt, no encryption, two items, a wrong answer, an end in the middle of each of 8 methods, no answer |
+| The scripted keyring | Locked without a prompt, no encryption, two items, a wrong answer, an end in the middle of each of 7 methods, also together with the bus, no answer |
 | A bus without a keyring, no bus, the wrong bus | `NoService` |
 | A bus that accepts a connection and says nothing | `Unavailable` after 10 seconds |
 
@@ -127,9 +127,11 @@ the `main` above that calls `core.Vault.system(false, "org.example.keyring-check
   for the macOS Keychain, but `services` may not depend on `ui`.
 - The buffers of this package are cleared. The `core.Secret` that the caller gets is a `str`, and
   Blood does not clear it.
-- If the bus or the keyring hangs while a prompt is open, the call waits without limit. Nothing shows
-  the difference from a person who has not answered yet, and libsecret cannot stop this wait: when
-  it is cancelled, it asks the keyring to close the prompt and waits for the answer.
+- **If the keyring or the session bus ends or hangs while a prompt is open, the call never returns.**
+  libsecret 0.21.8 does not see that the keyring is gone. This was seen with GNOME Keyring too, when it
+  was killed under its prompt. The cancellation of libsecret does not help: it asks the keyring to
+  close the prompt, and waits for the answer. So call the keyring on a task that the app can leave
+  behind, never on the one that draws the window.
 - When no keyring answers, libsecret 0.21.8 prints
   `g_object_unref: assertion 'G_IS_OBJECT (object)' failed`. The mistake is in libsecret, and has no
   effect.
