@@ -1,0 +1,93 @@
+/// Offline answers for code that calls `http.Client`.
+///
+/// A test writes an [[Answers]] layer and provides it with [[Mock]] on top of `http.Client.Stub`.
+/// The stub has no socket, no DNS and no clock, so such a test cannot reach the network:
+///
+///     provide { http.Client.Stub(.empty()), client_test_support.Mock, MyAnswers } { .. }
+namespace client_test_support
+
+/// What the server says.
+pub shareable service Answers {
+    /// The reply to `request`. `earlier` holds the requests before it, oldest first, so a reply
+    /// can depend on how often something was asked without any shared state.
+    fn reply(request: http.ClientRequest, earlier: [http.ClientRequest]) -> http.StubReply;
+}
+
+/// Asks [[Answers]] for the reply to each request. Batches run one request at a time, in order.
+///
+/// greybeard: the reply passes through the stub's single default reply, so two tasks must not send
+/// at the same time. Give each task its own `provide` if a test needs that.
+pub layer Mock: http.Client needs { http.Client, http.ClientStubCtrl, Answers } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        prepare(req)
+        http.Client.open(req)?
+    }
+
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        http.Client.read_body(mut handle, max_bytes)?
+    }
+
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        http.Client.close_body(move handle)?
+    }
+
+    fn execute_all(reqs: [http.ClientRequest], _max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        let replies: Vec<Result<http.ClientResponse, http.ClientError>> = []
+        for req in reqs {
+            prepare(req)
+            for reply in move http.Client.execute_all([req.clone()], 1) { replies.push(move reply) }
+        }
+        replies
+    }
+}
+
+priv fn prepare(req: http.ClientRequest) needs { http.ClientStubCtrl, Answers } {
+    http.ClientStubCtrl.set_default_reply(.Some(Answers.reply(req, http.ClientStubCtrl.requests())))
+}
+
+/// Every request so far, oldest first.
+pub fn requests() -> Vec<http.ClientRequest> needs { http.ClientStubCtrl } { http.ClientStubCtrl.requests() }
+
+/// A JSON answer.
+pub fn json(status: u16, body: str) -> http.StubReply { json_with(status, [], body) }
+
+/// A JSON answer with more headers. A `Content-Type` in `headers` replaces the JSON one.
+pub fn json_with(status: u16, headers: [(str, str)], body: str) -> http.StubReply {
+    bytes(status, headers, std.bytes.of_str(body))
+}
+
+/// An answer of raw bytes. It says it is JSON unless `headers` has a `Content-Type`.
+pub fn bytes(status: u16, headers: [(str, str)], move body: Vec<u8>) -> http.StubReply {
+    let all = http.ClientHeaders.new()
+    all.set("Content-Type", "application/json") ?? ()
+    for (name, value) in headers {
+        if std.text.eq_ignore_ascii_case(name, "content-type") { all.remove(name) }
+        all.append(name, value) ?? ()
+    }
+    .Ok { status, headers: all, body }
+}
+
+/// The server closes the connection without an answer.
+pub fn disconnect() -> http.StubReply { .Err(.Transport("connection closed")) }
+
+/// The path and query of `req`, as an HTTP/1.1 request line has them.
+pub fn target(req: http.ClientRequest) -> str {
+    let after = (req.url.find("://") ?? return req.url.clone()) + 3
+    let start = req.url.find_from("/", after) ?? return "/"
+    req.url[start..].clone()
+}
+
+/// The method and target of `req`, such as `GET /user`.
+pub fn line(req: http.ClientRequest) -> str { "${http.method_name(req.method)} ${target(req)}" }
+
+/// The body of `req` as text.
+pub fn body(req: http.ClientRequest) -> str {
+    match req.body {
+        .Empty => "",
+        .Bytes(data) => std.text.from_utf8_lossy(data.view_of()),
+        .Text(data) | .Json(data) => data.clone(),
+    }
+}
+
+/// The first header of `req` with this name, in any case, or an empty text.
+pub fn header(req: http.ClientRequest, name: str) -> str { req.headers.get(name) ?? "" }
