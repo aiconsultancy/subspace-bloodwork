@@ -281,6 +281,21 @@ describe("evaluation", () => {
     expect(parts.suco).toMatch(/<td>Free\.<\/td><td><span class="verdict">.*?Not tested yet/);
   });
 
+  test("shows the conclusion with its date, and refuses a part without a text", () => {
+    const conclusion = [{ id: "ready", title: "Ready <now>", text: "Only `small` tools." }];
+    const history = new Map([["ready", [{ date: "2026-12-25T12:00:00Z", sha: "abc1234", pr: 7 }]]]);
+    const part = page(data({}, { conclusion }), history).conclusion!;
+    expect(part).toStartWith('<h3 id="ready">Ready &#60;now&#62;</h3><p>Only <code>small</code> tools.</p>');
+    expect(part.replace(/<[^>]+>/g, "")).toEndWith("Added 25 December 2026 in #7.");
+    expect(() => parseEvaluation(data({}, { conclusion: [{ id: "ready", title: "Ready" }] }))).toThrow("ready: text: is missing");
+  });
+
+  test("puts the conclusion before all other sections", async () => {
+    const source = await Bun.file(join(import.meta.dir, "../content/evaluation.md")).text();
+    expect(source.match(/^## .+$/gm)![0]).toBe("## Conclusion");
+    expect(source.match(/\{\{\w+\}\}/)![0]).toBe("{{conclusion}}");
+  });
+
   test("escapes text and marks code", () => {
     expect(page(data()).blood).toContain("Checks are <code>fast</code> &#60;b&#62;.");
     expect(page(data({ finding: "<script>alert(1)</script>" })).blood).not.toContain("<script>");

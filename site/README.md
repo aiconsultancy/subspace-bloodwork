@@ -63,6 +63,7 @@ The Rust path starts at `subspace-framework` in the source commit. Copy whole li
 
 Edit `docs/evaluation/evaluation.json`. [Its README](../docs/evaluation/README.md) explains the values. The page changes after the merge, and the site needs no edit.
 
+- `conclusion` comes first on the page: a list of `{ "id": "..", "title": "..", "text": ".." }`. The same text is at the top of `docs/evaluation/README.md`.
 - A missing value shows as "Not tested yet". A wrong value, such as an unknown verdict or an `http` address, fails the build.
 - A claim keeps its history while its `id` stays the same. Pros, cons and comparison rows have no `id`, so a new text starts a new history. A row keeps its history while its `criterion` stays the same.
 - The site also reads an optional list `usage` in a tool: `{ "ability": "blood-gate", "finding": "..", "evidence": [..] }`. Without it, each ability in `.agents/abilities/` shows as not tested yet.
