@@ -1,0 +1,167 @@
+import { describe, expect, test } from "bun:test";
+import { mkdtemp } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { share } from "../src/art.ts";
+import {
+  changedAreas, findExamples, isExcerpt, makeEntries, parseTitle, portingOrder, readAbilities, readCommits, readParity,
+} from "../src/data.ts";
+import { githubImage, imageSources, inspect } from "../src/images.ts";
+import { markdown } from "../src/markdown.ts";
+import { highlight, renderPages, type Site } from "../src/pages.ts";
+
+const untrusted = (body: string) => markdown(body, { base: "https://github.com/o/r/", image: () => "" }).text;
+
+describe("pull request text", () => {
+  test.each([
+    "<script>alert(1)</script>",
+    "text <img src=x onerror=alert(1)> text",
+    "<svg/onload=alert(1)>",
+    "<iframe src='https://evil.example'></iframe>",
+    "[x](javascript:alert(1))",
+    "[x](data:text/html,<script>alert(1)</script>)",
+    "[x](https://a.example/\"onmouseover=\"alert(1))",
+    "# <b onclick=alert(1)>x</b>",
+    "`<script>alert(1)</script>`",
+    "```html\n<script>alert(1)</script>\n```",
+    "| <script>a</script> |\n|---|\n| <img src=x onerror=a> |",
+    "&lt;script&gt;alert(1)&lt;/script&gt;",
+    "![x\"onerror=\"alert(1)](https://github.com/a.png)",
+  ])("adds no tag or attribute of its own: %s", (body) => {
+    const tags = untrusted(body).match(/<[^>]*>/g) ?? [];
+    const own = /^<\/?(p|h[1-6]|pre( tabindex="0")?|code|table|thead|tbody|tr|t[hd]|div( class="scroll" tabindex="0" role="region" aria-label="Table")?|a( href="https:[^"<>]*" rel="nofollow ugc")?)>$/;
+    expect(tags.filter((tag) => !own.test(tag))).toEqual([]);
+  });
+
+  test("keeps normal Markdown", () => {
+    const out = untrusted("## Title\n\nUse `a < b` and **this**.\n\n- [x] one\n- [ ] two\n\n[link](https://example.org/)");
+    expect(out).toContain("<h2>Title</h2>");
+    expect(out).toContain("<code>a &#60; b</code>");
+    expect(out).toContain("<li>Done: one</li>");
+    expect(out).toContain('<a href="https://example.org/" rel="nofollow ugc">link</a>');
+  });
+
+  test("removes comments, but not from code", () => {
+    expect(untrusted("a <!-- hidden --> b")).not.toContain("hidden");
+    expect(untrusted("```\n<!-- shown -->\n```")).toContain("shown");
+  });
+});
+
+describe("images", () => {
+  test("come only from GitHub hosts", () => {
+    expect(githubImage("https://github.com/user-attachments/assets/abc")).toBe("https://github.com/user-attachments/assets/abc");
+    expect(githubImage("https://github.com/o/r/blob/abc/a/b.png?raw=true")).toBe("https://raw.githubusercontent.com/o/r/abc/a/b.png");
+    expect(githubImage("https://raw.githubusercontent.com/o/r/abc/a.png")).toBeDefined();
+    for (const bad of [
+      "https://evil.example/a.png", "http://github.com/user-attachments/assets/a", "https://github.com.evil.example/user-attachments/assets/a",
+      "https://user@github.com/user-attachments/assets/a", "https://github.com:8443/user-attachments/assets/a", "https://github.com/logout", "a.png",
+    ]) expect(githubImage(bad)).toBeUndefined();
+  });
+
+  test("are found in Markdown and in <img>, but not in code", () => {
+    const body = 'A ![one](https://github.com/1)\n\n<img width="9" alt="two" src="https://github.com/2" />\n\n```\n![three](https://github.com/3)\n```';
+    expect(imageSources(body)).toEqual(["https://github.com/1", "https://github.com/2"]);
+  });
+
+  test("are checked by content, so SVG and HTML are refused", () => {
+    const png = new Uint8Array(24);
+    png.set([0x89, 0x50, 0x4e, 0x47], 0);
+    png.set([0, 0, 1, 0x86, 0, 0, 3, 0x4c], 16);
+    expect(inspect(png)).toEqual({ type: "png", width: 390, height: 844 });
+    expect(inspect(new TextEncoder().encode("<svg xmlns='http://www.w3.org/2000/svg'></svg>"))).toBeUndefined();
+  });
+});
+
+describe("changelog entries", () => {
+  test("get a type and a title from the conventional commit", () => {
+    expect(parseTitle("feat(services): port contracts (#2)")).toEqual({ type: "feat", title: "Port contracts" });
+    expect(parseTitle("fix!: stop on error")).toEqual({ type: "fix", title: "Stop on error (breaking)" });
+    expect(parseTitle("Update: the readme")).toEqual({ type: "other", title: "Update: the readme" });
+  });
+
+  test("get their areas from the changed files", () => {
+    expect(changedAreas(["services/core/a.blood", "package.lock", "host/app/b.blood"])).toEqual(["services", "host"]);
+    expect(changedAreas(["README.md"])).toEqual(["workspace"]);
+    expect(changedAreas([".github/workflows/pages.yml"])).toEqual(["site"]);
+  });
+});
+
+describe("examples", () => {
+  const body = "Text\n\n### Idiom: Errors\n\nWhy.\n\n```rust services/a.rs\nfn a() {}\n// ...\nfn c() {}\n```\n\n```blood services/a.blood\nfn a() { }\n```\n\n## Next\n";
+
+  test("are read from a pull request body", () => {
+    expect(findExamples({ body, pr: 4 })).toEqual([
+      { title: "Errors", note: "Why.", rust: { path: "services/a.rs", code: "fn a() {}\n// ...\nfn c() {}" }, blood: { path: "services/a.blood", code: "fn a() { }" }, pr: 4 },
+    ]);
+    expect(findExamples({ body: body.replace("services/a.blood", "../a.blood"), pr: 4 })).toEqual([]);
+  });
+
+  test("must be in the source file", () => {
+    const source = "mod x;\n\nfn a() {}\nfn b() {}\n  fn c() {}\n";
+    expect(isExcerpt("fn a() {}\n// ...\nfn c() {}", source)).toBe(true);
+    expect(isExcerpt("fn c() {}\n// ...\nfn a() {}", source)).toBe(false);
+    expect(isExcerpt("fn a() {}\nfn c() {}", source)).toBe(false);
+    expect(isExcerpt("fn a()", source)).toBe(false);
+    expect(isExcerpt("", source)).toBe(false);
+  });
+
+  test("escape code when they mark keywords", () => {
+    expect(highlight('let a = "<b>" // <i>', "blood").text).toBe("<b>let</b> a = <q>&#34;&#60;b&#62;&#34;</q> <i>// &#60;i&#62;</i>");
+  });
+});
+
+describe("parity", () => {
+  test("counts each crate as not started without parity.json", async () => {
+    const { found, crates } = await readParity("/nonexistent");
+    expect(found).toBe(false);
+    expect(crates.length).toBe(28);
+    expect(crates.every((c) => c.status === "todo" && c.ported === 0)).toBe(true);
+  });
+
+  test("reads parity.json", async () => {
+    const folder = await mkdtemp(join(tmpdir(), "parity-"));
+    const row = { name: "subspace-core", source: "services/core", rust_lines: 9, rust_tests: 4, ported_tests: 1, status: "partial", note: "Paths only." };
+    const write = (rows: object[]) => Bun.write(join(folder, "parity.json"), JSON.stringify({ crates: rows }));
+    await write([{ ...row, name: "subspace-framework", source: "src", status: "dropped" }, row]);
+    const { found, crates } = await readParity(folder);
+    expect(found).toBe(true);
+    expect(crates.map((c) => [c.name, c.layer, c.status, c.ported])).toEqual([
+      ["subspace-core", "services", "partial", 1],
+      ["subspace-framework", "facade", "dropped", 1],
+    ]);
+    await Bun.write(join(folder, "services/core/package.blood"), "");
+    await write([{ ...row, status: "todo", ported_tests: 0 }]);
+    expect((await readParity(folder)).crates[0]).toMatchObject({ status: "partial", ported: undefined });
+    await write([{ ...row, status: "done" }]);
+    expect(readParity(folder)).rejects.toThrow("subspace-core");
+  });
+
+  test("fills a tube only for merged work", () => {
+    expect(share({ status: "todo", tests: 10, ported: 0 })).toBe(0);
+    expect(share({ status: "partial", tests: 10, ported: 5 })).toBe(0.5);
+    expect(share({ status: "ported", tests: 10, ported: 9 })).toBe(1);
+  });
+
+  test("puts a crate after the crates that it uses", () => {
+    expect(portingOrder([{ name: "c", deps: ["b"] }, { name: "a", deps: [] }, { name: "b", deps: ["a", "outside"] }])).toEqual([["a"], ["b"], ["c"]]);
+    expect(() => portingOrder([{ name: "a", deps: ["b"] }, { name: "b", deps: ["a"] }])).toThrow("cycle");
+  });
+});
+
+test("the pages build with no merged pull request, parity.json or ability", async () => {
+  const dist = await mkdtemp(join(tmpdir(), "site-"));
+  const commits = await readCommits();
+  const site: Site = {
+    ...(await readParity("/nonexistent").then((p) => ({ crates: p.crates, parityFound: p.found }))),
+    entries: await makeEntries(commits, [], dist),
+    examples: [],
+    abilities: await readAbilities("/nonexistent"),
+    commit: commits[0]!.sha,
+    builtAt: new Date(0),
+    themeScript: "",
+  };
+  const pages = await renderPages(site);
+  expect([...pages.keys()].sort()).toEqual(["changelog/index.html", "design/index.html", "icon.svg", "index.html", "process/index.html"]);
+  expect(pages.get("index.html")).toContain("0 of 28 crates ported");
+  for (const page of pages.values()) expect(page).not.toContain("{{");
+});

@@ -1,0 +1,97 @@
+/// A fixture product for tests, here and in the packages above: the Subspace App's identity,
+/// themes and board list as plain data.
+namespace product.fixture
+
+/// The fixture's product id and binary name.
+pub const ID: str = "subspace"
+
+/// The repository the fixture's updates come from.
+pub const RELEASE_REPOSITORY: str = "example-org/example-app"
+
+const THEMES: [str; 26] = [
+    "one-dark",
+    product.DEFAULT_THEME_DOCUMENT,
+    "subspace-channel",
+    "macos-classic-dark-remix",
+    "twilight-two",
+    "adventure",
+    "alduin",
+    "asciinema",
+    "aurora",
+    "ayu",
+    "catppuccin",
+    "everforest",
+    "fahrenheit",
+    "flexoki",
+    "gruvbox",
+    "harper",
+    "hybrid",
+    "jellybeans",
+    "kibble",
+    "macos-classic",
+    "mellifluous",
+    "molokai",
+    "solarized",
+    "spaceduck",
+    "tokyonight",
+    "twilight",
+]
+
+/// The fixture on `channel`: the display name, bundle id, icons and release stream follow it.
+///
+/// The Rust fixture enables its development boards only in debug builds, which is how its tests
+/// run. Blood has no build-profile constant, so they are always enabled here.
+pub fn descriptor(channel: product.Channel) -> product.Descriptor {
+    let display_name = channel.display_name("Subspace")
+    let update = product.UpdateSource {
+        repository: RELEASE_REPOSITORY,
+        tag_prefix: "subspace-desktop-v",
+        archive_prefix: ID,
+        app_bundle: product.asset_stem(display_name),
+        token_variable: "SUBSPACE_GITHUB_TOKEN",
+        channel,
+        exclusive: false,
+    }
+    product.Descriptor {
+        id: ID,
+        binary_name: ID,
+        display_name,
+        bundle_id: channel.bundle_id("com.example.subspace"),
+        release_repository: RELEASE_REPOSITORY,
+        icon_paths: icon_paths(channel),
+        themes: [theme.clone() for theme in THEMES],
+        default_theme: .Some(product.DEFAULT_THEME),
+        boards: boards(),
+        update: .Some(update),
+    }
+}
+
+/// The fixture on `channel`, validated.
+pub fn product(channel: product.Channel) -> product.Product fails { product.Error } {
+    descriptor(channel).validate()?
+}
+
+priv fn boards() -> Vec<product.BoardDescriptor> {
+    let boards = [
+        board("github", true),
+        board("github-copilot-agents", false),
+        board("irc", true),
+        board("issues", true),
+    ]
+    if std.os.target() is .MacOs && std.os.host_cpu() is .Aarch64 { boards.push(board("space-lab", true)) }
+    boards.push(board("actions", false))
+    boards.push(board("component-gallery", true))
+    boards
+}
+
+priv fn board(id: str, default_enabled: bool) -> product.BoardDescriptor {
+    product.BoardDescriptor { id: id.clone(), default_enabled }
+}
+
+priv fn icon_paths(channel: product.Channel) -> Vec<str> {
+    if channel == .Nightly {
+        ["assets/subspace-nightly.icns", "assets/subspace-nightly.ico", "assets/subspace-nightly.svg"]
+    } else {
+        ["assets/subspace.icns", "assets/subspace.ico", "assets/subspace-app.svg"]
+    }
+}

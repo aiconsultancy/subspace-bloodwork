@@ -1,0 +1,123 @@
+namespace core.search
+
+/// Invented items, mapped as a board maps its items: the short title, the parent's short title,
+/// and type, state and person.
+priv fn index() -> Index {
+    Index.new(items())
+}
+
+priv fn items() -> Vec<Document> {
+    [
+        item(1204258, "Write the crew onboarding guide for the job board", "", "Product Backlog Item", "New"),
+        item(1204302, "Add a reader role to the sample module", "Write the crew onboarding guide for the job board", "Task", "To Do"),
+        item(1258950, "Plan the job route for the harbour demo", "", "Task", "Done"),
+        item(1259313, "Tidy the sample lint rules", "", "Task", "To Do"),
+    ]
+}
+
+priv fn item(id: u64, title: str, parent: str, kind: str, state: str) -> Document {
+    Document {
+        id: "$id",
+        number: .Some(id),
+        title: title.clone(),
+        parent: parent.clone(),
+        meta: "$kind $state Doe, Jane",
+    }
+}
+
+priv fn ids(index: Index, query: str) -> Vec<str> {
+    index.search(query, 20).map({ hit => index.docs()[hit.index].id.clone() })
+}
+
+test "tokenize lowercases strips accents and stop words" {
+    let cafe: Vec<str> = ["cafe", "onboarding", "ops"]
+    assert tokenize("The Café-Onboarding of Ops") == cafe
+    let wide: Vec<str> = ["file", "wide"]
+    // NFKD folds compatibility forms.
+    assert tokenize("ﬁle Ｗide") == wide
+}
+
+test "the last word matches as a prefix while typing" {
+    let index = index()
+    assert ids(index, "onbo")[0] == "1204258"
+    // "job" is a whole term, so it matches exactly, not as a prefix; matching both words (the
+    // child through its parent's title) outranks matching one.
+    let both: Vec<str> = ["1204258", "1204302", "1258950"]
+    assert ids(index, "job onbo") == both
+}
+
+test "parent titles make children findable below the parent" {
+    let expected: Vec<str> = ["1204258", "1204302"]
+    assert ids(index(), "onboarding") == expected
+}
+
+test "items matching more words rank first" {
+    assert ids(index(), "harbour route")[0] == "1258950"
+}
+
+test "numbers match ids by prefix and exact ids rank first" {
+    let index = index()
+    assert ids(index, "1258950")[0] == "1258950"
+    assert ids(index, "#1258950")[0] == "1258950"
+    let one: Vec<str> = ["1204302"]
+    assert ids(index, "12043") == one
+}
+
+test "empty queries return nothing and the limit holds" {
+    let index = index()
+    assert ids(index, "  ").is_empty()
+    assert ids(index, "the of").is_empty()
+    assert index.search("task", 2).len() == 2
+}
+
+test "ids compare numbers as numbers" {
+    assert natural_cmp("item-9", "item-10") is .Less
+    assert natural_cmp("a", "B") is .Less
+}
+
+test "inverted postings match bm25f exact prefix and revision semantics" {
+    let first = index()
+    let kept = items()
+    kept.truncate(3)
+    let second = Index.new(move kept)
+    assert first.revision() != second.revision()
+    assert second.revision() > first.revision()
+
+    let prefix_hits = first.search("onbo", 10)
+    let exact_hits = first.search("onboarding ", 10)
+    assert prefix_hits.len() == exact_hits.len()
+    for i in 0..prefix_hits.len() {
+        assert prefix_hits[i].index == exact_hits[i].index
+        let difference = prefix_hits[i].score - exact_hits[i].score
+        assert difference < 1e-12 && difference > -1e-12
+    }
+
+    // Exact term with trailing space does not expand to longer prefixed terms.
+    let plural: Vec<Document> = [
+        Document { id: "1", title: "job" },
+        Document { id: "2", title: "jobs" },
+    ]
+    let with_plural = Index.new(move plural)
+    let one: Vec<str> = ["1"]
+    assert ids(with_plural, "job ") == one
+    let both: Vec<str> = ["1", "2"]
+    assert ids(with_plural, "job") == both
+
+    // Removing the fourth document drops its match from the rebuilt index.
+    let lint: Vec<str> = ["1259313"]
+    assert ids(first, "lint") == lint
+    assert ids(second, "lint").is_empty()
+}
+
+test "fold strips decomposed and precomposed accents alike" {
+    assert fold("Cafe\u{301} ÉTÉ Ǘ Ά Й ½ İ") == "cafe ete u α и 1⁄2 i"
+}
+
+test "unicode white space ends a word and surrounds a number" {
+    let index = Index.new(items())
+    let one: Vec<str> = ["1204302"]
+    assert ids(index, "\u{3000}#12043\u{A0}") == one
+    let plural: Vec<Document> = [Document { id: "2", title: "jobs" }, Document { id: "1", title: "job" }]
+    let only: Vec<str> = ["1"]
+    assert ids(Index.new(move plural), "job\u{A0}") == only
+}

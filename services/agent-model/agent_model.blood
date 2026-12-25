@@ -1,0 +1,46 @@
+/// Records shared by chat runtimes and reusable dashboard UI. No runtime or UI dependencies.
+namespace agent_model
+
+/// A piece of context the user attached to a chat.
+@derive(Eq, Show)
+pub struct ContextRef {
+    pub key: str
+    pub label: str
+    pub content: str
+}
+
+/// A saved conversation of the current account.
+@derive(Default, Eq, Show)
+pub struct SessionSummary {
+    pub id: str
+    /// The session name, else a title cleaned from its summary.
+    pub title: str
+    /// How long ago the session changed, ready to show, such as "5 min ago".
+    pub modified: str
+    /// ISO 8601 modification time, as the SDK reported it, for grouping.
+    pub modified_at: str
+    /// ISO 8601 creation time, as the SDK reported it.
+    pub created_at: str
+}
+
+/// One draft's total encoded image budget in bytes, matching the private
+/// attachment-workspace budget.
+pub const DRAFT_ATTACHMENT_LIMIT: u64 = 20 * 1024 * 1024
+
+/// An image kept in the chat draft until the user explicitly submits it.
+/// The draft owns the bytes: move the attachment to submit it, and return it
+/// in the refusal so that a rejected draft keeps its payload without a copy.
+@derive(Eq)
+pub struct ImageAttachment {
+    pub id: u64
+    pub data: Vec<u8>
+    pub mime_type: str
+    pub display_name: str
+}
+
+/// Shows the byte count, never the image bytes.
+impl std.Show for ImageAttachment {
+    fn show(x: Self, mut s: str) {
+        s.push("ImageAttachment { id: ${x.id}, bytes: ${x.data.len()}, mime_type: ${x.mime_type}, display_name: ${x.display_name} }")
+    }
+}

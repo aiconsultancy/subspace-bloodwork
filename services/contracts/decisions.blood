@@ -1,0 +1,65 @@
+/// Navigation to a decision by its project-scoped reference. The answering
+/// board opens and reads the decision in its own scope.
+namespace contracts.decisions
+
+pub const CONTRACT: contracts.Contract = contracts.Contract { name: "decisions", version: 1 }
+
+/// Navigation capability used by the host's board navigation broker.
+@derive(Copy, Eq)
+pub struct OpenDecision {}
+
+impl contracts.Request<()> for OpenDecision {
+    fn key() -> contracts.MessageKey { CONTRACT.request("open") }
+}
+
+priv const LINK_PREFIX: str = "subspace-decision:"
+priv const COMMENT: str = "#comment="
+
+/// A decision reference such as `D-00042-EXA`, ignoring ASCII case.
+pub fn is_identifier(identifier: str) -> bool {
+    let parts = identifier.split("-")
+    if parts.len() != 3 { return false }
+    let number: [u8] = parts[1]
+    let key: [u8] = parts[2]
+    parts[0].eq_ignore_ascii_case("D")
+        && number.len() >= 5 && number.len() <= 10 && number.all { b => std.text.is_ascii_digit(b) }
+        && key.len() >= 2 && key.len() <= 10 && std.text.is_ascii_alpha(key[0])
+        && key.all { b => std.text.is_ascii_alnum(b) }
+}
+
+pub fn link(identifier: str) -> Option<str> {
+    if is_identifier(identifier) { .Some("$LINK_PREFIX$identifier") } else { .None }
+}
+
+pub fn from_link(link: str) -> Option<str> {
+    let identifier = link.strip_prefix(LINK_PREFIX) ?? return .None
+    if is_identifier(identifier) { .Some(identifier) } else { .None }
+}
+
+priv fn is_comment_id(id: str) -> bool {
+    let bytes: [u8] = id
+    bytes.len() >= 1 && bytes.len() <= 128
+        && bytes.all { b => std.text.is_ascii_alnum(b) || b == '-' || b == '_' }
+}
+
+/// One comment on a decision. This is a navigation reference only: the receiver
+/// reads the comment under its own account.
+@derive(Eq, Show)
+pub struct CommentRef {
+    pub identifier: str
+    pub comment: str
+}
+
+pub fn CommentRef.link(target: CommentRef) -> Option<str> {
+    if !is_comment_id(target.comment) { return .None }
+    let base = link(target.identifier)?
+    .Some("$base$COMMENT${target.comment}")
+}
+
+/// Accepts a single comment fragment on a valid decision reference.
+pub fn CommentRef.from_link(url: str) -> Option<CommentRef> {
+    let parts = (try url.split_once(COMMENT)).ok()?
+    let identifier = from_link(parts.before)?
+    if !is_comment_id(parts.after) { return .None }
+    .Some(CommentRef { identifier, comment: parts.after })
+}

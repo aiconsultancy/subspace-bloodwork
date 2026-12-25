@@ -1,0 +1,34 @@
+namespace product
+
+priv fn stable_source() -> UpdateSource {
+    UpdateSource {
+        repository: "example-org/example-app",
+        tag_prefix: "subspace-desktop-v",
+        archive_prefix: "subspace",
+        app_bundle: "Subspace",
+        token_variable: "SUBSPACE_GITHUB_TOKEN",
+        channel: .Stable,
+        exclusive: false,
+    }
+}
+
+test "a complete source is accepted unchanged" {
+    stable_source().validate()?
+}
+
+test "each unsafe field is rejected by name" {
+    let cases: Vec<(UpdateSource, str)> = [
+        (UpdateSource { repository: "no-slash", ..stable_source() }, "no-slash"),
+        (UpdateSource { repository: "a/b/c", ..stable_source() }, "a/b/c"),
+        (UpdateSource { repository: "owner/../x", ..stable_source() }, "owner/../x"),
+        (UpdateSource { tag_prefix: "", ..stable_source() }, ""),
+        (UpdateSource { tag_prefix: "/abs/v", ..stable_source() }, "/abs/v"),
+        (UpdateSource { tag_prefix: "tools/../v", ..stable_source() }, "tools/../v"),
+        (UpdateSource { archive_prefix: "a b", ..stable_source() }, "a b"),
+        (UpdateSource { app_bundle: "Sub/space", ..stable_source() }, "Sub/space"),
+        (UpdateSource { token_variable: "lower_case", ..stable_source() }, "lower_case"),
+    ]
+    for case in cases {
+        assert (try case.0.validate()).err() == .Some(.UnsafeUpdateSource(case.1.clone()))
+    }
+}

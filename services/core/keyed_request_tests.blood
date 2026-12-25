@@ -1,0 +1,24 @@
+namespace core.keyed_request
+
+test "only the latest attempt for the current target is accepted" {
+    let lane = KeyedRequest.new()
+    let first = lane.begin("first")
+    assert first.key == "first"
+    assert lane.is_current(first)
+    let second = lane.begin("first")
+    assert !lane.is_current(first)
+    assert lane.is_current(second)
+    let third = lane.begin("other")
+    assert !lane.is_current(second)
+    assert lane.is_current(third)
+}
+
+test "invalidation rejects an attempt even if its target returns" {
+    let lane = KeyedRequest.new()
+    let old = lane.begin("target")
+    lane.invalidate()
+    assert !lane.is_current(old)
+    let fresh = lane.begin("target")
+    assert !lane.is_current(old)
+    assert lane.is_current(fresh)
+}

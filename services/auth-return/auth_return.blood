@@ -1,0 +1,117 @@
+/// Fixed browser return copy and artwork, shared by identity providers.
+/// Only the caller knows when an exchange has actually completed.
+namespace auth_return
+
+@derive(Copy, Eq, Show, std.Variants)
+pub enum State {
+    Completing
+    Succeeded
+    Cancelled
+    TimedOut
+    Failed
+    NotFound
+}
+
+/// The heading and the sentence below it.
+priv struct Wording {
+    title: str
+    message: str
+}
+
+priv fn wording(state: State) -> Wording {
+    match state {
+        .Completing => Wording {
+            title: "Completing sign-in",
+            message: "Subspace is checking your account. Keep Subspace open.",
+        }
+        .Succeeded => Wording {
+            title: "Signed in to Subspace",
+            message: "You can close this tab and return to Subspace.",
+        }
+        .Cancelled => Wording {
+            title: "Sign-in cancelled",
+            message: "Your account has not changed. Return to Subspace when you are ready to try again.",
+        }
+        .TimedOut => Wording {
+            title: "Sign-in timed out",
+            message: "Return to Subspace and choose Sign in again.",
+        }
+        .Failed => Wording {
+            title: "Sign-in did not finish",
+            message: "Return to Subspace to see why and try again.",
+        }
+        .NotFound => Wording {
+            title: "Not found",
+            message: "This address only completes a Subspace sign-in.",
+        }
+    }
+}
+
+/// The page for `state`. It is self-contained: it works offline and sends no
+/// request, so the OAuth callback URL reaches no other host. No provider
+/// message, code or token can enter it.
+pub fn page(state: State) -> str {
+    let Wording { title, message } = wording(state)
+    let logo = std.enc.base64_str(LOGO_SVG, .Standard)
+    """
+    <!doctype html>
+    <html lang="en">
+      <head>
+        <meta charset="utf-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <meta name="color-scheme" content="dark">
+        <title>$title</title>
+        <style>
+          :root {
+            color-scheme: dark;
+            --surface: #111111;
+            --text: #f0efed;
+            --secondary: #cccac7;
+          }
+          body {
+            margin: 0;
+            background: var(--surface);
+            color: var(--text);
+            font: 16px/1.5 -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+          }
+          main {
+            width: min(34rem, calc(100% - 3rem));
+            margin: clamp(4rem, 18vh, 9rem) auto 3rem;
+            text-align: center;
+          }
+          .brands {
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            gap: 1.25rem;
+            margin-bottom: 2rem;
+          }
+          .brands img { display: block; max-width: 100%; }
+          h1 { margin: 0; font-size: clamp(1.6rem, 5vw, 2rem); line-height: 1.2; }
+          p { margin: 1rem 0 0; color: var(--secondary); }
+          ::selection { background: #3cf0ff; color: var(--surface); }
+        </style>
+      </head>
+      <body>
+        <main>
+          <div class="brands">
+            <img src="data:image/svg+xml;base64,$logo" alt="Subspace" width="64" height="64">
+          </div>
+          <h1>$title</h1>
+          <p>$message</p>
+        </main>
+      </body>
+    </html>
+
+    """
+}
+
+/// Fixed script that changes a streamed return page to `state`. The nonce
+/// belongs to the HTTP response, never to the OAuth exchange. No request value
+/// is rendered.
+pub fn completion_script(state: State) -> str {
+    let copy = wording(state)
+    let title = std.json.encode(copy.title)
+    let message = std.json.encode(copy.message)
+    "document.title=$title;document.querySelector('h1').textContent=$title;document.querySelector('main p').textContent=$message;"
+}

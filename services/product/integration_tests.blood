@@ -1,0 +1,19 @@
+namespace product
+
+test "branch versions are integration builds and channels are not" {
+    let branches: [str; 6] = ["feat-subspace-desktop", "nightly-fix", "beta-2", "fix-123", "123", "--topic"]
+    for slug in branches { assert is_integration_version("0.3.0-$slug.202611151345.gabc1234") }
+    let others: [str; 7] = ["stable", "nightly", "alpha", "beta", "Feat", "01", ""]
+    for slug in others { assert !is_integration_version("0.3.0-$slug.202611151345.gabc1234") }
+}
+
+test "other versions do not disable updates" {
+    let versions: [str; 5] = [
+        "0.2.1",
+        "0.3.0-dev",
+        "0.3.0-feat-topic.1.gabc1234",
+        "0.3.0-feat-topic.202611151345.gABC1234",
+        "0.3.0-feat-topic.202611151345.gabc1234+build",
+    ]
+    for version in versions { assert !is_integration_version(version) }
+}

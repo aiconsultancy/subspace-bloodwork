@@ -1,0 +1,6 @@
+/// What a chart shows, and where a chart comes from: the chart model, the
+/// Chart.js conversion and the Flint compiler.
+Package {
+    name: "charts"
+    caps: []
+}

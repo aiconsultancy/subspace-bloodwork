@@ -1,0 +1,205 @@
+/// The claims in `parity.json`, and the checks that refuse a false one.
+namespace port_check
+
+/// How far the port of one crate is.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Status {
+    /// There is no Blood package.
+    Todo
+    /// There is a Blood package, and the note says what is missing.
+    Partial
+    /// The Blood package does what the crate does.
+    Ported
+    /// Something else in Blood does this work. The note names it.
+    Replaced
+    /// The port does not need it. The note says why.
+    Dropped
+}
+
+pub fn Status.as_str(status: Status) -> str {
+    match status {
+        .Todo => "todo",
+        .Partial => "partial",
+        .Ported => "ported",
+        .Replaced => "replaced",
+        .Dropped => "dropped",
+    }
+}
+
+/// Whether the claim needs a package in this repository.
+priv fn Status.has_package(status: Status) -> bool { status == .Partial || status == .Ported }
+
+/// One crate of the Rust workspace.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Row {
+    /// The crate's name.
+    pub name: str
+    /// Its folder in the Rust workspace; `src` for the crate at the root.
+    pub source: str
+    /// The folder of its Blood package, whether or not the package is there yet.
+    @std.Json(omit_empty)
+    pub target: Option<str>
+    /// The name of its Blood package.
+    @std.Json(omit_empty)
+    pub package: Option<str>
+    /// Lines in the crate's `.rs` files, tests included.
+    pub rust_lines: u64
+    pub rust_tests: u64
+    /// Rust tests that have a Blood test with the same name.
+    pub ported_tests: u64
+    pub status: Status
+    /// The reason for the status.
+    @std.Json(omit_empty)
+    pub note: str = ""
+}
+
+/// The Rust workspace the numbers come from.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Origin {
+    pub repository: str
+    pub path: str
+    pub commit: str
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Parity {
+    pub origin: Origin
+    /// The crates to port. Totals count these only.
+    pub crates: Vec<Row>
+    /// Copies of other projects in the Rust workspace, which the port does not count.
+    pub vendored: Vec<Row>
+}
+
+/// Each false claim in `parity` about the packages in this repository.
+pub fn Parity.problems(parity: Parity, packages: [Package]) -> Vec<str> {
+    let problems: Vec<str> = []
+    let names = Set.new<str>()
+    let sources = Set.new<str>()
+    let targets = Set.new<str>()
+    for row in parity.crates {
+        if !names.insert(row.name.clone()) { problems.push("${row.name}: listed twice") }
+        if !sources.insert(row.source.clone()) { problems.push("${row.name}: ${row.source} is listed twice") }
+        if row.target is .Some(target) && !targets.insert(target.clone()) {
+            problems.push("${row.name}: $target is the target of two crates")
+        }
+        add_row_problems(row, find_package(packages, row.target), mut problems)
+    }
+    for row in parity.vendored {
+        if !names.insert(row.name.clone()) { problems.push("${row.name}: listed twice") }
+        if row.status != .Replaced { problems.push("${row.name}: a vendored crate must be replaced") }
+        add_row_problems(row, .None, mut problems)
+    }
+    problems
+}
+
+priv fn find_package(packages: [Package], folder: Option<str>) -> Option<Package> {
+    let .Some(wanted) = folder else { return .None }
+    for package in packages { if package.folder == wanted { return .Some(package.clone()) } }
+    .None
+}
+
+priv fn add_row_problems(row: Row, package: Option<Package>, mut out: Vec<str>) {
+    let name = row.name
+    let status = row.status.as_str()
+    if row.ported_tests > row.rust_tests {
+        out.push("$name: claims ${row.ported_tests} ported tests of ${row.rust_tests}")
+    }
+    if row.target.is_some() != row.package.is_some() { out.push("$name: give both target and package, or neither") }
+    if row.note.is_empty() && (row.status is .Partial | .Replaced | .Dropped) {
+        out.push("$name: $status needs a note")
+    }
+    if row.note.is_empty() && row.status == .Ported && row.ported_tests < row.rust_tests {
+        out.push("$name: ported with ${row.ported_tests} of ${row.rust_tests} tests needs a note")
+    }
+    if !row.status.has_package() {
+        if row.ported_tests > 0 { out.push("$name: $status cannot have ported tests") }
+        if package is .Some(found) { out.push("$name: $status, but ${found.folder} has a package") }
+        return
+    }
+    let .Some(found) = package else {
+        out.push("$name: $status, but there is no package in ${row.target ?? "its target"}")
+        return
+    }
+    if row.package != .Some(found.manifest.name.clone()) {
+        out.push("$name: ${found.folder} holds the package ${found.manifest.name}, not ${row.package ?? "a named one"}")
+    }
+    if row.ported_tests > found.tests.len() {
+        out.push("$name: claims ${row.ported_tests} ported tests; ${found.folder} runs ${found.tests.len()}")
+    }
+}
+
+/// The Rust tests in `names` that no title in `titles` matches. A title matches when it is the
+/// name with spaces, with or without ` (..)` after it for a name used in two modules.
+pub fn unmatched_tests(names: [str], titles: [str]) -> Vec<str> {
+    let left = Map.new<str, u64>()
+    for title in titles {
+        let end = title.find(" (") ?? title.len()
+        let key = title[0..end].clone()
+        let count = left.get_cloned(key) ?? 0
+        left.insert(key, count + 1)
+    }
+    let missing: Vec<str> = []
+    for name in names {
+        let key = name.replace("_", " ")
+        let count = left.get_cloned(key) ?? 0
+        if count == 0 { missing.push(name.clone()) } else { left.insert(key, count - 1) }
+    }
+    missing
+}
+
+/// Each number in `parity` that differs from the Rust crates.
+pub fn Parity.source_problems(parity: Parity, crates: [Crate], packages: [Package]) -> Vec<str> {
+    let problems: Vec<str> = []
+    for found in crates {
+        let row = match find_row(parity.crates, found.folder) {
+            .Some(row) => row,
+            .None => match find_row(parity.vendored, found.folder) {
+                .Some(row) => row,
+                .None => {
+                    problems.push("${found.folder}: a Rust crate that parity.json does not list")
+                    continue
+                },
+            },
+        }
+        if row.rust_lines != found.lines { problems.push("${row.name}: has ${found.lines} Rust lines, not ${row.rust_lines}") }
+        if row.rust_tests != found.tests.len() {
+            problems.push("${row.name}: has ${found.tests.len()} Rust tests, not ${row.rust_tests}")
+        }
+        let .Some(package) = find_package(packages, row.target) else { continue }
+        let missing = unmatched_tests(found.tests, package.tests)
+        let matched = found.tests.len() - missing.len()
+        if row.ported_tests != matched {
+            problems.push("${row.name}: claims ${row.ported_tests} ported tests; $matched have a Blood test with the same name")
+        }
+    }
+    problems
+}
+
+priv fn find_row(rows: [Row], source: str) -> Option<Row> {
+    for row in rows { if row.source == source { return .Some(row.clone()) } }
+    .None
+}
+
+/// One line with the totals of the crates to port.
+pub fn Parity.summary(parity: Parity) -> str {
+    let ported: u64 = 0
+    let partial: u64 = 0
+    let settled: u64 = 0
+    let tests: u64 = 0
+    let ported_tests: u64 = 0
+    for row in parity.crates {
+        match row.status {
+            .Ported => ported += 1,
+            .Partial => partial += 1,
+            .Replaced | .Dropped => settled += 1,
+            .Todo => (),
+        }
+        tests += row.rust_tests
+        ported_tests += row.ported_tests
+    }
+    "${parity.crates.len()} crates: $ported ported, $partial partial, $settled replaced or dropped; $ported_tests of $tests tests ported"
+}

@@ -1,0 +1,18 @@
+/// Product identity, command-alias validation and the configuration path contract. This package
+/// stores no credentials and knows no UI.
+///
+/// Port of the Rust crate `subspace-product`. A product declares a [[Descriptor]];
+/// [[Descriptor.validate]] turns it into a [[Product]] whose names are safe to put in paths,
+/// commands and URLs. [[Naming]] holds the two choices a process makes once: its release channel
+/// and its data directory name.
+namespace product
+
+/// The Subspace Framework's version. A product has its own version and keeps this value for
+/// shared-shell attribution. It is the version of the Rust release this port tracks.
+pub const SUBSPACE_VERSION: str = "0.22.1"
+
+/// The framework's default theme variant, by its display name.
+pub const DEFAULT_THEME: str = "Cupertino Dark"
+
+/// The bundled theme document that contains [[DEFAULT_THEME]].
+pub const DEFAULT_THEME_DOCUMENT: str = "cupertino"

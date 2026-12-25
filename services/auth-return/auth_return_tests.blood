@@ -1,0 +1,24 @@
+namespace auth_return
+
+test "every outcome uses the same self contained branded page" {
+    for state in State.values() {
+        let html = page(state)
+        assert html.contains("alt=\"Subspace\"")
+        assert !html.contains("src=\"http")
+        assert html.split("src=\"data:image/svg+xml;base64,").len() == 2
+        assert html.contains("<h1>${wording(state).title}</h1>")
+        assert html.contains("<p>${wording(state).message}</p>")
+    }
+    assert !page(.Completing).contains("Signed in to Subspace")
+}
+
+test "the embedded logo is the service-owned SVG" {
+    let html = page(.Succeeded)
+    let encoded = html.split("base64,")[1].split("\"")[0].clone()
+    assert std.enc.base64_decode_vec(encoded, .Standard)?.to_str()? == LOGO_SVG
+    assert LOGO_SVG.len() == 568
+}
+
+test "the completion script quotes its fixed copy as JSON strings" {
+    assert completion_script(.TimedOut) == "document.title=\"Sign-in timed out\";document.querySelector('h1').textContent=\"Sign-in timed out\";document.querySelector('main p').textContent=\"Return to Subspace and choose Sign in again.\";"
+}

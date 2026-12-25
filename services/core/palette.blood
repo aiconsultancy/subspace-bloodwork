@@ -1,0 +1,205 @@
+/// Command palette logic: command matching, match highlighting and the recent items list.
+namespace core.palette
+
+priv const FIRST_LABEL_WORD_PREFIX_SCORE: u64 = 10
+priv const LABEL_WORD_PREFIX_SCORE: u64 = 8
+priv const KEYWORD_PREFIX_SCORE: u64 = 5
+priv const LABEL_SUBSTRING_SCORE: u64 = 3
+
+/// How well `query` matches a command's label and keywords; 0 is no match.
+///
+/// Every query word must match: a prefix of the label's first word scores highest, then a prefix
+/// of another label word, then a keyword prefix, then a substring of the label. A query that fails
+/// falls back to a subsequence of the label.
+pub fn command_score(label: str, keywords: str, query: str) -> u64 {
+    let words = split_blank(std.text.lower(query))
+    if words.is_empty() {
+        return 1
+    }
+    let lowered = std.text.lower(label)
+    let label_words: Vec<str> = []
+    for part in split_runs(lowered, { c => std.text.is_alphanumeric(c) || c == '@' || c == '`' || c == '?' }) {
+        if part.matched {
+            label_words.push(part.text.clone())
+        }
+    }
+    let keyword_words = split_blank(std.text.lower(keywords))
+
+    let total: u64 = 0
+    for word in words {
+        let best = score_word(label_words, keyword_words, lowered, word)
+        if best == 0 {
+            total = 0
+            break
+        }
+        total += best
+    }
+    if total > 0 {
+        return total
+    }
+    let needle = ""
+    for word in words {
+        needle.push(word)
+    }
+    if is_subsequence(needle, lowered) { 1 } else { 0 }
+}
+
+priv fn score_word(label_words: Vec<str>, keywords: Vec<str>, label: str, word: str) -> u64 {
+    if !label_words.is_empty() && label_words[0].starts_with(word) {
+        FIRST_LABEL_WORD_PREFIX_SCORE
+    } else if label_words.any({ w => w.starts_with(word) }) {
+        LABEL_WORD_PREFIX_SCORE
+    } else if keywords.any({ w => w.starts_with(word) }) {
+        KEYWORD_PREFIX_SCORE
+    } else if label.contains(word) {
+        LABEL_SUBSTRING_SCORE
+    } else {
+        0
+    }
+}
+
+/// The words of `text`, split at Unicode white space.
+priv fn split_blank(text: str) -> Vec<str> {
+    let words: Vec<str> = []
+    for part in split_runs(text, { c => !std.text.is_whitespace(c) }) {
+        if part.matched {
+            words.push(part.text.clone())
+        }
+    }
+    words
+}
+
+priv fn is_subsequence(needle: str, haystack: str) -> bool {
+    let at: u64 = 0
+    for c in haystack.chars() {
+        if at < needle.len() {
+            let wanted = std.text.decode_char(needle, at)
+            if wanted.c == c {
+                at += wanted.len
+            }
+        }
+    }
+    !needle.is_empty() && at == needle.len()
+}
+
+@derive(Copy)
+priv struct Scored {
+    priv index: u64
+    priv score: u64
+}
+
+/// The positions of the commands that match `query`, best first; ties keep the given order.
+/// `fields` gives a command's label and keywords.
+pub fn filter_commands<T>(commands: [T], query: str, fields: T -> (str, str)) -> Vec<u64> {
+    let scored: Vec<Scored> = []
+    for index in 0..commands.len() {
+        let (label, keywords) = fields(commands[index])
+        let score = command_score(label, keywords, query)
+        if score > 0 {
+            scored.push(Scored { index, score })
+        }
+    }
+    scored.sort_by({ a, b => std.Ord.cmp(b.score, a.score) })
+    scored.map({ entry => entry.index })
+}
+
+/// A piece of text, marked where it matches the query.
+@derive(Eq, Show)
+pub struct Run {
+    pub text: str
+    pub hit: bool
+}
+
+/// Splits `text` into plain and matched runs: a word is matched where it starts with a query word.
+pub fn highlight_runs(text: str, query: str) -> Vec<Run> {
+    let words = core.search.tokenize(query)
+    let runs: Vec<Run> = []
+    if words.is_empty() {
+        runs.push(Run { text: text.clone(), hit: false })
+        return runs
+    }
+    for part in split_runs(text, { c => std.text.is_alphanumeric(c) }) {
+        let folded = core.search.fold(part.text)
+        let length: u64 = 0
+        for word in words {
+            if folded.starts_with(word) {
+                length = std.num.max(length, std.text.char_count(word))
+            }
+        }
+        let chars = std.text.char_count(part.text)
+        // Accents fold to the same length for common Latin text; else mark the whole word.
+        let cut = if std.text.char_count(folded) == chars {
+            length
+        } else if length > 0 {
+            chars
+        } else {
+            0
+        }
+        let at: u64 = part.text.len()
+        let seen: u64 = 0
+        for (i, _) in part.text.char_indices() {
+            if seen == cut {
+                at = i
+                break
+            }
+            seen += 1
+        }
+        push_run(mut runs, part.text[0..at].clone(), true)
+        push_run(mut runs, part.text[at..part.text.len()].clone(), false)
+    }
+    runs
+}
+
+priv fn push_run(mut runs: Vec<Run>, move part: str, hit: bool) {
+    if part.is_empty() {
+        return
+    }
+    let count = runs.len()
+    if count > 0 && runs[count - 1].hit == hit {
+        runs[count - 1].text.push(part)
+    } else {
+        runs.push(Run { text: move part, hit })
+    }
+}
+
+priv struct Part {
+    priv text: str
+    priv matched: bool
+}
+
+/// `text` cut, in order, into alternating runs of characters that `matches` accepts and rejects.
+priv fn split_runs(text: str, matches: std.text.Char -> bool) -> Vec<Part> {
+    let parts: Vec<Part> = []
+    let start: u64 = 0
+    let current = false
+    for (at, c) in text.char_indices() {
+        let matched = matches(c)
+        if at > 0 && matched != current {
+            parts.push(Part { text: text[start..at].clone(), matched: current })
+            start = at
+        }
+        current = matched
+    }
+    if start < text.len() {
+        parts.push(Part { text: text[start..text.len()].clone(), matched: current })
+    }
+    parts
+}
+
+/// Most recent first, no duplicates, at most `max`.
+pub fn push_recent<T: std.Eq + std.Clone>(list: [T], move item: T, max: u64) -> Vec<T> {
+    let out: Vec<T> = []
+    if max == 0 {
+        return out
+    }
+    out.push(item.clone())
+    for other in list {
+        if out.len() == max {
+            break
+        }
+        if other != item {
+            out.push(other.clone())
+        }
+    }
+    out
+}

@@ -1,0 +1,212 @@
+namespace product
+
+priv fn plain_board(id: str) -> BoardDescriptor { BoardDescriptor { id: id.clone(), default_enabled: true } }
+
+priv fn subspace_like() -> Descriptor {
+    Descriptor {
+        id: "subspace",
+        binary_name: "subspace",
+        display_name: "Subspace",
+        bundle_id: "com.example.subspace",
+        release_repository: "example-org/example-app",
+        icon_paths: ["assets/subspace.icns"],
+        themes: ["one-dark"],
+        default_theme: .Some("Subspace One Dark"),
+        boards: [
+            plain_board("actions"),
+            plain_board("github"),
+            plain_board("github-copilot-agents"),
+            plain_board("irc"),
+            plain_board("space-lab"),
+        ],
+    }
+}
+
+priv fn upstream_source() -> UpdateSource {
+    UpdateSource {
+        repository: "fixture/upstream",
+        tag_prefix: "tools/x/v",
+        archive_prefix: "x",
+        app_bundle: "X",
+        token_variable: "SUBSPACE_GITHUB_TOKEN",
+        channel: .Stable,
+        exclusive: false,
+    }
+}
+
+priv fn rejection(descriptor: Descriptor) -> Option<Error> { (try descriptor.validate()).err() }
+
+priv fn theme_ids(product: Product) -> Vec<str> { [theme.as_str().to_owned() for theme in product.themes] }
+
+test "root mount requires exactly one space and prefixed is the default" {
+    let descriptor = Descriptor { id: "example-app", command_mount: .Root, ..subspace_like() }
+    descriptor.boards = []
+    assert rejection(descriptor) == .Some(.RootMountConflict)
+    descriptor.boards = [plain_board("notes"), plain_board("tasks")]
+    assert rejection(descriptor) == .Some(.RootMountConflict)
+    descriptor.boards = [plain_board("notes")]
+    let product = descriptor.validate()?
+    assert product.command_mount == .Root
+    assert product.boards[0].id.as_str() == "notes"
+    assert subspace_like().command_mount == .Prefixed
+    assert std.Default.default<CommandMount>() == .Prefixed
+}
+
+test "validate product accepts a prefixed multi board descriptor" {
+    let product = subspace_like().validate()?
+    assert product.id.as_str() == "subspace"
+    assert product.binary_name.as_str() == "subspace"
+    assert product.display_name == "Subspace"
+    assert product.bundle_id == "com.example.subspace"
+    assert product.icon_paths == ["assets/subspace.icns"]
+    assert product.themes[0].as_str() == "one-dark"
+    assert product.boards[0].aliases.is_empty()
+    assert product.default_theme == "Subspace One Dark"
+    let .Some(board) = product.board_for_command("space-lab") else { fail NotFound {} }
+    assert board.id.as_str() == "space-lab"
+    assert product.boards.len() == 5
+    assert product.commands.contains("actions")
+}
+
+test "board default enabled is propagated without normalization" {
+    let descriptor = subspace_like()
+    descriptor.boards[0].default_enabled = false
+    descriptor.boards[1].default_enabled = true
+    let product = descriptor.validate()?
+    assert !product.boards[0].default_enabled
+    assert product.boards[1].default_enabled
+}
+
+test "duplicate board ids return the conflicting name" {
+    let descriptor = subspace_like()
+    descriptor.boards.push(plain_board("actions"))
+    assert rejection(descriptor) == .Some(.DuplicateIdentity("actions"))
+}
+
+test "duplicate command aliases return the conflicting name" {
+    let descriptor = subspace_like()
+    descriptor.boards[0].aliases.push("github")
+    assert rejection(descriptor) == .Some(.DuplicateAlias("github"))
+}
+
+test "framework root command names are reserved for every product" {
+    let names: [str; 2] = ["mcp", "upgrade"]
+    for name in names {
+        let descriptor = subspace_like()
+        descriptor.boards[0].aliases.push(name.clone())
+        assert rejection(descriptor) == .Some(.ReservedCommand(name.clone()))
+    }
+}
+
+test "release repository is validated even without updates" {
+    let descriptor = subspace_like()
+    descriptor.release_repository = "fixture/fork"
+    let product = descriptor.validate()?
+    assert product.release_repository == "fixture/fork"
+    assert product.update is .None
+    let unsafe_names: [str; 5] = ["", "owner", "owner/name/extra", "owner/../name", "owner/ name"]
+    for name in unsafe_names {
+        descriptor.release_repository = name.clone()
+        let .Some(error) = rejection(descriptor) else { fail NotFound {} }
+        assert error == .UnsafeReleaseRepository(name.clone())
+        assert "$error" == "unsafe release repository '$name'"
+    }
+}
+
+test "update repository must match the release repository" {
+    let descriptor = subspace_like()
+    descriptor.release_repository = "fixture/fork"
+    descriptor.update = .Some(upstream_source())
+    let .Some(error) = rejection(descriptor) else { fail NotFound {} }
+    assert error == .UpdateRepositoryMismatch { repository: "fixture/upstream", release_repository: "fixture/fork" }
+    assert "$error" == "update repository 'fixture/upstream' does not match release repository 'fixture/fork'"
+    descriptor.update = .Some(UpdateSource { repository: "fixture/fork", ..upstream_source() })
+    let product = descriptor.validate()?
+    assert product.release_repository == "fixture/fork"
+    assert product.update == descriptor.update
+}
+
+test "an unsafe update source fails product validation" {
+    let descriptor = subspace_like()
+    descriptor.update = .Some(UpdateSource { token_variable: "bad-name", ..upstream_source() })
+    assert rejection(descriptor) == .Some(.UnsafeUpdateSource("bad-name"))
+    descriptor.update = .None
+    assert descriptor.validate()?.update == .None
+}
+
+test "unsafe alias returns the actual value" {
+    let descriptor = subspace_like()
+    descriptor.boards[0].aliases.push("bad/name")
+    assert rejection(descriptor) == .Some(.UnsafeIdentity("bad/name"))
+}
+
+test "blank or padded default theme returns the theme name" {
+    let names: [str; 2] = ["", " Cupertino Dark"]
+    for name in names {
+        let descriptor = Descriptor { default_theme: .Some(name.clone()), ..subspace_like() }
+        assert rejection(descriptor) == .Some(.UnknownTheme(name.clone()))
+    }
+}
+
+test "known products reject duplicate ids and binaries" {
+    let same_id = Descriptor { binary_name: "other", bundle_id: "com.example.other", ..subspace_like() }
+    let ids = [subspace_like(), same_id]
+    assert (try Descriptor.validate_all(ids)).err() == .Some(.DuplicateIdentity("subspace"))
+    let same_binary = Descriptor { id: "other", bundle_id: "com.example.other", ..subspace_like() }
+    let binaries = [subspace_like(), same_binary]
+    assert (try Descriptor.validate_all(binaries)).err() == .Some(.DuplicateBinary("subspace"))
+    let same_bundle = Descriptor { id: "other", binary_name: "other", ..subspace_like() }
+    let bundles = [subspace_like(), same_bundle]
+    assert (try Descriptor.validate_all(bundles)).err() == .Some(.DuplicateBundle("com.example.subspace"))
+}
+
+test "omitted default theme uses the framework theme and adds its document when missing" {
+    let product = Descriptor { themes: ["solarized"], default_theme: .None, ..subspace_like() }.validate()?
+    assert product.default_theme == DEFAULT_THEME
+    assert theme_ids(product) == ["solarized", DEFAULT_THEME_DOCUMENT]
+}
+
+test "omitted default theme does not duplicate an existing framework document" {
+    let themes: Vec<str> = [DEFAULT_THEME_DOCUMENT, "solarized"]
+    let product = Descriptor { themes, default_theme: .None, ..subspace_like() }.validate()?
+    assert product.default_theme == DEFAULT_THEME
+    assert theme_ids(product) == [DEFAULT_THEME_DOCUMENT, "solarized"]
+}
+
+test "explicit default theme is preserved without adding the framework theme" {
+    let themes: Vec<str> = ["one-dark", "solarized"]
+    let product = Descriptor { themes, default_theme: .Some("Solarized Dark"), ..subspace_like() }.validate()?
+    assert product.default_theme == "Solarized Dark"
+    assert theme_ids(product) == ["one-dark", "solarized"]
+}
+
+test "apply default theme override selects a variant by name" {
+    let descriptor = Descriptor { themes: ["one-dark", "solarized"], ..subspace_like() }
+    descriptor.override_default_theme(.Some("Solarized Dark"))?
+    assert descriptor.default_theme == .Some("Solarized Dark")
+    assert descriptor.validate()?.default_theme == "Solarized Dark"
+}
+
+test "apply default theme override none leaves the descriptor unchanged" {
+    let descriptor = subspace_like()
+    descriptor.override_default_theme(.None)?
+    assert descriptor.default_theme == .Some("Subspace One Dark")
+}
+
+test "apply default theme override rejects blank and padded names" {
+    let descriptor = subspace_like()
+    let names: [str; 2] = ["", "Solarized Dark "]
+    for name in names {
+        let error = (try descriptor.override_default_theme(.Some(name.clone()))).err()
+        assert error == .Some(.UnknownTheme(name.clone()))
+        assert descriptor.default_theme == .Some("Subspace One Dark")
+    }
+}
+
+test "apply default theme override does not autoinclude the framework document" {
+    let descriptor = Descriptor { themes: ["solarized"], ..subspace_like() }
+    descriptor.override_default_theme(.Some(DEFAULT_THEME))?
+    let product = descriptor.validate()?
+    assert product.default_theme == DEFAULT_THEME
+    assert theme_ids(product) == ["solarized"]
+}

@@ -1,0 +1,109 @@
+namespace port_check
+
+priv fn row() -> Row {
+    Row {
+        name: "subspace-web",
+        source: "services/web",
+        target: .Some("services/web"),
+        package: .Some("web"),
+        rust_lines: 3,
+        rust_tests: 2,
+        ported_tests: 2,
+        status: .Ported,
+    }
+}
+
+priv fn web_package() -> Package {
+    Package { folder: "services/web", manifest: Manifest { name: "web", deps: [] }, tests: ["one", "two words"] }
+}
+
+priv fn claims(row: Row) -> Parity {
+    let origin = Origin { repository: "example-org/example", path: "rust", commit: "abc" }
+    Parity { origin, crates: [row.clone()], vendored: [] }
+}
+
+test "a claim the package supports has no problem" {
+    assert claims(row()).problems([web_package()]) == []
+    let todo = Row { status: .Todo, ported_tests: 0, ..row() }
+    assert claims(todo).problems([]) == []
+}
+
+test "each false claim is reported" {
+    let cases: Vec<(Row, str)> = [
+        (Row { rust_tests: 9, ported_tests: 3, note: "why", ..row() }, "claims 3 ported tests; services/web runs 2"),
+        (Row { ported_tests: 3, ..row() }, "claims 3 ported tests of 2"),
+        (Row { ported_tests: 1, ..row() }, "ported with 1 of 2 tests needs a note"),
+        (Row { status: .Partial, ..row() }, "partial needs a note"),
+        (Row { status: .Todo, ..row() }, "todo cannot have ported tests"),
+        (Row { status: .Todo, ported_tests: 0, ..row() }, "todo, but services/web has a package"),
+        (Row { status: .Dropped, ported_tests: 0, ..row() }, "dropped needs a note"),
+        (Row { status: .Replaced, ported_tests: 0, note: "md", ..row() }, "replaced, but services/web has a package"),
+        (Row { package: .Some("net"), ..row() }, "services/web holds the package web, not net"),
+        (Row { package: .None, ..row() }, "give both target and package, or neither"),
+        (Row { target: .Some("services/net"), ..row() }, "ported, but there is no package in services/net"),
+    ]
+    for case in cases {
+        assert claims(case.0).problems([web_package()]).contains("subspace-web: ${case.1}")
+    }
+}
+
+test "a crate, a source and a target are listed once" {
+    let parity = claims(row())
+    parity.crates.push(row())
+    assert parity.problems([web_package()]) == [
+        "subspace-web: listed twice",
+        "subspace-web: services/web is listed twice",
+        "subspace-web: services/web is the target of two crates",
+    ]
+    let vendored = Row { target: .None, package: .None, status: .Dropped, ported_tests: 0, note: "why", ..row() }
+    let mixed = Parity { crates: [], vendored: [vendored], ..claims(row()) }
+    assert mixed.problems([]) == ["subspace-web: a vendored crate must be replaced"]
+}
+
+test "test names match titles, once for each title" {
+    assert unmatched_tests(["one", "two_words"], ["one", "two words"]) == []
+    assert unmatched_tests(["one", "one"], ["one"]) == ["one"]
+    assert unmatched_tests(["one", "one"], ["one", "one (inner)"]) == []
+}
+
+test "numbers are checked against the Rust crates" {
+    let right = [Crate { folder: "services/web", lines: 3, tests: ["one", "two_words"] }]
+    assert claims(row()).source_problems(right, [web_package()]) == []
+    let wrong = [
+        Crate { folder: "services/web", lines: 4, tests: ["one", "two_words", "three"] },
+        Crate { folder: "services/new", lines: 1, tests: [] },
+    ]
+    assert claims(row()).source_problems(wrong, [web_package()]) == [
+        "subspace-web: has 4 Rust lines, not 3",
+        "subspace-web: has 3 Rust tests, not 2",
+        "services/new: a Rust crate that parity.json does not list",
+    ]
+    let renamed = [Package { tests: ["one", "another"], ..web_package() }]
+    assert claims(row()).source_problems(right, renamed) == [
+        "subspace-web: claims 2 ported tests; 1 have a Blood test with the same name",
+    ]
+}
+
+test "the command fails on a false claim and passes once it is true" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("repo/services/web")?
+        std.sys.write_text("repo/parity.json", std.json.encode(claims(row())))?
+        std.sys.write_text("repo/services/web/package.blood", "Package { name: \"web\" }")?
+        std.sys.write_text("repo/services/web/web_tests.blood", "test \"one\" {}\n")?
+        let (report, passed) = check_parity("repo", .None)?
+        assert !passed
+        assert report.starts_with("parity: subspace-web: claims 2 ported tests; services/web runs 1\n")
+        std.sys.write_text("repo/services/web/more_tests.blood", "test \"two words\" {}\n")?
+        let (fixed, passes) = check_parity("repo", .None)?
+        assert passes
+        assert fixed == "parity: 1 crates: 1 ported, 0 partial, 0 replaced or dropped; 2 of 2 tests ported\n"
+    }
+}
+
+test "parity.json refuses a field it does not know" {
+    let text = std.json.encode(claims(row()))
+    assert std.json.decode<Parity>(text)? == claims(row())
+    let extra = text.replace("\"rust_lines\":3", "\"rust_lines\":3,\"blood_lines\":3")
+    assert extra != text
+    assert (try std.json.decode<Parity>(extra)) is .Err
+}

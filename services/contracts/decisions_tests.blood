@@ -1,0 +1,25 @@
+namespace contracts.decisions
+
+test "comment links are distinct from plain references and reject extra segments" {
+    let target = CommentRef { identifier: "D-00002-EX", comment: "a1-b_2" }
+    let url = target.link().get()?
+    assert CommentRef.from_link(url) == .Some(target)
+    assert from_link(url) == .None
+    assert CommentRef.from_link(link("D-00002-EX").get()?) == .None
+    assert CommentRef { identifier: "bad", comment: "ok" }.link() == .None
+    assert CommentRef { identifier: "D-00002-EX", comment: "x".repeat(129) }.link() == .None
+    for id in ["", "/", "../other", "x%2fy", "a#comment=b", "a?b", "a b", "a\nb"] {
+        assert CommentRef { identifier: "D-00002-EX", comment: id.clone() }.link() == .None
+        assert CommentRef.from_link("subspace-decision:D-00002-EX#comment=$id") == .None
+    }
+}
+
+test "references round trip without accepting extra segments" {
+    for identifier in ["d-00001-ex", "D-100000-PNG"] {
+        assert from_link(link(identifier).get()?) == .Some(identifier.clone())
+    }
+    for identifier in ["D-1-EX", "D-00001-X", "D-00001-EX-more", "D-00001-EX?q=x"] {
+        assert link(identifier) == .None
+    }
+    assert from_link("https://example.com/D-00001-EX") == .None
+}

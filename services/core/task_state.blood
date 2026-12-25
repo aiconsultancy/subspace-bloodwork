@@ -1,0 +1,138 @@
+/// Pure cloud-agent task-state rules: which states keep a task alive, which
+/// end it, which transitions deserve an alert, and how often a watcher polls.
+/// No requests and no GPUI, so dashboards and background watchers share them.
+namespace core.task_state
+
+/// The states a task or session can report. `Idle` counts as finished: the
+/// agent stopped without more work to do. `Unknown` keeps a state name this
+/// build does not know. It is neither active nor finished, so a watcher keeps
+/// showing it without alerting.
+@derive(Eq, Show)
+pub enum TaskState {
+    Queued
+    InProgress
+    WaitingForUser
+    Completed
+    Failed
+    TimedOut
+    Cancelled
+    Idle
+    Unknown(str)
+}
+
+/// How often a watcher asks GitHub about its active tasks.
+pub const POLL_INTERVAL: std.time.Duration = std.time.millis(POLL_INTERVAL_MS)
+/// The slowest poll a watcher backs off to after errors or rate limits.
+pub const MAX_POLL_INTERVAL: std.time.Duration = std.time.millis(MAX_POLL_INTERVAL_MS)
+
+priv const POLL_INTERVAL_MS: i64 = 30_000
+priv const MAX_POLL_INTERVAL_MS: i64 = 120_000
+
+/// Maps a state name from the cloud agent API. An unrecognised name becomes `Unknown`.
+pub fn TaskState.from_wire(wire: str) -> TaskState {
+    match wire {
+        "queued" => .Queued,
+        "in_progress" => .InProgress,
+        "waiting_for_user" => .WaitingForUser,
+        "completed" => .Completed,
+        "failed" => .Failed,
+        "timed_out" => .TimedOut,
+        "cancelled" => .Cancelled,
+        "idle" => .Idle,
+        _ => .Unknown(wire.clone()),
+    }
+}
+
+/// True while the task can still change on its own. `WaitingForUser` stays
+/// active because the user can answer and the task continues.
+pub fn TaskState.is_active(state: TaskState) -> bool {
+    match state {
+        .Queued | .InProgress | .WaitingForUser => true,
+        .Completed | .Failed | .TimedOut | .Cancelled | .Idle | .Unknown(_) => false,
+    }
+}
+
+/// True for the documented end states.
+pub fn TaskState.is_finished(state: TaskState) -> bool {
+    match state {
+        .Completed | .Failed | .TimedOut | .Cancelled | .Idle => true,
+        .Queued | .InProgress | .WaitingForUser | .Unknown(_) => false,
+    }
+}
+
+pub fn TaskState.needs_input(state: TaskState) -> bool {
+    match state {
+        .WaitingForUser => true,
+        .Queued | .InProgress | .Completed | .Failed | .TimedOut | .Cancelled | .Idle | .Unknown(_) => false,
+    }
+}
+
+/// What a monitored task's change is worth telling the user about.
+@derive(Copy, Eq, Show)
+pub enum AlertKind {
+    NeedsInput
+    Completed
+    Failed
+    TimedOut
+    Cancelled
+    /// The agent stopped with nothing left to do.
+    Idle
+}
+
+/// A short phrase for a toast or a notification body.
+pub fn AlertKind.label(kind: AlertKind) -> str {
+    match kind {
+        .NeedsInput => "needs input",
+        .Completed => "completed",
+        .Failed => "failed",
+        .TimedOut => "timed out",
+        .Cancelled => "was cancelled",
+        .Idle => "went idle",
+    }
+}
+
+/// The alert a state change earns, or `.None` when it earns none. Only a task
+/// that was active can alert, so a list refresh of old finished tasks is
+/// silent, and an unknown state never alerts.
+pub fn alert_for(previous: TaskState, current: TaskState) -> Option<AlertKind> {
+    if previous == current || !previous.is_active() {
+        return .None
+    }
+    match current {
+        .WaitingForUser => .Some(.NeedsInput),
+        .Completed => .Some(.Completed),
+        .Failed => .Some(.Failed),
+        .TimedOut => .Some(.TimedOut),
+        .Cancelled => .Some(.Cancelled),
+        .Idle => .Some(.Idle),
+        .Queued | .InProgress | .Unknown(_) => .None,
+    }
+}
+
+/// The watcher's poll delay: `POLL_INTERVAL` while requests succeed,
+/// doubling up to `MAX_POLL_INTERVAL` after an error or a rate limit.
+/// The interval is private, so it always stays within those bounds.
+@derive(Copy, Eq, Show)
+pub struct PollBackoff {
+    priv interval_ms: i64
+}
+
+pub fn PollBackoff.new() -> PollBackoff {
+    PollBackoff { interval_ms: POLL_INTERVAL_MS }
+}
+
+pub fn PollBackoff.interval(backoff: PollBackoff) -> std.time.Duration {
+    std.time.millis(backoff.interval_ms)
+}
+
+/// Slows the next poll after a failed request.
+pub fn PollBackoff.failed(mut backoff: PollBackoff) -> std.time.Duration {
+    backoff.interval_ms = std.num.min(backoff.interval_ms * 2, MAX_POLL_INTERVAL_MS)
+    backoff.interval()
+}
+
+/// Returns to the normal interval after a successful request.
+pub fn PollBackoff.succeeded(mut backoff: PollBackoff) -> std.time.Duration {
+    backoff.interval_ms = POLL_INTERVAL_MS
+    backoff.interval()
+}

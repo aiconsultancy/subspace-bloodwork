@@ -1,0 +1,191 @@
+/// Sorted inverted postings table and BM25F scoring for [[core.search.Index]].
+namespace core.search
+
+priv const K1: f64 = 1.2
+priv const B: f64 = 0.75
+priv const FIELD_COUNT: u64 = 3
+priv const IDF_SMOOTHING: f64 = 0.5
+priv const EXACT_NUMBER_BONUS: f64 = 100.0
+priv const PREFIX_NUMBER_BONUS: f64 = 10.0
+/// Weights of the `title`, `parent` and `meta` fields, in that order.
+priv const FIELD_WEIGHTS: [f64; 3] = [1.0, 0.35, 0.5]
+
+@derive(Copy)
+priv struct Posting {
+    priv doc: u64
+    priv score: f64
+}
+
+priv struct TermPostings {
+    priv term: str
+    priv postings: Vec<Posting>
+}
+
+priv struct NumberEntry {
+    priv digits: str
+    priv doc: u64
+}
+
+/// The summed score of a document and the number of query words it matched.
+@derive(Copy)
+priv struct Total {
+    priv score: f64 = 0.0
+    priv matched: u64 = 0
+}
+
+/// How often `term` occurs in one field of one document.
+priv struct Occurrence {
+    priv term: str
+    priv doc: u64
+    priv field: u64
+    priv count: u64
+}
+
+// Sorting one flat list by term needs no hash map, so document text cannot flood one.
+priv fn build_postings(docs: Vec<Document>) -> Vec<TermPostings> {
+    let found: Vec<Occurrence> = []
+    let lengths: Vec<[u64; 3]> = Vec.with_capacity(docs.len())
+    let totals: [u64; 3] = [0, 0, 0]
+    for doc in 0..docs.len() {
+        let length: [u64; 3] = [0, 0, 0]
+        for field in 0..FIELD_COUNT {
+            let tokens = if field == 0 {
+                tokenize(docs[doc].title)
+            } else if field == 1 {
+                tokenize(docs[doc].parent)
+            } else {
+                tokenize(docs[doc].meta)
+            }
+            length[field] = tokens.len()
+            totals[field] += tokens.len()
+            tokens.sort()
+            for token in tokens {
+                let last = found.len()
+                if last > 0 && found[last - 1].doc == doc && found[last - 1].field == field && found[last - 1].term == token {
+                    found[last - 1].count += 1
+                } else {
+                    found.push(Occurrence { term: token.clone(), doc, field, count: 1 })
+                }
+            }
+        }
+        lengths.push(length)
+    }
+
+    let average: [f64; 3] = [1.0, 1.0, 1.0]
+    for field in 0..FIELD_COUNT {
+        if totals[field] > 0 {
+            average[field] = totals[field].to_f64() / docs.len().to_f64()
+        }
+    }
+
+    // The sort is stable: each term keeps its occurrences in document, then field order.
+    found.sort_by({ a, b => std.text.cmp(a.term, b.term) })
+
+    let count = docs.len().to_f64()
+    let table: Vec<TermPostings> = []
+    let start: u64 = 0
+    while start < found.len() {
+        let end = start
+        let frequency: [u64; 3] = [0, 0, 0]
+        while end < found.len() && found[end].term == found[start].term {
+            frequency[found[end].field] += 1
+            end += 1
+        }
+        let postings: Vec<Posting> = []
+        for i in start..end {
+            let doc = found[i].doc
+            let field = found[i].field
+            let df = frequency[field].to_f64()
+            let idf = std.f64.ln(1.0 + (count - df + IDF_SMOOTHING) / (df + IDF_SMOOTHING))
+            let tf = found[i].count.to_f64()
+            let norm = tf + K1 * (1.0 - B + B * lengths[doc][field].to_f64() / average[field])
+            let contribution = FIELD_WEIGHTS[field] * idf * (tf * (K1 + 1.0)) / norm
+            let last = postings.len()
+            if last > 0 && postings[last - 1].doc == doc {
+                postings[last - 1].score += contribution
+            } else {
+                postings.push(Posting { doc, score: contribution })
+            }
+        }
+        table.push(TermPostings { term: found[start].term.clone(), postings })
+        start = end
+    }
+    table
+}
+
+priv fn build_numbers(docs: Vec<Document>) -> Vec<NumberEntry> {
+    let numbers: Vec<NumberEntry> = []
+    for doc in 0..docs.len() {
+        if docs[doc].number is .Some(number) {
+            numbers.push(NumberEntry { digits: "$number", doc })
+        }
+    }
+    numbers.sort_by({ a, b => std.text.cmp(a.digits, b.digits) })
+    numbers
+}
+
+/// The digits of a query that is only a number, with or without `#`.
+priv fn extract_id_query(query: str) -> Option<str> {
+    let start: u64 = 0
+    let end: u64 = 0
+    let seen = false
+    for (at, c) in query.char_indices() {
+        if !std.text.is_whitespace(c) {
+            if !seen {
+                start = at
+                seen = true
+            }
+            end = at + utf8_len(c)
+        }
+    }
+    let trimmed = query[start..end]
+    let digits = if trimmed.starts_with("#") { trimmed[1..trimmed.len()] } else { trimmed }
+    let bytes: [u8] = digits
+    if bytes.is_empty() || !bytes.all({ b => std.text.is_ascii_digit(b) }) {
+        return .None
+    }
+    .Some(digits.clone())
+}
+
+priv fn apply_coverage_and_numbers(mut totals: Map<u64, Total>, word_count: u64, id_query: Option<str>, numbers: Vec<NumberEntry>) {
+    let denominator = word_count.to_f64()
+    let covered: Vec<(u64, Total)> = []
+    totals.for_each({ doc, total =>
+        let share = total.matched.to_f64() / denominator
+        covered.push((doc, Total { score: total.score * (share * share), matched: total.matched }))
+    })
+    for (doc, total) in covered {
+        totals.insert(doc, total)
+    }
+    let .Some(id) = id_query else {
+        return
+    }
+    let at = std.slice.partition_point(numbers, { entry => std.text.cmp(entry.digits, id) is .Less })
+    while at < numbers.len() && numbers[at].digits.starts_with(id) {
+        let bonus = if numbers[at].digits == id { EXACT_NUMBER_BONUS } else { PREFIX_NUMBER_BONUS }
+        let total = totals.lookup(numbers[at].doc) ?? Total {}
+        totals.insert(numbers[at].doc, Total { score: total.score + bonus, matched: total.matched })
+        at += 1
+    }
+}
+
+priv fn rank_hits(docs: Vec<Document>, totals: Map<u64, Total>, limit: u64) -> Vec<Hit> {
+    let hits: Vec<Hit> = []
+    totals.for_each({ index, total =>
+        if total.score > 0.0 {
+            hits.push(Hit { index, score: total.score })
+        }
+    })
+    hits.sort_by({ a, b =>
+        if a.score > b.score {
+            .Less
+        } else if a.score < b.score {
+            .Greater
+        } else {
+            let by_id = natural_cmp(docs[a.index].id, docs[b.index].id)
+            if by_id is .Equal { std.Ord.cmp(a.index, b.index) } else { by_id }
+        }
+    })
+    hits.truncate(limit)
+    hits
+}

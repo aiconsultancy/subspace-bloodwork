@@ -1,0 +1,85 @@
+namespace contracts.github
+
+test "a resolve request keeps distinct canonical keys up to the limit" {
+    let request = ResolvePullRequests.new(["o/r#2", "o/r#1", "o/r#02", "not a key", "repo-only#3"])
+    assert request.keys() == ["o/r#2", "o/r#1"]
+    assert !request.is_refresh()
+    let many: Vec<str> = Vec.from_fn(80) { i => "o/r#${i + 1}" }
+    let capped = ResolvePullRequests.new(many).with_refresh()
+    assert capped.keys().len() == MAX_RESOLVE
+    assert capped.keys()[0] == "o/r#1"
+    assert capped.is_refresh()
+}
+
+test "a pull request with no facts read has only its identity and status" {
+    let details = PullRequestDetails {
+        key: "o/r#7",
+        title: "Chips",
+        url: "https://github.com/o/r/pull/7",
+        status: .Draft,
+    }
+    assert details.author.is_none() && details.review.is_none() && details.updated_at.is_none()
+    assert details.checks.is_none() && details.check_counts.is_none()
+    assert details.head_ref.is_none() && details.base_ref.is_none()
+    assert details.additions.is_none() && details.deletions.is_none()
+    assert ResolutionState.Available(details) != .Unavailable
+}
+
+test "navigation role is named and versioned" {
+    assert CONTRACT.name == "github"
+    assert CONTRACT.version == 1
+    assert OpenPullRequest.key().label() == "github@1/open-pull-request"
+    assert OpenPullRequest.key().kind == .Request
+    assert OpenPullRequest.key().is_valid()
+}
+
+test "resolution messages are named in the github contract" {
+    assert Changed.key().label() == "github@1/changed"
+    assert Changed.key().kind == .Event
+    assert Changed.key().is_valid()
+    assert ResolvePullRequests.key().label() == "github@1/resolve-pull-requests"
+    assert ResolvePullRequests.key().kind == .Request
+    assert ResolvePullRequests.key().is_valid()
+}
+
+test "the access event is named in the github contract" {
+    assert AccessChanged.key().label() == "github@1/access-changed"
+    assert AccessChanged.key().is_valid()
+}
+
+// The Rust record needs a builder because it is non-exhaustive. Here the field
+// defaults keep the record additive, so the facts are set in the literal.
+test "details build without struct literals" {
+    let details = PullRequestDetails {
+        key: "o/r#7",
+        title: "Chips",
+        url: "https://github.com/o/r/pull/7",
+        status: .Draft,
+        author: .Some("octo"),
+        review: .Some(.ChangesRequested),
+        checks: .Some(.Failure),
+        check_counts: .Some(CheckCounts.new(4, 5)),
+        updated_at: .Some("2026-11-17T10:00:00Z"),
+        head_ref: .Some("feat"),
+        base_ref: .Some("main"),
+        additions: .Some(12),
+        deletions: .Some(3),
+    }
+    assert details.key == "o/r#7"
+    assert details.status == .Draft
+    assert details.author == .Some("octo")
+    assert details.review == .Some(.ChangesRequested)
+    assert details.checks == .Some(.Failure)
+    let counts = details.check_counts.get()?
+    assert counts.passed() == 4 && counts.total() == 5
+    assert CheckCounts.new(7, 5).passed() == 5
+    assert details.updated_at == .Some("2026-11-17T10:00:00Z")
+    assert details.head_ref == .Some("feat")
+    assert details.base_ref == .Some("main")
+    assert details.additions == .Some(12) && details.deletions == .Some(3)
+    let answer = Resolution { key: "o/r#7", state: .Available(move details) }
+    assert answer.key == "o/r#7"
+    assert answer.state is .Available
+    let gone = Resolution { key: "o/r#8", state: .Unavailable }
+    assert gone.state == .Unavailable
+}

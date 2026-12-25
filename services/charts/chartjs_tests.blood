@@ -1,0 +1,245 @@
+namespace charts.chartjs
+
+priv fn convert(json: str) -> charts.ChartModel fails { Error, std.json.Bad } {
+    to_model(std.json.Value.parse(json)?)?
+}
+
+priv fn refusal(json: str) -> str fails { std.json.Bad } {
+    match try to_model(std.json.Value.parse(json)?) {
+        .Ok(_) => "converted",
+        .Err(e) => "$e",
+    }
+}
+
+priv fn bar(stacked: bool, index_axis: str) -> charts.ChartModel fails { Error, std.json.Bad } {
+    convert("""
+        {
+            "type": "bar",
+            "data": {
+                "labels": ["2026-10-01", "2026-10-02"],
+                "datasets": [
+                    {
+                        "label": "web",
+                        "data": [120.5, 131.0],
+                        "backgroundColor": "rgba(54, 162, 235, 0.6)",
+                        "borderColor": "#36a2eb"
+                    },
+                    {
+                        "label": "api",
+                        "data": [40.25, null],
+                        "backgroundColor": "rgba(255, 99, 132, 0.6)",
+                        "borderColor": "#ff6384"
+                    }
+                ]
+            },
+            "options": {
+                "indexAxis": "$index_axis",
+                "scales": {
+                    "x": { "stacked": $stacked, "title": { "display": true, "text": "date" } },
+                    "y": { "stacked": $stacked, "title": { "display": true, "text": "cost" } }
+                },
+                "plugins": { "legend": { "display": true, "position": "right" } }
+            }
+        }
+        """)?
+}
+
+test "a stacked bar chart keeps its series labels values and colours" {
+    let model = bar(true, "x")?
+    assert model.kind == .Bar
+    assert model.orientation == .Vertical
+    assert model.stacked
+    assert model.legend
+    assert model.labels == ["2026-10-01", "2026-10-02"]
+    assert model.category_axis_title == "date"
+    assert model.value_axis_title == "cost"
+    assert model.series.len() == 2
+    assert model.series[0].label == "web"
+    assert model.series[0].values == [.Some(120.5), .Some(131.0)]
+    assert model.series[0].color == .Some(0x36a2eb)
+    assert model.series[1].values == [.Some(40.25), .None]
+}
+
+test "a horizontal bar chart reads the category axis from index axis" {
+    let model = bar(false, "y")?
+    assert model.orientation == .Horizontal
+    assert !model.stacked
+    assert model.category_axis_title == "cost"
+    assert model.value_axis_title == "date"
+}
+
+test "a line chart of timestamps keeps its points and reads the scale" {
+    let model = convert("""
+        {
+            "type": "line",
+            "data": {
+                "labels": [],
+                "datasets": [{
+                    "label": "web",
+                    "data": [{ "x": 1790812800000, "y": 47 }, { "x": 1790899200000, "y": 158 }],
+                    "borderColor": "#36a2eb",
+                    "backgroundColor": "transparent",
+                    "fill": false
+                }]
+            },
+            "options": { "scales": { "x": { "type": "linear", "title": { "text": "date" } } } }
+        }
+        """)?
+    assert model.kind == .Line
+    assert model.is_point_chart()
+    assert model.x_scale == .Timestamp
+    assert model.series[0].points.len() == 2
+    assert model.series[0].points[1].y == 158.0
+    assert model.series[0].values.is_empty()
+    assert !model.legend
+}
+
+priv fn line_kind(fill: str) -> charts.ChartKind fails { Error, std.json.Bad } {
+    convert("""
+        {
+            "type": "line",
+            "data": { "datasets": [{ "label": "web", "data": [1, 2], "fill": $fill }] },
+            "options": { "scales": { "y": { "stacked": true } } }
+        }
+        """)?.kind
+}
+
+test "a filled line chart is an area chart" {
+    assert line_kind(r#""stack""#)? == .Area
+    assert line_kind("true")? == .Area
+    assert line_kind("false")? == .Line
+}
+
+test "a pie or doughnut chart makes one series per slice" {
+    let model = convert("""
+        {
+            "type": "doughnut",
+            "data": {
+                "labels": ["AKS", "Storage", ""],
+                "datasets": [{
+                    "data": [251.5, 78.75, 1.0],
+                    "backgroundColor": ["rgba(54, 162, 235, 0.6)", "rgba(255, 99, 132, 0.6)", "oklch(0.7 0.1 20)"],
+                    "borderColor": ["#36a2eb", "#ff6384", "oklch(0.7 0.1 20)"]
+                }]
+            },
+            "options": { "cutout": "55%", "plugins": { "legend": { "display": true } } }
+        }
+        """)?
+    assert model.kind == .Doughnut
+    assert model.series.len() == 3
+    assert model.series[0].label == "AKS"
+    assert model.series[0].values == [.Some(251.5)]
+    assert model.series[0].color == .Some(0x36a2eb)
+    assert model.series[2].label == "Slice 3"
+    assert model.series[2].color == .None
+
+    let pie = convert(r#"{ "type": "pie", "data": { "labels": ["a"], "datasets": [{ "data": [1] }] } }"#)?
+    assert pie.kind == .Pie
+}
+
+test "a scatter plot keeps one point cloud per series" {
+    let model = convert("""
+        {
+            "type": "scatter",
+            "data": { "datasets": [
+                { "label": "web", "data": [{ "x": 1, "y": 2 }, { "x": 3.5, "y": 4 }], "backgroundColor": "rgba(54, 162, 235, 1)" },
+                { "data": [{ "x": 9, "y": 9 }] }
+            ] },
+            "options": { "scales": { "x": { "title": { "text": "cost" } } } }
+        }
+        """)?
+    assert model.kind == .Scatter
+    assert model.x_scale == .Number
+    assert model.series[0].points.len() == 2
+    assert model.series[0].color == .Some(0x36a2eb)
+    assert model.series[1].label == "Series 2"
+    assert model.legend
+}
+
+priv fn titled(title: str) -> charts.ChartModel fails { Error, std.json.Bad } {
+    convert("""
+        {
+            "type": "bar",
+            "data": { "labels": ["a"], "datasets": [{ "data": [1] }] },
+            "options": { "plugins": { "title": { "display": true, "text": $title },
+                                      "subtitle": { "display": true, "text": "USD, amortized" } } }
+        }
+        """)?
+}
+
+test "the title plugin gives the title and the subtitle" {
+    let one = titled(r#""Daily cost""#)?
+    assert one.title == "Daily cost"
+    assert one.subtitle == "USD, amortized"
+
+    let lines = titled(r#"["Daily cost", "by work stream"]"#)?
+    assert lines.title == "Daily cost"
+    assert lines.subtitle == "by work stream"
+
+    let plain = convert(r#"{ "type": "bar", "data": { "datasets": [] } }"#)?
+    assert plain.title == ""
+}
+
+test "an unsupported type lists the supported ones" {
+    assert refusal(r#"{ "type": "radar", "data": { "datasets": [] } }"#)?
+        == "unsupported chart type `radar`. Supported types: bar, line, pie, doughnut, scatter"
+    assert refusal(r#"{ "data": { "datasets": [] } }"#)?
+        == "the chart has no type. Supported types: bar, line, pie, doughnut, scatter"
+    assert refusal(r#"{ "type": "bar" }"#)? == "the chart has no data.datasets"
+}
+
+test "colours parse from the four accepted forms and nothing else" {
+    assert parse_color("#36a2eb") == .Some(0x36a2eb)
+    assert parse_color("  #FFF ") == .Some(0xffffff)
+    assert parse_color("#1a2") == .Some(0x11aa22)
+    assert parse_color("rgb(54, 162, 235)") == .Some(0x36a2eb)
+    assert parse_color("rgba(54,162,235,0.6)") == .Some(0x36a2eb)
+    assert parse_color("RGBA(255, 99, 132, 1)") == .Some(0xff6384)
+
+    assert parse_color("transparent") == .None
+    assert parse_color("#36a2eb80") == .None
+    assert parse_color("rgb(54, 162)") == .None
+    assert parse_color("rgb(54, 162, 300)") == .None
+    assert parse_color("rgb(10%, 20%, 30%)") == .None
+    assert parse_color("oklch(0.7 0.1 20)") == .None
+}
+
+test "unicode white space around a colour is cut" {
+    assert parse_color("\u{a0}#fff\u{2003}") == .Some(0xffffff)
+    assert parse_color("rgb\u{a0}(\u{a0}1, 2, 3)") == .Some(0x010203)
+}
+
+test "malformed colours give no colour" {
+    for text in ["", "#", "#+12345", "#ggg", "#é1", "rgb", "rgb(", "rgb()", "rgb(nan, 0, 0)"] {
+        assert parse_color(text) == .None
+    }
+}
+
+test "number labels read as serde_json writes them" {
+    let model = convert("""
+        { "type": "bar", "data": { "labels": [1, -7, 2.50, 1.0, 1e2, -0, true, null], "datasets": [] } }
+        """)?
+    assert model.labels == ["1", "-7", "2.5", "1.0", "100.0", "-0.0", "true", ""]
+}
+
+test "a chart past the limits says which limit it passed" {
+    let datasets = std.text.join([r#"{ "data": [1] }"# for _ in 0..=MAX_SERIES], ",")
+    assert refusal("""
+        { "type": "bar", "data": { "datasets": [$datasets] } }
+        """)?
+        == "the chart has 51 series; at most 50 are supported"
+
+    let values = std.text.join(["1" for _ in 0..=MAX_VALUES], ",")
+    assert refusal("""
+        { "type": "bar", "data": { "datasets": [{ "data": [$values] }] } }
+        """)?
+        == "the chart has 5001 values; at most 5000 are supported"
+}
+
+test "the value limit counts every series together" {
+    let half = std.text.join(["1" for _ in 0..2501], ",")
+    assert refusal("""
+        { "type": "bar", "data": { "datasets": [{ "data": [$half] }, { "data": [$half] }] } }
+        """)?
+        == "the chart has 5002 values; at most 5000 are supported"
+}

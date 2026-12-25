@@ -1,0 +1,6 @@
+/// `port-check`: checks the claims in `parity.json` against the packages in this repository.
+Package {
+    name: "port-check"
+    entry: "port_check.main"
+    caps: [.Env, .Fs, .Stdio]
+}
