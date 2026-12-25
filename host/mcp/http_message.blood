@@ -1,0 +1,166 @@
+/// The checks on the message in an HTTP request. The headers must say the same as the message, because a
+/// program between client and server can decide by the headers alone.
+namespace mcp_server
+
+/// The first revision that needs its headers and `_meta` in each request.
+priv const HEADER_REVISION: str = "2026-07-28"
+priv const KNOWN_REVISIONS: [str; 5] = ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25", "2026-07-28"]
+priv const VERSION_KEY: str = "io.modelcontextprotocol/protocolVersion"
+priv const CAPABILITIES_KEY: str = "io.modelcontextprotocol/clientCapabilities"
+priv const HEADER_MISMATCH: i32 = -32020
+
+/// A complete answer to a request.
+@derive(Eq)
+priv struct HttpAnswer {
+    status: u16
+    content_type: str
+    body: str
+}
+
+/// What a message is, once the checks passed.
+@derive(Eq)
+priv enum Incoming {
+    /// It gets no answer. As in Rust, `notifications/cancelled` has no effect here: the client ends its request
+    /// to cancel it.
+    Notification
+    /// `is_modern` when it carries its revision. `is_malformed` when a required part of `_meta` is missing.
+    Request { is_modern: bool, is_initialize: bool, is_malformed: bool }
+}
+
+priv fn plain_answer(status: u16, body: str) -> HttpAnswer { HttpAnswer { status, content_type: "text/plain; charset=utf-8", body: body.clone() } }
+
+/// An error of the protocol for the request `id`.
+priv fn error_answer(id: std.json.Value, code: i32, message: str) -> HttpAnswer {
+    let error = agent_tools.schema.object_of([
+        ("code", std.json.Value.from_i64(code.to_i64())), ("message", agent_tools.schema.string(message)),
+    ])
+    let body = agent_tools.schema.object_of([("jsonrpc", agent_tools.schema.string("2.0")), ("id", id.clone()), ("error", error)])
+    HttpAnswer { status: 400, content_type: "application/json", body: body.encode() }
+}
+
+priv fn check_message(head: HttpHead, body: [u8]) -> Result<Incoming, HttpAnswer> {
+    let message = match try std.json.Value.parse_bytes(body) {
+        .Ok(value) => value,
+        .Err(_) => return .Err(plain_answer(415, "fail to deserialize request body")),
+    }
+    let id = member(message, "id")
+    let .Some(method) = member(message, "method").as_str() else {
+        let is_answer = message.get_view("result") is .Some(_) || message.get_view("error") is .Some(_)
+        return .Err(if is_answer {
+            error_answer(.Null, jsonrpc.ERR_INVALID_REQUEST, "stateless server does not accept JSON-RPC responses")
+        } else {
+            plain_answer(415, "fail to deserialize request body")
+        })
+    }
+    let params = member(message, "params")
+    let is_request = message.get_view("id") is .Some(_)
+    let meta = member(params, "_meta")
+    let own_version: Option<str> = if is_request { member(meta, VERSION_KEY).as_str() } else { .None }
+    let is_initialize = is_request && method == "initialize"
+    let header = header_of(head, "mcp-protocol-version")
+    if header == .Some(.None) { return .Err(plain_answer(400, "Bad Request: Invalid MCP-Protocol-Version header encoding")) }
+    let header_version: Option<str> = header ?? .None
+    if header_version is .Some(version) {
+        if is_initialize {
+            let wanted = member(params, "protocolVersion").as_str() ?? ""
+            if version != wanted {
+                return .Err(error_answer(id, jsonrpc.ERR_INVALID_REQUEST,
+                    "Invalid Request: MCP-Protocol-Version header ($version) does not match initialize params.protocolVersion ($wanted)"))
+            }
+        } else if own_version is .None && !KNOWN_REVISIONS[..].any({ known => known == version }) {
+            return .Err(plain_answer(400, "Bad Request: Unsupported MCP-Protocol-Version: $version"))
+        }
+    }
+    let needs_headers = (header_version ?? "") >= HEADER_REVISION
+    if needs_headers && standard_header_problem(head, method, params, is_initialize) is .Some(problem) {
+        return .Err(error_answer(id, HEADER_MISMATCH, problem))
+    }
+    if !is_request { return .Ok(.Notification) }
+    if is_initialize { return .Ok(.Request { is_modern: false, is_initialize: true, is_malformed: false }) }
+    let has_capabilities = member(meta, CAPABILITIES_KEY).is_object()
+    match own_version {
+        .Some(version) => {
+            let .Some(declared) = header_version else {
+                return .Err(error_answer(id, HEADER_MISMATCH, "request _meta protocolVersion requires MCP-Protocol-Version header"))
+            }
+            if declared != version {
+                return .Err(error_answer(id, HEADER_MISMATCH,
+                    "MCP-Protocol-Version header ($declared) does not match request _meta protocolVersion ($version)"))
+            }
+            .Ok(.Request { is_modern: true, is_initialize: false, is_malformed: !has_capabilities })
+        },
+        .None => {
+            if method == "server/discover" || needs_headers {
+                let missing = if has_capabilities { VERSION_KEY.clone() } else { "$VERSION_KEY, $CAPABILITIES_KEY" }
+                return .Err(error_answer(id, jsonrpc.ERR_INVALID_PARAMS,
+                    "Invalid params: request _meta is missing or has malformed required fields: $missing"))
+            }
+            .Ok(.Request { is_modern: false, is_initialize: false, is_malformed: false })
+        },
+    }
+}
+
+priv fn member(value: std.json.Value, name: str) -> std.json.Value {
+    match value.get_view(name) { .Some(found) => found.to_owned(), .None => .Null }
+}
+
+/// What is wrong with `Mcp-Method` and `Mcp-Name`. No tool here asks for a header of its own, so
+/// `Mcp-Param-*` is not checked.
+priv fn standard_header_problem(head: HttpHead, method: str, params: std.json.Value, is_initialize: bool) -> Option<str> {
+    let declared = match single_header(head, "mcp-method", "Mcp-Method") {
+        .Ok(value) => value,
+        .Err(problem) => return .Some(problem),
+    }
+    match declared {
+        .None => { if !is_initialize { return .Some("missing required Mcp-Method header") } },
+        .Some(value) => { if value != method { return .Some("Mcp-Method header `$value` does not match body method `$method`") } },
+    }
+    if is_initialize { return .None }
+    let named: Option<str> = match method {
+        "tools/call" | "prompts/get" => member(params, "name").as_str(),
+        "resources/read" | "resources/subscribe" | "resources/unsubscribe" => member(params, "uri").as_str(),
+        "tasks/get" | "tasks/update" | "tasks/cancel" => member(params, "taskId").as_str(),
+        _ => .None,
+    }
+    let .Some(expected) = named else { return .None }
+    match single_header(head, "mcp-name", "Mcp-Name") {
+        .Err(problem) => .Some(problem),
+        .Ok(.None) => .Some("missing required Mcp-Name header for `$method`"),
+        .Ok(.Some(raw)) => match decoded_header(raw) {
+            .None => .Some("Mcp-Name header is not valid Base64"),
+            .Some(value) => if value == expected { .None } else { .Some("Mcp-Name header `$value` does not match body value `$expected`") },
+        },
+    }
+}
+
+/// The one value of a header. Two values are refused, because another program could read the other one.
+priv fn single_header(head: HttpHead, name: str, shown: str) -> Result<Option<str>, str> {
+    let found: Vec<Option<str>> = [header.1.clone() for header in head.headers if header.0 == name]
+    if found.is_empty() { return .Ok(.None) }
+    if found.len() > 1 { return .Err("duplicate $shown header") }
+    match found[0].clone() {
+        .Some(value) => .Ok(.Some(value)),
+        .None => .Err("$shown header contains invalid characters"),
+    }
+}
+
+/// `=?base64?..?=` holds a value that a header cannot hold as it is.
+priv fn decoded_header(raw: str) -> Option<str> {
+    let prefix = "=?base64?"
+    let suffix = "?="
+    if !raw.starts_with(prefix) || !raw.ends_with(suffix) || raw.len() < prefix.len() + suffix.len() { return .Some(raw.clone()) }
+    let bytes = (try std.enc.base64_decode_vec(raw[prefix.len()..raw.len() - suffix.len()], .Standard)).ok() ?? return .None
+    let text: Option<str> = try std.text.from_utf8(bytes)
+    text
+}
+
+/// The HTTP status of an answer to a modern request. A legacy client gets each error with 200.
+priv fn status_of(answer: std.json.Value, is_modern: bool, is_malformed: bool) -> u16 {
+    if !is_modern { return 200 }
+    match member(member(answer, "error"), "code").as_i64() ?? 0 {
+        -32022 | -32021 | -32020 => 400,
+        -32602 => if is_malformed { 400 } else { 200 },
+        -32601 => 404,
+        _ => 200,
+    }
+}
