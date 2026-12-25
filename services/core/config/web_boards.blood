@@ -1,0 +1,67 @@
+/// `webBoards`: boards that show one web page or a local web app, defined in the config file rather
+/// than compiled into an app. [[Config]] holds them in id order; only apps that accept configured
+/// boards show them.
+namespace core.config
+
+/// The longest web board id and title the config file accepts.
+pub const MAX_WEB_BOARD_ID_CHARS: u64 = 40
+pub const MAX_WEB_BOARD_TITLE_CHARS: u64 = 60
+
+/// One `webBoards.<id>` entry.
+@derive(Eq)
+pub struct WebBoard {
+    /// Lower-case letters, digits and `-`; the board's id everywhere else, such as `boards` and
+    /// `boardOrder`.
+    pub id: str
+    /// The switcher name. The id when the entry sets none.
+    pub title: str
+    pub source: WebBoardSource
+    /// `settings`: the board's own values, each a string, number or Boolean. The board's manifest
+    /// describes them.
+    pub settings: std.BTreeMap<str, std.json.Value>
+    /// `secrets`: the board's own credentials. Like service tokens, they are ignored when other
+    /// users can read the config file.
+    pub secrets: std.BTreeMap<str, core.Secret>
+    /// User grants keyed by app identity, manifest fingerprint and permission.
+    pub permissions: std.BTreeMap<str, bool>
+}
+
+/// What a web board shows.
+@derive(Eq, Show)
+pub enum WebBoardSource {
+    /// `url`: a web page, normalized by the URL parser.
+    Url { url: str }
+    /// `path`: an absolute folder of built web app files with an `index.html`, served to the board
+    /// from its own private origin.
+    Folder { path: str }
+}
+
+/// Whether `id` can name a web board.
+pub fn valid_web_board_id(id: str) -> bool {
+    let bytes: [u8] = id
+    !bytes.is_empty()
+        && bytes.len() <= MAX_WEB_BOARD_ID_CHARS
+        && std.text.is_ascii_lower(bytes[0])
+        && bytes.all { b => std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) || b == '-' }
+}
+
+/// Whether a web board may show `url`: HTTPS, or HTTP to this computer for local development.
+/// Credentials in the URL are refused, so they cannot leak into logs, titles or the agent context.
+pub fn web_board_url_allowed(url: std.url.Url) -> bool {
+    if !url.userinfo.is_empty() { return false }
+    match url.scheme {
+        "https" => !url.host.is_empty(),
+        "http" => is_loopback_host(url.host),
+        _ => false,
+    }
+}
+
+/// `host` as a parsed URL writes it: a lower-case name, a dotted IPv4 address or `[...]`.
+priv fn is_loopback_host(host: str) -> bool {
+    if host == "localhost" { return true }
+    let bare = if host.starts_with("[") && host.ends_with("]") { host[1..host.len() - 1].clone() } else { host.clone() }
+    match try std.sys.IpAddr.parse(bare) {
+        .Ok(address) => is_loopback(address),
+        .Err(_) => false,
+    }
+}

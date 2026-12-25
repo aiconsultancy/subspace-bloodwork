@@ -1,0 +1,44 @@
+namespace core.config
+
+priv fn board_order(mut parser: Parser, found: Option<std.json.Value>) -> Vec<str> {
+    let order: Vec<str> = []
+    let .Some(value) = found else { return order }
+    let .Some(items) = list_of(value) else {
+        warn(mut parser, "boardOrder", "expected an array; using the default order")
+        return order
+    }
+    for item in items {
+        if item.as_str() is .Some(id) { order.push(id.clone()) }
+    }
+    order
+}
+
+priv fn auto_refresh(mut parser: Parser, found: Option<std.json.Value>) -> bool {
+    let .Some(value) = found else { return true }
+    if value.is_null() { return true }
+    if value.as_bool() is .Some(enabled) { return enabled }
+    warn(mut parser, "autoRefresh", "expected true or false, got ${show_value(value)}; using true")
+    true
+}
+
+priv fn chat_engine(mut parser: Parser, section: Option<std.BTreeMap<str, std.json.Value>>) -> ChatEngine
+    needs { ChatDefault } {
+    let .Some(value) = member(section, "engine") else { return ChatDefault.engine() }
+    if value.is_null() { return ChatDefault.engine() }
+    match value.as_str() ?? "" {
+        "off" => .Off,
+        "copilot" => .Copilot,
+        "pi" => .Pi,
+        "acp" => .Acp,
+        _ => {
+            warn(
+                mut parser,
+                "chat.engine",
+                """
+                expected "off", "copilot", "pi" or "acp", got ${show_value(value)}; using the default
+                """,
+            )
+            ChatDefault.engine()
+        },
+    }
+}

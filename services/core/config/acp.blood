@@ -1,0 +1,74 @@
+/// `chat.acp`: the Agent Client Protocol agent that the ACP chat engine runs. The runtime owns each
+/// preset's command; this file only names the choice.
+namespace core.config
+
+/// An ACP agent preset. `Custom` runs `chat.acp.command`.
+@derive(Copy, Eq, Show, Default, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum AcpAgent {
+    @std.Default(default)
+    OpenCode
+    Claude
+    Codex
+    Gemini
+    Custom
+}
+
+/// Every preset, in the order Settings lists them.
+pub const ACP_AGENTS: [AcpAgent; 5] = [.OpenCode, .Claude, .Codex, .Gemini, .Custom]
+
+/// The `chat.acp.agent` value.
+pub fn AcpAgent.id(agent: AcpAgent) -> str {
+    match agent {
+        .OpenCode => "opencode",
+        .Claude => "claude",
+        .Codex => "codex",
+        .Gemini => "gemini",
+        .Custom => "custom",
+    }
+}
+
+pub fn AcpAgent.from_id(id: str) -> Option<AcpAgent> {
+    for agent in ACP_AGENTS {
+        if agent.id() == id { return .Some(agent) }
+    }
+    .None
+}
+
+/// The agent's own product name.
+pub fn AcpAgent.label(agent: AcpAgent) -> str {
+    match agent {
+        .OpenCode => "OpenCode",
+        .Claude => "Claude Code",
+        .Codex => "Codex",
+        .Gemini => "Gemini CLI",
+        .Custom => "Custom agent",
+    }
+}
+
+/// The short name chat shows for the engine, such as "Codex ready".
+pub fn AcpAgent.engine_label(agent: AcpAgent) -> str {
+    match agent {
+        .OpenCode => "OpenCode",
+        .Claude => "Claude",
+        .Codex => "Codex",
+        .Gemini => "Gemini",
+        .Custom => "ACP agent",
+    }
+}
+
+/// The selected agent, and an optional command that replaces its preset.
+@derive(Eq)
+pub struct AcpConfig {
+    pub agent: AcpAgent
+    /// The executable to run instead of the preset's. `custom` requires it.
+    pub command: Option<str>
+    /// The arguments to pass instead of the preset's.
+    pub args: Option<Vec<str>>
+    /// Extra environment variables for the agent process.
+    pub env: std.BTreeMap<str, str>
+}
+
+pub fn AcpConfig.new() -> AcpConfig {
+    AcpConfig { agent: .OpenCode, command: .None, args: .None, env: std.BTreeMap.new<str, str>() }
+}

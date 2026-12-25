@@ -1,0 +1,306 @@
+/// The config file (REQ-20): `config.json` in the platform config directory. The file is optional.
+/// Parsing never fails: an invalid value is reported as a [[Notice]] and replaced by its default.
+/// Tokens in a file that other users can read or write are ignored (REQ-23).
+namespace core.config
+
+@derive(Eq)
+pub struct Config {
+    /// The `terminal` object as the file has it. The terminal panel reads its own keys, such as
+    /// `fontFamily` and `fontSize`.
+    pub terminal: std.BTreeMap<str, std.json.Value>
+    pub board_order: Vec<str>
+    pub auto_refresh: bool
+    pub chat: ChatConfig
+    pub mcp: McpSettings
+    pub web: WebConfig
+    pub github: GitHub
+    /// `owner/name`, unique without regard to case, in file order.
+    pub repos: Vec<str>
+    /// Explicit board choices. Missing ids use the current product descriptor's default; ids the
+    /// product does not build stay unknown.
+    pub boards: std.BTreeMap<str, bool>
+    /// Saved choices for registered app and board features. Valid unknown feature ids remain here
+    /// for forward compatibility.
+    pub features: std.BTreeMap<str, bool>
+    /// Native boards' settings from their own files ([[board_file]]), keyed by board id. Only
+    /// [[load_with_boards]] reads them.
+    pub board_settings: std.BTreeMap<str, std.BTreeMap<str, std.json.Value>>
+    pub web_boards: Vec<WebBoard>
+}
+
+pub fn Config.new() -> Config {
+    Config {
+        terminal: std.BTreeMap.new<str, std.json.Value>(),
+        board_order: [],
+        auto_refresh: true,
+        chat: ChatConfig { engine: .Off, acp: AcpConfig.new() },
+        mcp: McpSettings.new(),
+        web: WebConfig.new(),
+        github: GitHub {},
+        repos: [],
+        boards: std.BTreeMap.new<str, bool>(),
+        features: std.BTreeMap.new<str, bool>(),
+        board_settings: std.BTreeMap.new<str, std.BTreeMap<str, std.json.Value>>(),
+        web_boards: [],
+    }
+}
+
+@derive(Copy, Eq, Show, Default, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum ChatEngine {
+    @std.Default(default)
+    Off
+    Copilot
+    Pi
+    /// An Agent Client Protocol agent, chosen by [[ChatConfig]]'s `acp`.
+    Acp
+}
+
+pub fn ChatEngine.label(engine: ChatEngine) -> str {
+    match engine {
+        .Off => "Off",
+        .Copilot => "Copilot",
+        .Pi => "Pi",
+        .Acp => "ACP agent",
+    }
+}
+
+/// The engine a product chose for configs that name none. Provide [[ChatDefault.Live]] once, in
+/// `main`.
+pub shareable service ChatDefault {
+    /// The configured product default, else [[ChatEngine]] `Off`.
+    fn engine() -> ChatEngine
+    /// Sets the chat engine used when `config.json` has no valid `chat.engine`. An explicit value in
+    /// the file, including `off`, always wins, and the default is never written to the file. The
+    /// first call wins; later calls change nothing and return `false`. Call it before any config
+    /// loads.
+    fn configure(engine: ChatEngine) -> bool
+}
+
+pub layer ChatDefault.Live: ChatDefault {
+    let chosen: Shared<Mutex<Option<ChatEngine>>> = no_choice()
+
+    fn engine() -> ChatEngine { chosen.with_mutex { mut c => c ?? .Off } }
+    fn configure(engine: ChatEngine) -> bool {
+        chosen.with_mutex { mut c =>
+            if c is .Some(_) {
+                false
+            } else {
+                c = .Some(engine)
+                true
+            }
+        }
+    }
+}
+
+priv fn no_choice() -> Shared<Mutex<Option<ChatEngine>>> { Shared.new_mutex<Option<ChatEngine>>(.None) }
+
+@derive(Eq)
+pub struct ChatConfig {
+    pub engine: ChatEngine
+    pub acp: AcpConfig
+}
+
+/// Administrator-controlled web research boundaries.
+@derive(Eq)
+pub struct WebConfig {
+    /// Exact hosts or one-label wildcards such as `*.example.com`.
+    pub allowed_hosts: Vec<str>
+    /// Allowed hosts that do not need per-call approval.
+    pub silent_allowed_hosts: Vec<str>
+    pub search: WebSearchConfig
+}
+
+pub fn WebConfig.new() -> WebConfig {
+    WebConfig { allowed_hosts: [], silent_allowed_hosts: [], search: WebSearchConfig {} }
+}
+
+/// An optional external search provider. Subspace supplies no provider itself.
+@derive(Eq)
+pub struct WebSearchConfig {
+    pub provider: Option<str> = .None
+    pub endpoint: Option<str> = .None
+}
+
+priv fn product_defaults() -> Config needs { ChatDefault } {
+    let config = Config.new()
+    config.chat.engine = ChatDefault.engine()
+    config
+}
+
+/// Whether the product may show and serve the board `id`. Every board of the product is active unless
+/// the config file sets it to `false`.
+pub fn Config.board_enabled(config: Config, id: str) -> bool {
+    config.board_enabled_or(id, true)
+}
+
+/// Resolves a product's default while preserving an explicit config choice.
+pub fn Config.board_enabled_or(config: Config, id: str, default_enabled: bool) -> bool {
+    config.boards.get_cloned(id.clone()) ?? default_enabled
+}
+
+/// Resolves one registered feature's lifecycle and toggle policy.
+pub fn Config.feature_enabled(config: Config, spec: core.features.FeatureSpec) -> bool {
+    if !core.features.valid_id(spec.id) { return false }
+    if spec.id.starts_with("board.") {
+        let parts: Vec<str> = spec.id.split(".")
+        if !config.board_enabled(parts[1]) { return false }
+    }
+    let saved = config.features.get_cloned(spec.id.clone())
+    match spec.stage {
+        .Removed => false,
+        .Experimental => spec.toggleable && (saved ?? false),
+        .Stable => if spec.toggleable { saved ?? spec.default_enabled } else { spec.default_enabled },
+    }
+}
+
+priv fn Config.has_tokens(config: Config) -> bool {
+    config.github.token is .Some(_) || config.web_boards.any({ board => !board.secrets.is_empty() })
+}
+
+priv fn Config.clear_tokens(mut config: Config) {
+    config.github.token = .None
+    for board in mut config.web_boards { board.secrets.clear() }
+}
+
+/// `<directory>/config.json` in the platform config directory, where the directory is
+/// [[core.state.directory_name]].
+pub fn path() -> Option<str> needs { product.Naming, std.sys.Env } {
+    let env = (try product.PlatformEnv.from_process()).ok() ?? return .None
+    let base = match env.os {
+        .Linux => match env.xdg_config_home {
+            .Some(dir) => if dir.is_absolute() { dir.clone() } else { env.home.join_str(".config") },
+            .None => env.home.join_str(".config"),
+        },
+        .Macos => env.home.join_str("Library").join_str("Application Support"),
+        .Windows => match env.app_data {
+            .Some(dir) => dir.clone(),
+            .None => return .None,
+        },
+    }
+    (try base.join_str(core.state.directory_name()).join_str("config.json").to_str()).ok()
+}
+
+/// Where the config file is, for messages that say where to set a value: its path, or "the config
+/// file" when there is no config directory.
+pub fn place() -> str needs { product.Naming, std.sys.Env } {
+    path() ?? "the config file"
+}
+
+/// Reads the config file. A missing file gives the defaults and no notice.
+pub fn load(file: str) -> (Config, Vec<Notice>)
+    needs { std.sys.Fs, std.sys.Env, core.former_ids.Installed, ChatDefault } {
+    let text = try { std.sys.Fs.read_text(file)? } catch {
+        std.sys.IoError { kind, .. } => {
+            let notices: Vec<Notice> = []
+            if !(kind is .NotFound) { notices.push(warning(file, "cannot read the file: $kind")) }
+            return (product_defaults(), notices)
+        },
+        std.Malformed { .. } => {
+            let notices: Vec<Notice> = [warning(file, "cannot read the file: stream did not contain valid UTF-8")]
+            return (product_defaults(), notices)
+        },
+    }
+    let (config, notices) = parse(text, file)
+    if config.has_tokens() && open_to_others(file) {
+        config.clear_tokens()
+        notices.push(warning(
+            file,
+            "other users can read or write this file, so Subspace ignores its tokens; run `chmod 600 $file`",
+        ))
+    }
+    (config, notices)
+}
+
+/// A board's id and the settings keys it declares as secret.
+pub struct BoardSecrets {
+    pub id: str
+    pub keys: Vec<str> = []
+}
+
+/// Reads the config file and the settings files of the boards and their declared secrets. Secret
+/// keys are omitted before settings enter [[Config]], which is shared across the app.
+pub fn load_with_boards(file: str, boards: Vec<BoardSecrets>) -> (Config, Vec<Notice>)
+    needs { std.sys.Fs, std.sys.Env, core.former_ids.Installed, ChatDefault } {
+    let (config, notices) = load(file)
+    let (settings, board_notices) = load_board_files(file, [board.id.clone() for board in boards])
+    for board in boards {
+        if settings.remove(board.id.clone()) is .Some(values) {
+            let kept = values.clone()
+            for key in board.keys { let _ = kept.remove(key.clone()) }
+            settings.insert(board.id.clone(), move kept)
+        }
+    }
+    config.board_settings = settings
+    for notice in board_notices { notices.push(notice.clone()) }
+    (config, notices)
+}
+
+/// True when group or others may read or write the file (REQ-23). A file whose mode cannot be read
+/// counts as open, so tokens are ignored rather than trusted. Windows has no such mode.
+priv fn open_to_others(file: str) -> bool needs { std.sys.Fs } {
+    if std.os.target() is .Windows { return false }
+    match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(file)) {
+        .Ok(stat) => (stat.mode.to_u32() & 0o066) != 0,
+        .Err(_) => true,
+    }
+}
+
+/// Parses the text of the config file. `file` names the file in notices. Settings saved under a
+/// Space's former id are read as the Space's own (see [[core.former_ids.Installed]]).
+pub fn parse(text: str, file: str) -> (Config, Vec<Notice>)
+    needs { std.sys.Env, core.former_ids.Installed, ChatDefault } {
+    parse_with(text, file, core.former_ids.Installed.renames())
+}
+
+/// As [[parse]], with the former ids `renames`.
+pub fn parse_with(text: str, file: str, renames: std.BTreeMap<str, str>) -> (Config, Vec<Notice>)
+    needs { std.sys.Env, ChatDefault } {
+    let parser = Parser { file: file.clone(), notices: [] }
+    let config = parse_config(mut parser, text, renames)
+    (config, parser.notices.clone())
+}
+
+/// `owner/name` as `^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$`.
+pub fn is_repo(value: str) -> bool {
+    let parts: Vec<str> = value.split("/")
+    parts.len() == 2 && parts.all { part => is_repo_part(part) }
+}
+
+priv fn is_repo_part(part: str) -> bool {
+    let bytes: [u8] = part
+    !bytes.is_empty() && bytes.all { b => std.text.is_ascii_alnum(b) || b == '.' || b == '_' || b == '-' }
+}
+
+/// How much of an invalid value a notice repeats.
+priv const MAX_NOTICE_CHARS: u64 = 80
+
+/// A short JSON rendering of an invalid value for a notice.
+priv fn show_value(value: std.json.Value) -> str {
+    let text = canonical(value).encode()
+    let count: u64 = 0
+    for (at, _) in text.char_indices() {
+        if count == MAX_NOTICE_CHARS { return text[0..at].clone() }
+        count += 1
+    }
+    text
+}
+
+/// `value` with the members of every object in name order.
+priv fn canonical(value: std.json.Value) -> std.json.Value {
+    match value {
+        .Object { .. } => {
+            let sorted = std.BTreeMap.new<str, std.json.Value>()
+            if object_of(value) is .Some(object) {
+                for (key, child) in object.entries_cloned() { sorted.insert(key.clone(), canonical(child)) }
+            }
+            value_of(sorted)
+        },
+        .List { items } => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() { out.push(canonical(items.get(i).clone())) }
+            std.json.Value.List { items: out.items }
+        },
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } => value.clone(),
+    }
+}

@@ -1,0 +1,18 @@
+namespace core.config
+
+/// The origin and path of a service base URL, without a trailing slash: `https`, no credentials,
+/// query or fragment.
+///
+/// greybeard: `core.http` is not ported yet. It takes this function over, as `plain_https_url`.
+priv fn service_url(value: str) -> Option<str> {
+    let url = (try std.url.parse(value)).ok() ?? return .None
+    if url.scheme != "https" || !url.userinfo.is_empty() || url.query is .Some(_) || url.fragment is .Some(_) {
+        return .None
+    }
+    let port = match url.port { .Some(port) => ":$port", .None => "" }
+    let end = loop (end: u64 = url.path.len()) {
+        if end == 0 || url.path.byte(end - 1) != '/' { break end }
+        continue(end - 1)
+    }
+    .Some("https://${url.host}$port${url.path[0..end]}")
+}

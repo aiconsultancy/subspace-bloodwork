@@ -1,0 +1,19 @@
+/// Conversions between a JSON object and a sorted map. A repeated name keeps its last value.
+namespace core.config
+
+pub fn object_of(value: std.json.Value) -> Option<std.BTreeMap<str, std.json.Value>> {
+    let .Object { keys, values } = value else { return .None }
+    let object = std.BTreeMap.new<str, std.json.Value>()
+    for i in 0..keys.len() { object.insert(keys.get(i).clone(), values.get(i).clone()) }
+    .Some(object)
+}
+
+pub fn value_of(object: std.BTreeMap<str, std.json.Value>) -> std.json.Value {
+    let keys: Vec<str> = []
+    let values: Vec<std.json.Value> = []
+    for (key, value) in object.entries_cloned() {
+        keys.push(key.clone())
+        values.push(value.clone())
+    }
+    std.json.Value.Object { keys: keys.items, values: values.items }
+}

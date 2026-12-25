@@ -1,0 +1,59 @@
+namespace core.config
+
+priv fn parse_mcp(mut parser: Parser, found: Option<std.BTreeMap<str, std.json.Value>>) -> McpSettings {
+    let settings = McpSettings.new()
+    let .Some(section) = found else { return settings }
+    settings.enabled = boolean(mut parser, section, "enabled")
+    settings.require_token = boolean(mut parser, section, "requireToken")
+    if section.get_cloned("bind") is .Some(value) {
+        let bind: Option<std.sys.IpAddr> = match value.as_str() {
+            .Some(text) => (try std.sys.IpAddr.parse(text)).ok(),
+            .None => .None,
+        }
+        match bind {
+            .Some(bind) => settings.bind = bind,
+            .None => warn(mut parser, "mcp.bind", "must be an IPv4 or IPv6 address; using the default"),
+        }
+    }
+    if section.get_cloned("port") is .Some(value) {
+        let port = value.as_u64() ?? 0
+        if port == 0 || port > 65535 {
+            warn(mut parser, "mcp.port", "must be an integer from 1 to 65535; using the default")
+        } else {
+            settings.port = port.to_u16()
+        }
+    }
+    if section.get_cloned("groups") is .Some(value) {
+        match object_of(value) {
+            .Some(groups) => {
+                for (id, value) in groups.entries_cloned() {
+                    let enabled = value.as_bool()
+                    if enabled is .Some(enabled) && !core.text.trim(id).is_empty() {
+                        settings.groups.insert(id.clone(), enabled)
+                    } else {
+                        warn(mut parser, "mcp.groups.$id", "expected a group id and true or false; using the default")
+                    }
+                }
+            },
+            .None => warn(mut parser, "mcp.groups", "expected an object; using the defaults"),
+        }
+    }
+    // An unsafe policy is turned off and goes back to loopback.
+    try { settings.validate()? } catch {
+        McpFieldError { field, reason } => {
+            warn(mut parser, field, reason)
+            settings.enabled = false
+            settings.bind = McpSettings.new().bind
+        },
+    }
+    settings
+}
+
+priv fn boolean(mut parser: Parser, section: std.BTreeMap<str, std.json.Value>, key: str) -> bool {
+    let .Some(value) = section.get_cloned(key.clone()) else { return false }
+    let .Some(value) = value.as_bool() else {
+        warn(mut parser, "mcp.$key", "expected true or false; using the default")
+        return false
+    }
+    value
+}

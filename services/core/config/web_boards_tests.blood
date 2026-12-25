@@ -1,0 +1,45 @@
+namespace core.config
+
+priv fn allowed(value: str) -> bool {
+    match try std.url.parse(value) {
+        .Ok(url) => web_board_url_allowed(url),
+        .Err(_) => false,
+    }
+}
+
+test "https and local http pages are allowed" {
+    let values: Vec<str> = [
+        "https://example.com",
+        "https://example.com:8443/path?q=1#top",
+        "http://localhost:5173/",
+        "http://LOCALHOST:3000",
+        "http://127.0.0.1:8080",
+        "http://127.1.2.3",
+        "http://[::1]:4000/app",
+    ]
+    for value in values { assert allowed(value) }
+}
+
+test "other schemes remote http and credentials are refused" {
+    let values: Vec<str> = [
+        "http://example.com",
+        "http://localhost.example.com",
+        "http://10.0.0.1",
+        "https://user:secret@example.com",
+        "https://user@example.com",
+        "http://user@localhost:3000",
+        "file:///etc/passwd",
+        "javascript:alert(1)",
+        "data:text/html,<p>hi</p>",
+        "about:blank",
+        "ftp://example.com",
+    ]
+    for value in values { assert !allowed(value) }
+}
+
+test "ids are short lower case names" {
+    let good: Vec<str> = ["grafana", "my-app", "a1", "x"]
+    for id in good { assert valid_web_board_id(id) }
+    let bad: Vec<str> = ["", "Grafana", "1app", "-app", "my_app", "my app", "é", "a".repeat(41)]
+    for id in bad { assert !valid_web_board_id(id) }
+}

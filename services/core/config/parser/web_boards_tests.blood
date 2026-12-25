@@ -1,0 +1,116 @@
+namespace core.config
+
+priv fn parsed_boards(text: str) -> (Vec<WebBoard>, Vec<str>) {
+    provide { std.sys.Env.Test, ChatDefault.Live, core.former_ids.Installed.Live } {
+        let (config, notices) = parse(text, "/c/config.json")
+        (config.web_boards.clone(), ["$notice" for notice in notices])
+    }
+}
+
+priv fn plain_board(id: str, title: str, url: str) -> WebBoard {
+    WebBoard {
+        id: id.clone(),
+        title: title.clone(),
+        source: .Url(url.clone()),
+        settings: std.BTreeMap.new<str, std.json.Value>(),
+        secrets: std.BTreeMap.new<str, core.Secret>(),
+        permissions: std.BTreeMap.new<str, bool>(),
+    }
+}
+
+test "valid entries load in id order with a default title" {
+    let (boards, notices) = parsed_boards(r#"{"webBoards": {
+        "wiki": {"title": " Team wiki ", "url": "https://wiki.example.com/start"},
+        "app": {"url": "http://localhost:5173"}
+    }}"#)
+    assert notices.is_empty()
+    assert boards.len() == 2
+    assert boards[0] == plain_board("app", "app", "http://localhost:5173/")
+    assert boards[1] == plain_board("wiki", "Team wiki", "https://wiki.example.com/start")
+}
+
+test "unusable entries are left out with a notice" {
+    let (boards, notices) = parsed_boards(r#"{"webBoards": {
+        "Bad": {"url": "https://example.com"},
+        "plain": {"url": "http://example.com"},
+        "secret": {"url": "https://user:pw@example.com"},
+        "missing": {"title": "No address"},
+        "text": "https://example.com",
+        "long": {"title": "", "url": "https://example.com"},
+        "both": {"url": "https://example.com", "path": "/srv/app"},
+        "relative": {"path": "apps/notes"},
+        "ok": {"url": "https://example.com"}
+    }}"#)
+    let ids: Vec<str> = [board.id.clone() for board in boards]
+    let expected: Vec<str> = ["ok"]
+    assert ids == expected
+    assert notices.len() == 8
+    assert notices.any({ notice => notice.contains("webBoards.secret") })
+    assert !notices.any({ notice => notice.contains("pw") })
+}
+
+test "a folder entry loads an absolute path" {
+    let (boards, notices) = parsed_boards(r#"{"webBoards": {"notes": {"title": "Notes", "path": "/tmp/notes-app"}}}"#)
+    assert notices.is_empty()
+    assert boards[0].source == .Folder("/tmp/notes-app")
+}
+
+priv fn folder(value: std.json.Value, home: Option<str>) -> Option<str> {
+    (try board_folder(value, home)).ok()
+}
+
+test "a home relative folder is expanded" {
+    assert folder(std.json.Value.Str("~/apps/notes"), .Some("/tmp")) == .Some("/tmp/apps/notes")
+    assert folder(std.json.Value.Str("~/apps/notes"), .None) == .None
+    assert folder(std.json.Value.Str(""), .Some("/tmp")) == .None
+    assert folder(std.json.Value.from_u64(3), .Some("/tmp")) == .None
+}
+
+test "settings and secrets load with their board" {
+    let (boards, notices) = parsed_boards(r#"{"webBoards": {"app": {
+        "url": "https://app.example.com",
+        "settings": {"endpoint": "https://api.example.com", "limit": 5, "compact": true},
+        "secrets": {"token": "s3cret"}
+    }}}"#)
+    assert notices.is_empty()
+    let board = boards[0].clone()
+    assert board.settings.get_cloned("limit") == .Some(std.json.Value.from_u64(5))
+    assert board.settings.get_cloned("compact") == .Some(std.json.Value.Bool(true))
+    let .Some(token) = board.secrets.get_cloned("token") else {
+        assert false
+        return
+    }
+    assert token.expose() == "s3cret"
+    assert "$token" == "***"
+}
+
+test "nested settings and non string secrets are refused" {
+    let (boards, notices) = parsed_boards(r#"{"webBoards": {
+        "nested": {"url": "https://a.example", "settings": {"x": {"y": 1}}},
+        "number": {"url": "https://a.example", "secrets": {"token": 5}},
+        "list": {"url": "https://a.example", "settings": ["x"]}
+    }}"#)
+    assert boards.is_empty()
+    assert notices.len() == 3
+}
+
+// The real disk: an in-memory file system has no permissions.
+@target(os: "linux")
+test "web board secrets in a file others can read are ignored" {
+    provide { std.sys.Host, ChatDefault.Live, core.former_ids.Installed.Live } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let file = dir.join("config.json")?
+        std.sys.write_text(file, r#"{"webBoards": {"app": {"url": "https://a.example", "secrets": {"t": "x"}}}}"#)?
+        set_mode(file, 0o644)?
+        let (config, notices) = load(file)
+        assert config.web_boards[0].secrets.is_empty()
+        assert "${notices[0]}".contains("chmod 600")
+    }
+}
+
+test "a web boards value that is not an object is reported" {
+    let (boards, notices) = parsed_boards(r#"{"webBoards": ["https://example.com"]}"#)
+    assert boards.is_empty()
+    assert notices.len() == 1
+}
