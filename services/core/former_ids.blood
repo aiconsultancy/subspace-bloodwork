@@ -65,10 +65,6 @@ priv fn state_shapes() -> Vec<Shape> {
 /// The state key that holds the active Space's id.
 priv const ACTIVE_SPACE: str = "app.dashboard"
 
-/// The state key of the GitHub account: the Framework owns it inside a namespace a Space also
-/// uses. It never moves, and nothing moves onto it.
-priv const GITHUB_ACCOUNT_KEY: str = "github.activeAccount"
-
 /// `key` as `shape` compares it.
 priv fn normal(key: str, shape: Shape) -> str {
     match shape {
@@ -113,7 +109,8 @@ priv fn moves(
 /// The state file's keys that name a former id, with their new keys. The Framework's own keys stay
 /// where they are.
 pub fn state_moves(keys: Vec<str>, renames: std.BTreeMap<str, str>) -> Vec<(str, str)> {
-    let owned: Vec<str> = [GITHUB_ACCOUNT_KEY]
+    // The GitHub account key: the Framework owns it inside a namespace a Space also uses.
+    let owned: Vec<str> = [core.credentials.GITHUB_ACCOUNT_KEY]
     moves(keys, renames, state_shapes(), owned)
 }
 

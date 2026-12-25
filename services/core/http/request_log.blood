@@ -1,0 +1,71 @@
+/// One log record per request: the method, the host, the path without its query
+/// string, the status and the duration. Never a header, a query string or a body.
+namespace core.http
+
+/// The log target every client request is filed under.
+pub const LOG_TARGET: str = "http"
+
+/// How a request ended.
+@derive(Eq, Show)
+pub enum Outcome {
+    Status(u16)
+    Failed(str)
+}
+
+/// What one request's record says.
+@derive(Eq, Show)
+pub struct RequestLine {
+    pub method: str
+    pub host: str
+    pub path: str
+    pub outcome: Outcome
+    pub millis: u64
+}
+
+/// The line for `method` to `url`. Only the host and the path of the URL are
+/// kept; a URL that cannot be read gives neither.
+pub fn RequestLine.new(method: str, url: str, move outcome: Outcome, millis: u64) -> RequestLine {
+    let (host, path) = match (try std.url.parse(url)) {
+        .Ok(parsed) => (parsed.host.clone(), parsed.path.clone()),
+        .Err(_) => ("", ""),
+    }
+    RequestLine { method: method.clone(), host, path, outcome, millis }
+}
+
+/// `Debug` for a response under 400, `Warn` for a failure status or no response
+/// at all.
+pub fn RequestLine.level(line: RequestLine) -> std.log.Level {
+    match line.outcome {
+        .Status(status) => if status < core.http.status.BAD_REQUEST { .Debug } else { .Warn },
+        .Failed(_) => .Warn,
+    }
+}
+
+/// `GET management.azure.com /subscriptions/x 200 843ms`.
+pub fn RequestLine.message(line: RequestLine) -> str {
+    let ending = match line.outcome {
+        .Status(status) => "$status",
+        .Failed(error) => "failed: $error",
+    }
+    "${line.method} ${line.host} ${line.path} $ending ${line.millis}ms"
+}
+
+pub fn RequestLine.status_text(line: RequestLine) -> str {
+    match line.outcome {
+        .Status(status) => "$status",
+        .Failed(_) => "0",
+    }
+}
+
+/// Writes the record of `line`.
+pub fn RequestLine.record(line: RequestLine) needs { std.Log } {
+    let status = line.status_text()
+    let millis = "${line.millis}"
+    std.Log.log(line.level(), LOG_TARGET, line.message(), [
+        .Str("method", line.method),
+        .Str("host", line.host),
+        .Str("path", line.path),
+        .Str("status", status),
+        .Str("duration_ms", millis),
+    ])
+}
