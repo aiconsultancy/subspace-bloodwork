@@ -38,7 +38,7 @@ test "a save keeps every other value in both files" {
         put(STATE, r#"{"board.layout":"wide","number":7}"#)?
         let store = Store.new(CONFIG, STATE)
         let _ = store.serve(.Open)
-        let reply = store.serve(.Save { theme: .Plasma, density: .Compact, spaces: [SpaceChoice { id: "left", on: false, default_on: true }] })
+        let reply = store.serve(.Save { theme: .Plasma, density: .Compact, spaces: [SpaceChoice { id: "left", on: false, default_on: true }], chat: .None })
         assert reply == .Some(.Saved)
         let config = std.json.Value.parse(text_of(CONFIG))?
         assert config == std.json.Value.parse(r#"{"chat":{"engine":"pi"},"boards":{"gone":false,"left":false},"future":{"keep":7},"boardOrder":["right","left"]}"#)?

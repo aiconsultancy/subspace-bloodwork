@@ -217,6 +217,29 @@ test "an engine that stops leaves its reason, and Reconnect asks for a new one" 
     assert p.requests == [Request.Connect] && p.run is .Starting && p.error is .None
 }
 
+test "an agent that ends while it starts leaves its reason and Reconnect" {
+    let p = Panel.new(acp_config())
+    p.connect()
+    p.requests = []
+    p.hear(.Error { message: "OpenCode exited unexpectedly." })
+    p.hear(.TurnDone)
+    assert p.run is .Disconnected && p.error == .Some("OpenCode exited unexpectedly.")
+    p.tell(.Reconnect)
+    assert p.requests == [Request.Connect]
+}
+
+test "Reconnect does nothing during a turn or without an error" {
+    let p = ready_panel()
+    p.tell(.Reconnect)
+    p.hear(.Delta { kind: .Assistant, text: "Hello " })
+    p.hear(.Error { message: "refused" })
+    p.tell(.Reconnect)
+    assert p.requests.is_empty()
+    p.hear(.TurnDone)
+    p.tell(.Reconnect)
+    assert p.requests == [Request.Connect]
+}
+
 test "the panel follows the chat that the engine restores, and closes the others" {
     let p = Panel.new(acp_config())
     let two = agent.ChatId { raw: 2 }

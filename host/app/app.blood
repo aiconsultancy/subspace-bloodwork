@@ -29,6 +29,10 @@ pub enum Msg<M> {
     SetTheme { theme: dashboard.Theme }
     SetDensity { density: dashboard.Density }
     SwitchSpace { ix: u64 }
+    /// Picks the ACP engine, or Off, in Settings.
+    PickChat { acp: bool }
+    PickAgent { agent: core.config.AcpAgent }
+    SwitchAcp
     SaveSettings
     /// Close Settings without a save.
     DiscardSettings
@@ -60,6 +64,8 @@ pub struct App<S, M> {
     pub active: u64 = 0
     pub theme: dashboard.Theme = .Serum
     pub density: dashboard.Density = .Regular
+    /// The engine of chat, as the config file has it. A change applies at the next start.
+    pub chat: ChatChoice = ChatChoice {}
     pub overlay: Overlay<M> = .None
     pub toasts: Vec<ShownToast<M>> = []
     pub next_toast: u64 = 1
@@ -113,6 +119,7 @@ pub fn App.new<S: dashboard.SpaceSet<M>, M>(product: product.Product, move space
 pub fn App.restore<S, M>(mut a: App<S, M>, saved: Saved) {
     a.theme = saved.theme
     a.density = saved.density
+    a.chat = saved.chat
     a.notices = saved.notices.clone()
     a.saves = true
 }
@@ -188,6 +195,12 @@ pub fn update<S: dashboard.SpaceSet<M>, M: std.Clone + std.Storable>(mut a: App<
             save_appearance_now(mut a)
         }
         .SwitchSpace { ix } => switch_space(mut a, ix)
+        .PickChat { acp } => {
+            let engine = picked_engine(acp, a.chat.engine)
+            edit_chat(mut a) { mut c => c.engine = engine }
+        }
+        .PickAgent { agent } => edit_chat(mut a) { mut c => c.agent = agent }
+        .SwitchAcp => edit_chat(mut a) { mut c => c.acp_enabled = !c.acp_enabled }
         .SaveSettings => save_settings(mut a)
         .DiscardSettings => discard_settings(mut a, mut cmds)
         .Stored { reply } => stored(mut a, move reply, mut cmds)

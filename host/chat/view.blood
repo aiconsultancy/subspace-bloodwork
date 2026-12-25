@@ -23,7 +23,7 @@ impl dashboard.Space<Msg> for Panel {
     }
 
     /// There is nothing to load again: Reconnect starts the engine.
-    fn reload(mut s: Self, mut out: dashboard.Outbox<Msg>) { if s.run is .Disconnected { update(mut s, .Reconnect, mut out) } }
+    fn reload(mut s: Self, mut out: dashboard.Outbox<Msg>) { update(mut s, .Reconnect, mut out) }
 
     fn signal(mut s: Self, sig: dashboard.Signal, mut out: dashboard.Outbox<Msg>) {
         if sig is .Activate {
@@ -46,7 +46,7 @@ impl dashboard.Space<Msg> for Panel {
             if s.off is .Some(why) { draw_off(why, t, mut v) } else {
                 transcript(s, t, mut v)
                 if !s.cards.is_empty() { card_view(s.cards[0], s.cards.len(), t, mut v) }
-                if s.error is .Some(error) { error_view(error, s.run is .Disconnected, t, mut v) }
+                if s.error is .Some(error) { error_view(error, s.can_reconnect(), t, mut v) }
                 composer(s, t, mut v)
             }
         }
@@ -236,10 +236,10 @@ priv fn card_view(card: Card, count: u64, t: dashboard.Tokens, mut v: ui.View<Ms
     }
 }
 
-priv fn error_view(error: str, stopped: bool, t: dashboard.Tokens, mut v: ui.View<Msg>) {
+priv fn error_view(error: str, reconnect: bool, t: dashboard.Tokens, mut v: ui.View<Msg>) {
     v.col("error", ui.Box { max_w: COLUMN, gap: 8.0, pad: ui.Insets { left: 20.0, top: 0.0, right: 20.0, bottom: 10.0 } }) { mut v =>
         prose(mut v, "text", error, t.red, t)
-        if stopped { dashboard.button(mut v, "reconnect", "Reconnect", .Primary, t, .Reconnect) }
+        if reconnect { dashboard.button(mut v, "reconnect", "Reconnect", .Primary, t, .Reconnect) }
     }
 }
 

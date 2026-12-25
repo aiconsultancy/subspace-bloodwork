@@ -231,3 +231,54 @@ test "a Space cannot take the person out of settings that are not saved" {
     r.send(.OpenPalette { mode: .Items })
     assert r.app.active == 0 && r.edit()?.on == [false, true]
 }
+
+priv fn engine_choice(n: u64) -> ui.Id { settings_panel().child("page").child("engine").child("choice").child("choice-$n").child("action") }
+priv fn agent_choice(n: u64) -> ui.Id { settings_panel().child("page").child("agent").child("choice").child("choice-$n").child("action") }
+priv fn acp_switch() -> ui.Id { settings_panel().child("page").child("acp-chat").child("action") }
+
+test "Settings turns on ACP chat only with its experiment, and keeps the other values" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, core.former_ids.Installed.Live, core.config.ChatDefault.Live } {
+        put(CONFIG, r#"{"chat":{"acp":{"command":"/opt/agent"}},"features":{"app.future":true},"github":{"token":"test-only"}}"#)?
+        let store = Store.new(CONFIG, STATE)
+        let r = open_rig(mut store)?
+        r.send(.OpenSettings { page: .Chat })
+        assert !r.shows(agent_choice(0))
+        r.press(mut store, engine_choice(1))
+        r.press(mut store, agent_choice(2))
+        r.press(mut store, settings_button("save"))
+        assert r.edit()?.error == "ACP agent chat is experimental and disabled. Enable it in Experiments or choose another engine."
+        assert !text_of(CONFIG).contains("engine")
+        r.send(.OpenSettings { page: .Experiments })
+        r.press(mut store, acp_switch())
+        r.press(mut store, settings_button("save"))
+        assert r.app.overlay is .None
+        assert r.app.toasts[0].toast.text == "Settings saved. Restart Subspace to apply service changes."
+        let choice = ChatChoice { engine: .Acp, acp_enabled: true, agent: .Codex }
+        assert r.app.chat == choice && store.load().chat == choice
+        let config = std.json.Value.parse(text_of(CONFIG))?
+        assert config.get_view("chat").map({ move c => c.to_owned() }) == .Some(std.json.Value.parse(r#"{"acp":{"command":"/opt/agent","agent":"codex"},"engine":"acp"}"#)?)
+        assert config.get_view("features").map({ move c => c.to_owned() }) == .Some(std.json.Value.parse(r#"{"app.acp-chat":true,"app.future":true}"#)?)
+        assert text_of(CONFIG).contains("test-only")
+    }
+}
+
+test "an engine that this build does not have shows as off and is kept" {
+    for (id, engine) in [("pi", core.config.ChatEngine.Pi), ("copilot", .Copilot)] {
+        provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, core.former_ids.Installed.Live, core.config.ChatDefault.Live } {
+            put(CONFIG, "{\"chat\":{\"engine\":\"$id\"}}")?
+            let store = Store.new(CONFIG, STATE)
+            let r = open_rig(mut store)?
+            r.send(.OpenSettings { page: .Chat })
+            assert r.shows(settings_panel().child("page").child("kept"))
+            // ACP and back to Off is no change.
+            r.press(mut store, engine_choice(1))
+            assert !r.shows(settings_panel().child("page").child("kept"))
+            r.press(mut store, engine_choice(0))
+            assert !r.app.unsaved()
+            r.send(.OpenSettings { page: .Experiments })
+            r.press(mut store, acp_switch())
+            r.press(mut store, settings_button("save"))
+            assert r.app.overlay is .None && store.load().chat.engine == engine
+        }
+    }
+}

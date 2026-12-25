@@ -110,6 +110,10 @@ pub fn Panel.new(config: core.config.Config) -> Panel {
 pub fn Panel.is_ready(p: Panel) -> bool { p.run is .Idle | .Running }
 pub fn Panel.is_busy(p: Panel) -> bool { p.run is .Running }
 
+/// Whether a new engine can help. The engine also drops a chat whose agent ended, and only its error says
+/// so. A new engine opens the saved chat again.
+pub fn Panel.can_reconnect(p: Panel) -> bool { p.run is .Disconnected || p.run is .Idle && p.error is .Some(_) }
+
 /// Whether the draft can go now, or wait for the start of the engine.
 pub fn Panel.can_send(p: Panel) -> bool {
     p.off is .None && !core.text.trim(p.draft).is_empty() && (p.run is .Idle || p.run is .Starting && p.queued is .None)
@@ -139,8 +143,9 @@ pub fn update(mut p: Panel, move msg: Msg, mut out: dashboard.Outbox<Msg>) {
         }
         .Toggle { id } => if p.expanded.contains(id) { p.expanded.retain { open => open != id } } else { p.expanded.push(move id) }
         .Copy { id } => for row in p.rows { if row.id == id { out.events.push(.Copy { text: row.text.source.clone() }) } }
-        .Reconnect => if p.run is .Disconnected {
+        .Reconnect => if p.can_reconnect() {
             p.error = .None
+            p.cards = []
             p.connected = false
             p.run = .Starting
             p.connect()
@@ -243,10 +248,14 @@ priv fn Panel.receive_chat(mut p: Panel, event: agent.ChatEvent, mut out: dashbo
     }
 }
 
-/// The turn ended, and its open requests with it.
+/// The turn ended, and its open requests with it. A chat that ends before it was ready did not start.
 priv fn Panel.end(mut p: Panel) {
     p.cards = []
-    if p.is_busy() { p.run = .Idle }
+    match p.run {
+        .Running => p.run = .Idle
+        .Starting => p.disconnect()
+        _ => {}
+    }
 }
 
 /// The engine stopped: a running turn ends with its requests, and nothing is allowed.
