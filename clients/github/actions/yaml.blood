@@ -1,0 +1,195 @@
+/// A workflow file as a tree, read with the rules of `serde_yaml_ng`: one document, no key twice in
+/// a mapping, aliases expanded, and plain scalars typed. Workflow files come from outside, so the
+/// depth, the number of nodes and the bytes of the tree are limited.
+namespace client_github.actions
+
+priv const MAX_DEPTH: u64 = 128
+/// greybeard: aliases are copies here, so these bound an alias bomb. A workflow of 1 MB has fewer.
+priv const MAX_TREE_NODES: u64 = 500_000
+priv const MAX_TREE_BYTES: u64 = 16 * 1024 * 1024
+
+/// Why a file is not readable.
+priv struct Reason {
+    text: str
+}
+
+priv fn bad(text: str) -> Reason { Reason { text: text.clone() } }
+
+priv struct Node {
+    /// A local tag, such as `!x`. Such a node is not equal to the same value without it.
+    tagged: bool = false
+    value: YamlValue
+}
+
+priv enum YamlValue {
+    Null
+    Bool(bool)
+    /// The number as Rust writes it.
+    Number(str)
+    Str(str)
+    Seq(Vec<Node>)
+    Map(Vec<(Node, Node)>)
+}
+
+@derive(Copy)
+priv struct Left {
+    nodes: u64
+    bytes: u64
+}
+
+priv fn read_tree(text: str) -> Node fails { Reason } {
+    let options = yaml.Options {
+        // Above the limit of [[build]], which counts as `serde_yaml_ng` does.
+        max_depth: MAX_DEPTH + 2, max_input_bytes: MAX_WORKFLOW_BYTES, allow_duplicate_keys: false, validate_aliases: true,
+    }
+    let doc = yaml.parse_with(text, options) catch { error => fail bad("${error.msg} at line ${error.line} column ${error.col}") }
+    let .Some(root) = doc.root_id() else { return Node { value: .Null } }
+    let left = Left { nodes: MAX_TREE_NODES, bytes: MAX_TREE_BYTES }
+    build(doc, root, 0, mut left)?
+}
+
+priv fn build(doc: yaml.Doc, id: yaml.NodeId, depth: u64, mut left: Left) -> Node fails { Reason } {
+    if left.nodes == 0 { fail bad("repetition limit exceeded") }
+    left.nodes -= 1
+    match doc.kind(id) {
+        .Alias => {
+            let target = doc.resolve(id) ?? fail bad("unresolved alias")
+            build(doc, target, depth, mut left)?
+        },
+        .Scalar => scalar(doc, id, mut left)?,
+        .Seq => {
+            if depth == MAX_DEPTH { fail bad("recursion limit exceeded") }
+            let items: Vec<Node> = []
+            let next = doc.first_child(id)
+            for _ in 0..doc.child_count(id) {
+                let .Some(child) = next else { break }
+                items.push(build(doc, child, depth + 1, mut left)?)
+                next = doc.next_sibling(child)
+            }
+            Node { tagged: is_local_tag(doc, id), value: .Seq(items) }
+        },
+        .Map => {
+            if depth == MAX_DEPTH { fail bad("recursion limit exceeded") }
+            let entries: Vec<(Node, Node)> = []
+            let next = doc.first_child(id)
+            for _ in 0..doc.pair_count(id) {
+                let .Some(key) = next else { break }
+                let .Some(value) = doc.next_sibling(key) else { break }
+                entries.push((build(doc, key, depth + 1, mut left)?, build(doc, value, depth + 1, mut left)?))
+                next = doc.next_sibling(value)
+            }
+            Node { tagged: is_local_tag(doc, id), value: .Map(entries) }
+        },
+        .Doc => fail bad("unexpected document"),
+    }
+}
+
+priv fn tag_of(doc: yaml.Doc, id: yaml.NodeId) -> Option<str> {
+    let .Some(tag) = doc.tag(id) else { return .None }
+    .Some(std.text.from_utf8_lossy(tag))
+}
+
+priv fn is_local_tag(doc: yaml.Doc, id: yaml.NodeId) -> bool { tag_of(doc, id) is .Some(tag) && tag.starts_with("!") }
+
+priv fn scalar(doc: yaml.Doc, id: yaml.NodeId, mut left: Left) -> Node fails { Reason } {
+    let text = doc.as_str(id) ?? fail bad("a scalar is not UTF-8")
+    if text.len() > left.bytes { fail bad("repetition limit exceeded") }
+    left.bytes -= text.len()
+    let plain = doc.scalar_style(id) == .Plain
+    let .Some(tag) = tag_of(doc, id) else {
+        let value: YamlValue = if plain { plain_value(text)? } else { .Str(text) }
+        return Node { value }
+    }
+    if tag.starts_with("!") {
+        let value: YamlValue = if plain { plain_value(text)? } else { .Str(text) }
+        return Node { tagged: true, value }
+    }
+    let value: YamlValue = match tag {
+        "tag:yaml.org,2002:bool" => .Bool(bool_of(text) ?? fail bad("invalid value: `$text` is not a boolean")),
+        "tag:yaml.org,2002:int" => .Number(integer(text)? ?? fail bad("invalid value: `$text` is not an integer")),
+        "tag:yaml.org,2002:float" => .Number(float(text) ?? fail bad("invalid value: `$text` is not a float")),
+        "tag:yaml.org,2002:null" => if is_null_word(text) { .Null } else { fail bad("invalid value: `$text` is not null") },
+        _ => .Str(text),
+    }
+    Node { value }
+}
+
+priv fn is_null_word(text: str) -> bool { text is "null" | "Null" | "NULL" | "~" }
+
+priv fn bool_of(text: str) -> Option<bool> {
+    match text {
+        "true" | "True" | "TRUE" => .Some(true),
+        "false" | "False" | "FALSE" => .Some(false),
+        _ => .None,
+    }
+}
+
+priv fn plain_value(text: str) -> YamlValue fails { Reason } {
+    if text.is_empty() || is_null_word(text) { return .Null }
+    if bool_of(text) is .Some(value) { return .Bool(value) }
+    if integer(text)? is .Some(number) { return .Number(number) }
+    if !leading_zero_digits(text) && float(text) is .Some(number) { return .Number(number) }
+    .Str(text.clone())
+}
+
+/// Such as `007`, which YAML 1.2 reads as a string.
+priv fn leading_zero_digits(text: str) -> bool {
+    let bytes: [u8] = text
+    let start: u64 = if bytes.len() > 0 && (bytes[0] == '-' || bytes[0] == '+') { 1 } else { 0 }
+    if bytes.len() < start + 2 || bytes[start] != '0' { return false }
+    for i in start + 1..bytes.len() {
+        if !std.text.is_ascii_digit(bytes[i]) { return false }
+    }
+    true
+}
+
+priv fn digit_value(b: u8) -> u64 {
+    if std.text.is_ascii_digit(b) { return (b - '0').to_u64() }
+    if b >= 'a' && b <= 'f' { return (b - 'a').to_u64() + 10 }
+    if b >= 'A' && b <= 'F' { return (b - 'A').to_u64() + 10 }
+    16
+}
+
+/// An integer in decimal digits, or `.None` when `text` is no integer. It fails for one that does
+/// not fit 64 bits.
+priv fn integer(text: str) -> Option<str> fails { Reason } {
+    let bytes: [u8] = text
+    let negative = text.starts_with("-")
+    let at: u64 = if negative || text.starts_with("+") { 1 } else { 0 }
+    let radix: u64 = 10
+    if bytes.len() >= at + 2 && bytes[at] == '0' {
+        if bytes[at + 1] == 'x' { radix = 16 }
+        if bytes[at + 1] == 'o' { radix = 8 }
+        if bytes[at + 1] == 'b' { radix = 2 }
+    }
+    if radix != 10 { at += 2 } else if leading_zero_digits(text) { return .None }
+    if at >= bytes.len() { return .None }
+    let number: u64 = 0
+    let overflow = false
+    for i in at..bytes.len() {
+        let digit = digit_value(bytes[i])
+        if digit >= radix { return .None }
+        if number > (std.u64.MAX - digit) / radix { overflow = true } else { number = number * radix + digit }
+    }
+    if overflow || (negative && number > std.i64.MAX.to_u64() + 1) { fail bad("invalid type: the integer $text is too large") }
+    .Some(if negative && number != 0 { "-$number" } else { "$number" })
+}
+
+priv fn float(text: str) -> Option<str> {
+    let unsigned = if text.starts_with("+") { text[1..].clone() } else { text.clone() }
+    if text.starts_with("+") && (unsigned.starts_with("+") || unsigned.starts_with("-")) { return .None }
+    if unsigned is ".inf" | ".Inf" | ".INF" { return .Some(".inf") }
+    if text is "-.inf" | "-.Inf" | "-.INF" { return .Some("-.inf") }
+    if text is ".nan" | ".NaN" | ".NAN" { return .Some(".nan") }
+    let number = std.num.parse_f64(unsigned) ?? return .None
+    if !number.is_finite() { return .None }
+    .Some("$number")
+}
+
+/// The text of a string, with or without a tag.
+priv fn text_of(node: Node) -> Option<str> {
+    match node.value {
+        .Str(text) => .Some(text.clone()),
+        .Null | .Bool(_) | .Number(_) | .Seq(_) | .Map(_) => .None,
+    }
+}

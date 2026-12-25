@@ -1,0 +1,49 @@
+namespace client_github.actions
+
+@derive(Eq, std.Json)
+pub struct Environment {
+    pub id: u64
+    pub name: str
+    pub url: str = ""
+    pub html_url: str = ""
+    pub deployment_branch_policy: Option<DeploymentBranchPolicy> = .None
+    pub protection_rules: Vec<ProtectionRule> = []
+}
+
+@derive(Copy, Eq, std.Json)
+pub struct DeploymentBranchPolicy {
+    pub protected_branches: bool
+    pub custom_branch_policies: bool
+}
+
+@derive(Eq, std.Json)
+pub struct ProtectionRule {
+    pub id: u64
+    @std.Json(rename: "type")
+    pub kind: str
+    pub wait_timer: Option<u64> = .None
+    pub reviewers: Vec<Reviewer> = []
+}
+
+@derive(Eq, std.Json)
+pub struct ReviewerIdentity {
+    pub login: Option<str> = .None
+    pub name: Option<str> = .None
+    pub slug: Option<str> = .None
+}
+
+@derive(Eq, std.Json)
+pub struct Reviewer {
+    @std.Json(rename: "type")
+    pub kind: str = ""
+    pub reviewer: Option<ReviewerIdentity> = .None
+}
+
+@derive(Eq, std.Json)
+pub struct PendingDeployment {
+    pub environment: Environment
+    pub wait_timer: u64 = 0
+    pub wait_timer_started_at: Option<str> = .None
+    pub reviewers: Vec<Reviewer> = []
+    pub current_user_can_approve: bool = false
+}

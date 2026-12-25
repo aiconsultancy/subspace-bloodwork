@@ -1,0 +1,107 @@
+/// Bounded reads of recent closed pull requests and of the status history of deployments.
+namespace client_github.lifecycle
+
+/// How often to read pull requests, Actions and deployments again in full, in the background.
+pub const REFRESH_INTERVAL_SECONDS: i64 = 10 * 60
+
+/// A closed pull request.
+pub struct ClosedPull {
+    priv number: u32
+    priv merged_at: Option<std.time.Timestamp>
+    priv merge_commit_sha: Option<str>
+    priv base_repo: Option<str>
+    priv body: Option<str>
+}
+
+@derive(std.Json)
+priv struct PullJson {
+    number: u32
+    merged_at: Option<str> = .None
+    merge_commit_sha: Option<str> = .None
+    base: Option<PullBase> = .None
+    body: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct PullBase {
+    repo: Option<PullRepository> = .None
+}
+
+@derive(std.Json)
+priv struct PullRepository {
+    full_name: str
+}
+
+pub fn ClosedPull.number(pull: ClosedPull) -> u32 { pull.number }
+
+pub fn ClosedPull.merged_at(pull: ClosedPull) -> Option<std.time.Timestamp> { pull.merged_at }
+
+pub fn ClosedPull.merge_commit_sha(pull: ClosedPull) -> Option<str> { pull.merge_commit_sha.clone() }
+
+pub fn ClosedPull.body(pull: ClosedPull) -> Option<str> { pull.body.clone() }
+
+/// Whether GitHub reports the pull request merged into this repository.
+pub fn ClosedPull.is_merged_into(pull: ClosedPull, repo: str) -> bool {
+    pull.merged_at.is_some() && pull.base_repo is .Some(base) && std.text.eq_ignore_ascii_case(base, repo)
+}
+
+priv fn closed_pull(wire: PullJson) -> ClosedPull fails { client_github.Error } {
+    let merged_at: Option<std.time.Timestamp> = .None
+    if wire.merged_at is .Some(text) {
+        merged_at = .Some(std.time.parse_rfc3339(text) catch { _ => fail client_github.internal.unexpected("response") })
+    }
+    let base_repo: Option<str> = .None
+    if wire.base is .Some(base) && base.repo is .Some(repo) { base_repo = .Some(repo.full_name.clone()) }
+    ClosedPull {
+        number: wire.number, merged_at, merge_commit_sha: wire.merge_commit_sha.clone(), base_repo, body: wire.body.clone(),
+    }
+}
+
+priv fn closed_pulls(rows: [PullJson]) -> Vec<ClosedPull> fails { client_github.Error } {
+    let pulls: Vec<ClosedPull> = []
+    for i in 0..rows.len() { pulls.push(closed_pull(rows[i])?) }
+    pulls
+}
+
+/// The 100 most recently updated closed pull requests.
+pub fn recent_closed_pulls(client: client_github.Client, login: str, repo: str) -> Vec<ClosedPull>
+    needs { client_github.Online }
+    fails { client_github.Error } {
+    let query: Vec<(str, str)> = [("state", "closed"), ("sort", "updated"), ("direction", "desc")]
+    closed_pulls(page<PullJson>(client, login, repo, ["pulls"], query)?)?
+}
+
+/// The pull requests that GitHub associates with the commit of a deployment.
+pub fn commit_pulls(client: client_github.Client, login: str, repo: str, sha: str) -> Vec<ClosedPull>
+    needs { client_github.Online }
+    fails { client_github.Error } {
+    client_github.check_sha(sha)?
+    closed_pulls(page<PullJson>(client, login, repo, ["commits", sha.clone(), "pulls"], [])?)?
+}
+
+/// The 100 newest deployments, without the history of each one.
+pub fn recent_deployments(client: client_github.Client, login: str, repo: str) -> Vec<client_github.actions.Deployment>
+    needs { client_github.Online }
+    fails { client_github.Error } {
+    page<client_github.actions.Deployment>(client, login, repo, ["deployments"], [])?
+}
+
+/// The newest 100 statuses of one deployment.
+pub fn deployment_history(client: client_github.Client, login: str, repo: str, id: u64) -> Vec<client_github.actions.DeploymentStatus>
+    needs { client_github.Online }
+    fails { client_github.Error } {
+    page<client_github.actions.DeploymentStatus>(client, login, repo, ["deployments", "$id", "statuses"], [])?
+}
+
+priv fn page<T: std.Json>(client: client_github.Client, login: str, repo: str, path: [str], query: [(str, str)]) -> Vec<T>
+    needs { client_github.Online }
+    fails { client_github.Error } {
+    client_github.check_login(login)?
+    let parsed = client_github.Repo.parse(repo)?
+    let segments: Vec<str> = ["repos", parsed.owner.clone(), parsed.name.clone()]
+    for segment in path { segments.push(segment.clone()) }
+    let all = query.to_vec()
+    all.push(("per_page", "100"))
+    let url = client_github.internal.rest_url(client.api_url().to_owned(), segments, all)?
+    client_github.internal.rest_json<Vec<T>>(login, url)?
+}

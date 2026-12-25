@@ -1,0 +1,102 @@
+/// Input from outside: workflow files, links and redirects.
+namespace client_github.actions
+
+priv fn reason(text: str) -> str {
+    match parse_workflow_definition(text) {
+        .Readable(_) => "readable",
+        .Unreadable(why) => why.clone(),
+    }
+}
+
+priv fn defaults(text: str) -> Vec<str> {
+    match parse_workflow_definition(text) {
+        .Readable(definition) => match definition.dispatch {
+            .Some(dispatch) => [dispatch.inputs[i].default.clone() ?? "none" for i in 0..dispatch.inputs.len()],
+            .None => [],
+        },
+        .Unreadable(why) => [why.clone()],
+    }
+}
+
+test "a workflow key twice, a second document and an unknown alias are refused" {
+    assert reason("jobs: {}\njobs: {}\n").starts_with("invalid workflow YAML: ")
+    assert reason("jobs: {}\nenv: {a: 1, a: 2}\n").starts_with("invalid workflow YAML: ")
+    assert reason("jobs: {}\n---\njobs: {}\n").starts_with("invalid workflow YAML: ")
+    assert reason("jobs: {}\nenv: *missing\n").starts_with("invalid workflow YAML: ")
+    assert reason("") == "workflow YAML root is not a mapping"
+}
+
+test "an alias bomb and deep nesting are refused" {
+    let bomb = "a0: &a0 [x,x,x,x,x,x,x,x,x]\n"
+    for i in 1..10 {
+        let alias = "*a${i - 1}"
+        bomb.push("a$i: &a$i [$alias,$alias,$alias,$alias,$alias,$alias,$alias,$alias,$alias]\n")
+    }
+    bomb.push("jobs: {}\n")
+    assert reason(bomb) == "invalid workflow YAML: repetition limit exceeded"
+    assert reason("jobs: {}\na: &a [*a]\n").starts_with("invalid workflow YAML: ")
+    assert reason("jobs: {}\na: ${"[".repeat(127)}${"]".repeat(127)}\n") == "readable"
+    assert reason("jobs: {}\na: ${"[".repeat(128)}${"]".repeat(128)}\n").starts_with("invalid workflow YAML: ")
+}
+
+test "scalars, aliases and tags read as serde_yaml_ng reads them" {
+    let text = r#"
+x: &kind string
+on:
+  workflow_dispatch:
+    inputs:
+      a: {type: *kind, default: 0x1F}
+      b: {default: 007}
+      c: {default: 1.50}
+      d: {default: -0}
+      e: {default: ~}
+      f: {default: !!str true}
+      g: {default: True}
+      h: {default: .Inf}
+jobs: {}
+"#
+    assert defaults(text) == ["31", "007", "1.5", "0", "", "true", "true", ".inf"]
+    assert defaults("on: {workflow_dispatch: {inputs: {a: {default: !x y}}}}\njobs: {}") == ["workflow input value is not a scalar"]
+    assert reason("jobs: !x {build: {}}") == "readable"
+    assert reason("!x jobs: {}") == "workflow has no jobs mapping"
+    assert reason("jobs: {1: {}}") == "job key is not a string"
+    assert reason("jobs: {}\na: !!int no\n").starts_with("invalid workflow YAML: ")
+}
+
+priv layer Elsewhere: client_test_support.Answers {
+    fn reply(request: http.ClientRequest, _earlier: [http.ClientRequest]) -> http.StubReply {
+        if request.url.starts_with("https://logs.example.test/") { return client_test_support.json(200, "done") }
+        client_test_support.json_with(302, [("Location", "https://logs.example.test/1")], "")
+    }
+}
+
+test "a job log redirect carries no credential" {
+    provide { http.Client.Stub(.empty()), client_test_support.Mock, Elsewhere, client_github.fixture.Signed(.Environment, "ann", "fixture-token"), std.sys.Clock.Fixed, client_github.Cache.Memory, Actions.Live(test_client()) } {
+        assert Actions.job_log("ann", "o/r", 30)?.text == "done"
+        let requests = client_test_support.requests()
+        assert requests.len() == 2
+        assert !requests[1].headers.contains("authorization")
+    }
+}
+
+priv layer Foreign(link: str): client_test_support.Answers {
+    fn reply(_request: http.ClientRequest, _earlier: [http.ClientRequest]) -> http.StubReply {
+        client_test_support.json_with(200, [("Link", "<$link>; rel=\"next\"")], "[]")
+    }
+}
+
+test "a page link to another origin, with a user or outside the api path is not followed" {
+    let links: Vec<str> = ["https://evil.example.test/x", "http://api.github.test/x", "https://user@api.github.test/api/x", "/x", "$BASE/outside"]
+    let client = client_github.Client.new().with_api_url("$BASE/api")
+    for link in links {
+        provide { http.Client.Stub(.empty()), client_test_support.Mock, Foreign(link.clone()), client_github.fixture.Signed(.Environment, "ann", "fixture-token"), std.sys.Clock.Fixed } {
+            let page = try pages<TagRef>(acting(client, "ann"), PageRequest { repo: "o/r", endpoint: "tags", max_pages: 2 })
+            assert message_of(page) == "GitHub returned an unexpected pagination link."
+            assert request_count() == 1
+        }
+    }
+}
+
+test "dot segments never lead out of the repository" {
+    assert action_url(BASE, "o/r", "actions/workflows/../../x/dispatches", [])? == "$BASE/repos/o/r/actions/workflows/x/dispatches"
+}

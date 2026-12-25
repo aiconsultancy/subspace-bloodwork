@@ -25,15 +25,16 @@ itself holds no credential and no answer.
 | `validate` | `validate.blood` | ported |
 | `scope` | `client_github.scope` | ported |
 | `queries`, `raw` | `queries.blood`, `raw/` | ported |
-| `transport` | `transport.blood`, `transport/` | ported, except the Copilot headers |
+| `transport` | `transport.blood`, `transport/` | ported, without the Copilot headers |
 | `cache` | `cache.blood` | ported |
 | `Client`, `open_pull_requests`, `pull_request_writes`, `rest_pages` | `client.blood`, `client/` | ported |
 | `bound` | `bound.blood` | ported, without `bound::packages` |
 | `work` | `work.blood` | ported |
-| `actions`, `lifecycle` | | not ported |
-| `copilot_agents`, `copilot_agent_sessions` | | not ported |
-| `issue_report` | | not ported |
+| `actions` | `client_github.actions` | ported |
+| `lifecycle` | `client_github.lifecycle` | ported |
 | `bound::packages` | | not ported |
+| `copilot_agents`, `copilot_agent_sessions` | | deferred: only the Copilot Agents Space and the Copilot engine use them |
+| `issue_report` | | not ported: only `host/report-issue` uses it, and that crate is deferred |
 
 `client_github.internal` has no promise of stability. Only this package may use it.
 
@@ -54,17 +55,24 @@ There are three ways to send a request:
 | `BoundRead` | one, verified to belong to the login | fails |
 | `PinnedWork` | one, verified to belong to the work account | fails; the next operation verifies again |
 
-A write to REST is sent once. A GraphQL write that goes through `Client` is sent once more only after
-a 401.
+A write to REST is sent once. A GraphQL write that goes through `Client`, and the writes of
+`actions`, are sent once more only after a 401.
 
 ## Redirects and links
 
 - Only a GET follows a redirect, at most 10 times. No request after the first one carries the
   credential, not even on the same host. An `https` address never leads to an `http` one.
-- A link to the next page must have the origin of the API and a path below it, without user
-  information or a fragment. The check uses the parsed address, so `..` and `%2e%2e` do not pass.
+- A link to the next page, also in `actions`, must have the origin of the API and a path below it,
+  without user information or a fragment. The check uses the parsed address, so `..` and `%2e%2e` do not pass.
 - `Client.with_api_url` decides where the credential goes. Never take it from input that a person did
   not choose. The live layers of `http.Client` refuse `http` and private addresses by default.
+
+## Workflow files
+
+`actions.parse_workflow_definition` reads text that anyone with write access to a repository can
+change. It refuses a file above 1 MB, more than one document, a key twice in one mapping, an unknown
+or recursive alias, nesting above 128, and a tree of more than 500,000 nodes or 16 MiB after aliases
+are expanded.
 
 ## Differences from Rust
 
@@ -86,4 +94,14 @@ a 401.
 - `Client.file` and `Client.image` take the repository, commit and path as one `FileAt`.
 - A check without a name or a status, and a requested reviewer without a login, is read as an empty
   text. Rust refuses the whole answer. GitHub's schema says that these fields are never missing.
+- The trait `ActionsApi` is the service `actions.Actions`, without the prefix `actions_`. Its layer is
+  `Actions.Live(client)`.
+- A page link of `actions` must stay below the path of the API. Rust checks only its origin there.
+- An integer beyond 64 bits in a workflow file makes it unreadable. Rust reads one beyond 128 bits as a
+  float. The text after `invalid workflow YAML:` comes from Blood's parser.
+- The functions of `lifecycle` take the client as their first argument. `merged_at` covers the years
+  1677 to 2262. A date outside them makes the answer unreadable.
+- Two tests of the pinned credential read through Copilot calls in Rust. Here they use plain REST reads
+  and count the same requests. Their one check of a Copilot answer, that a task has one session, does
+  not apply.
 - The tests answer in memory. They do not cover sockets, HTTP framing, TLS or certificates.

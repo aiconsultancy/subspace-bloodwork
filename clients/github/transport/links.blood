@@ -16,3 +16,14 @@ pub fn join_url(from: str, link: str) -> str fails { client_github.Error } {
     let joined = std.url.resolve(from, link) ?? fail unexpected("pagination link")
     joined.href()
 }
+/// Refuses an address that is not at the origin of `api` and below its path, or that has user
+/// information or a fragment. The credential goes to every address that this passes.
+pub fn check_page_url(api: str, url: str) fails { client_github.Error } {
+    let base = std.url.parse("$api/") ?? fail unexpected("GitHub API URL")
+    let target = std.url.parse(url) ?? fail unexpected("pagination link")
+    let is_below = target.origin() == base.origin()
+        && target.userinfo.is_empty()
+        && target.fragment.is_none()
+        && target.path.starts_with(base.path)
+    if !is_below { fail unexpected("pagination link") }
+}

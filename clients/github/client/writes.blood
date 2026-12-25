@@ -27,17 +27,6 @@ priv fn merge_target(settings: MergeSettings, node: client_github.internal.RawDe
     .Some(MergeTarget { head_sha, base_ref: base_ref.clone(), method })
 }
 
-/// Sends a write once and returns the body of the answer. As in Rust, the rate limit headers of a
-/// refused write are not read, only its message.
-priv fn write_once(credential: Credential, login: str, call: client_github.internal.Call) -> Vec<u8>
-    needs { http.Client, std.sys.Clock }
-    fails { Error } {
-    let results = client_github.internal.exchange(credential, [call.clone()])
-    let received = (results.pop() ?? .Err(client_github.internal.unreachable()))?
-    received.headers = http.ClientHeaders.new()
-    received.checked(credential, credential.account(.Some(login.clone())), call)?.body
-}
-
 @derive(std.Json)
 priv struct CommentBody {
     body: str
@@ -51,7 +40,7 @@ pub fn Client.issue_comment(client: Client, login: str, key: str, body: str) nee
     check_body(text, true)?
     let url = client_github.internal.rest_url(client.api_url, ["repos", item.repo.owner.clone(), item.repo.name.clone(), "issues", "${item.number}", "comments"], [])?
     let call = client_github.internal.Call.write(.Post, url, std.json.encode(CommentBody { body: text }))
-    let _ = write_once(client_github.internal.credential(.Some(login.clone()))?, login, call)?
+    let _ = client_github.internal.send(client_github.internal.credential(.Some(login.clone()))?, .Some(login.clone()), call)?
 }
 
 priv fn pull_url(client: Client, item: ItemRef, more: [str]) -> str fails { Error } {
@@ -65,7 +54,7 @@ pub fn Client.close_pull_request(client: Client, login: str, key: str) needs { O
     check_login(login)?
     let item = ItemRef.parse(key)?
     let call = client_github.internal.Call.write(.Patch, pull_url(client, item, [])?, r#"{"state":"closed"}"#)
-    let _ = write_once(client_github.internal.credential(.Some(login.clone()))?, login, call)?
+    let _ = client_github.internal.send(client_github.internal.credential(.Some(login.clone()))?, .Some(login.clone()), call)?
 }
 
 @derive(std.Json)
@@ -94,7 +83,8 @@ pub fn Client.merge_pull_request(client: Client, login: str, key: str, target: M
         .Rebase => "rebase",
     }
     let body = std.json.encode(MergeBody { sha: target.head_sha.clone(), merge_method })
-    let answer = write_once(bound.credential, bound.account, client_github.internal.Call.write(.Put, pull_url(client, item, ["merge"])?, body))?
-    let result = std.json.decode_bytes<MergeResult>(answer.view_of()) ?? MergeResult {}
+    let call = client_github.internal.Call.write(.Put, pull_url(client, item, ["merge"])?, body)
+    let answer = client_github.internal.send(bound.credential, .Some(bound.account.clone()), call)?
+    let result = std.json.decode_bytes<MergeResult>(answer.body.view_of()) ?? MergeResult {}
     if !result.merged { fail client_github.internal.failed(502, "GitHub did not confirm the merge.") }
 }

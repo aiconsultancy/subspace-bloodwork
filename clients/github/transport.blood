@@ -118,6 +118,13 @@ priv fn redirect_target(from: str, headers: http.ClientHeaders) -> str fails { c
     href[0..(href.find("#") ?? href.len())].clone()
 }
 
+/// What is left of the time of `call`, in milliseconds.
+priv fn time_left(call: Call, started: u64) -> u64 needs { std.sys.Clock } fails { client_github.Error } {
+    let spent = (std.sys.Clock.now() - started) / 1_000_000
+    if spent >= call.timeout_ms { fail unreachable() }
+    call.timeout_ms - spent
+}
+
 /// Follows the redirects of a GET, without the credential.
 priv fn follow(call: Call, move first: Received, started: u64) -> Received needs { http.Client, std.sys.Clock } fails { client_github.Error } {
     let current = move first
@@ -128,10 +135,7 @@ priv fn follow(call: Call, move first: Received, started: u64) -> Received needs
         if hops == call.redirects { fail unreachable() }
         hops += 1
         url = redirect_target(url, current.headers)?
-        let spent = (std.sys.Clock.now() - started) / 1_000_000
-        if spent >= call.timeout_ms { fail unreachable() }
-        let left = call.timeout_ms - spent
-        let next = request(call, url, .None, left) ?? fail unreachable()
+        let next = request(call, url, .None, time_left(call, started)?) ?? fail unreachable()
         current = received(try http.Client.execute(next))?
     }
     current
@@ -159,6 +163,8 @@ pub fn Received.checked(move received: Received, credential: client_github.Crede
         (std.json.decode_bytes<Message>(text) ?? Message {}).message ?? ""
     }
     if status == 400 { fail failed(400, message) }
+    // As in Rust, only the message of a refused REST write can say that it was a rate limit.
+    if call.api == .Rest && call.method != .Get { fail http_failure(account, .Rest, Failure { status, message }) }
     fail http_failure(account, call.api, Failure {
         status
         remaining: headers.get("x-ratelimit-remaining")
@@ -207,15 +213,30 @@ pub struct Partial {
     pub end: BodyEnd
 }
 
-/// Sends `call` once with `credential` and keeps what came of the body. No redirect is followed. It
-/// fails only when no status came.
+/// Sends `call` once with `credential` and keeps what came of the body. A GET follows redirects as
+/// [[exchange]] does, without the credential. It fails only when no status came.
 pub fn exchange_partial(credential: client_github.Credential, call: Call) -> Partial
-    needs { http.Client }
+    needs { http.Client, std.sys.Clock }
     fails { client_github.Error } {
-    let ready = request(call, call.url, .Some(credential.authorization()), call.timeout_ms) ?? fail unreachable()
+    let started = std.sys.Clock.now()
+    let first = request(call, call.url, .Some(credential.authorization()), call.timeout_ms) ?? fail unreachable()
+    let current = read_partial(first, call.max_bytes)?
+    let url = call.url.clone()
+    let hops: u64 = 0
+    while call.method == .Get && call.redirects > 0 && http.is_redirect(current.status) {
+        if hops == call.redirects { fail unreachable() }
+        hops += 1
+        url = redirect_target(url, current.headers)?
+        let next = request(call, url, .None, time_left(call, started)?) ?? fail unreachable()
+        current = read_partial(next, call.max_bytes)?
+    }
+    current
+}
+
+priv fn read_partial(move request: http.ClientRequest, max_bytes: u64) -> Partial needs { http.Client } fails { client_github.Error } {
     // One byte more shows that there is more.
-    let limit = call.max_bytes + 1
-    let opened = http.Client.open(ready.with_max_response_bytes(limit)) ?? fail unreachable()
+    let limit = max_bytes + 1
+    let opened = http.Client.open(request.with_max_response_bytes(limit)) ?? fail unreachable()
     let (status, headers, handle) = http.OpenedResponse.into_parts(move opened)
     defer http.Client.close_body_quiet(move handle)
     let body: Vec<u8> = []
@@ -228,13 +249,38 @@ pub fn exchange_partial(credential: client_github.Credential, call: Call) -> Par
         }
         body.push_bytes(chunk.data.view_of())
         if body.len() == limit {
-            body.truncate(call.max_bytes)
+            body.truncate(max_bytes)
             end = .Cut
             break
         }
         if chunk.done { break }
     }
     Partial { status, headers, body, end }
+}
+
+/// Passes a success on, also when its body was cut. Anything else is an error, and so is a body that
+/// broke off.
+pub fn Partial.checked(move partial: Partial, credential: client_github.Credential, account: str, call: Call) -> Partial
+    fails { client_github.Error } {
+    if partial.status >= 200 && partial.status < 300 {
+        if partial.end == .Broken { fail unreachable() }
+        return partial
+    }
+    let Partial { status, headers, body, .. } = move partial
+    let _ = Received { status, headers, body: .Some(body) }.checked(credential, account, call)?
+    fail unreachable()
+}
+
+/// Reads the start of an answer with the credential of `login`, and once more after a 401.
+pub fn read_start_as(login: str, call: Call) -> Partial needs { Online } fails { client_github.Error } {
+    let first = credential(.Some(login.clone()))?
+    let got = try exchange_partial(first, call)?.checked(first, first.account(.Some(login.clone())), call)
+    if !is_rejected(got) { return (move got)? }
+    client_github.Credentials.invalidate(first)
+    let fresh = credential(.Some(login.clone()))?
+    let again = try exchange_partial(fresh, call)?.checked(fresh, fresh.account(.Some(login.clone())), call)
+    if is_rejected(again) { client_github.Credentials.invalidate(fresh) }
+    (move again)?
 }
 
 /// Sends `call` once with `credential`. Nothing is retried.

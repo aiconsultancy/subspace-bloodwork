@@ -63,3 +63,40 @@ test "without an account there is nothing to pin" {
         assert client_test_support.requests().is_empty()
     }
 }
+/// Names the owner of each token, and answers every read with `status`.
+priv layer OwnersAndReads(status: u16): client_test_support.Answers {
+    fn reply(request: http.ClientRequest, _earlier: [http.ClientRequest]) -> http.StubReply {
+        if client_test_support.line(request) != "POST /graphql" { return client_test_support.json(status, r#"{"message":"x"}"#) }
+        if authorization(request) == "Bearer token-a" { return client_test_support.json(200, viewer_json("U_a", "work_emu")) }
+        client_test_support.json(200, viewer_json("U_b", "other_emu"))
+    }
+}
+
+test "a pinned operation sends every request with the credential it verified" {
+    provide { http.Client.Stub(.empty()), client_test_support.Mock, OwnersAndReads(200), client_github.fixture.Signed(.SignedIn, "work_emu", "token-a"), std.sys.Clock.Fixed, Cache.Memory } {
+        let work = test_client().pin_work()?
+        assert work.login() == "work_emu"
+        assert work.account_id() == "U_a"
+        client_github.fixture.Tokens.set("work_emu", "token-b")
+        for i in 0..3 { let _ = work.rest_json<std.json.Value>("$BASE/read/$i")? }
+        let requests = client_test_support.requests()
+        assert requests.len() == 4
+        assert requests.all({ request => authorization(request) == "Bearer token-a" })
+        assert requests.count({ request => client_test_support.line(request) == "POST /graphql" }) == 1
+    }
+}
+
+test "a rejected pinned credential is not retried with another" {
+    provide { http.Client.Stub(.empty()), client_test_support.Mock, OwnersAndReads(401), client_github.fixture.Signed(.SignedIn, "work_emu", "token-a"), std.sys.Clock.Fixed, Cache.Memory } {
+        let work = test_client().pin_work()?
+        client_github.fixture.Tokens.set("work_emu", "token-b")
+        assert status_of(try work.rest_json<std.json.Value>("$BASE/read")) == 401
+        let requests = client_test_support.requests()
+        assert requests.len() == 2
+        assert requests.all({ request => authorization(request) == "Bearer token-a" })
+        // The next operation does not trust what was verified for the rejected token.
+        client_github.fixture.Tokens.set("work_emu", "token-a")
+        let _ = test_client().pin_work()?
+        assert client_test_support.requests().len() == 3
+    }
+}

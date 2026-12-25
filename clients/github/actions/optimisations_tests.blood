@@ -1,0 +1,175 @@
+namespace client_github.actions
+
+priv const SHA: str = "0123456789abcdef0123456789abcdef01234567"
+priv const YAML: str = "on: workflow_dispatch\njobs:\n  build: {}\n"
+priv const PATH: str = ".github/workflows/ci.yml"
+
+priv fn is_status_read(request: http.ClientRequest) -> bool { client_test_support.line(request).contains("/statuses?") }
+
+/// The deployments 1 to 100, with `fields` after each id.
+priv fn hundred(fields: str) -> str {
+    let records: Vec<str> = ["{\"id\":$id$fields}" for id in 1..=100]
+    "[${std.text.join(records, ",")}]"
+}
+
+/// A list of 100 deployments, and one status for each.
+priv layer Hundred(fields: str): client_test_support.Answers {
+    fn reply(request: http.ClientRequest, _earlier: [http.ClientRequest]) -> http.StubReply {
+        if is_status_read(request) { return client_test_support.json(200, r#"[{"id":101,"state":"success"}]"#) }
+        client_test_support.json(200, hundred(fields))
+    }
+}
+
+test "latest deployment hydrates only one of a hundred records" {
+    provide { http.Client.Stub(.empty()), client_test_support.Mock, Hundred(r#","environment":"prod""#), client_github.fixture.Signed(.Environment, "ann", "fixture-token"), std.sys.Clock.Fixed, client_github.Cache.Memory, Actions.Live(test_client()) } {
+        let .Some(latest) = Actions.latest_deployment("ann", "o/r", "prod")? else {
+            assert false
+            return
+        }
+        assert latest.id == 1
+        assert latest.latest_status is .Some(status) && status.state == "success"
+        let requests = client_test_support.requests()
+        assert requests.len() == 2
+        assert client_test_support.line(requests[0]).contains("environment=prod")
+        assert client_test_support.line(requests[0]).ends_with("per_page=1")
+        assert client_test_support.line(requests[1]).ends_with("/deployments/1/statuses?per_page=1")
+    }
+}
+
+test "latest deployment empty history makes one request" {
+    provide { http.Client.Stub(.empty()), client_test_support.Mock, Says(200, "[]"), client_github.fixture.Signed(.Environment, "ann", "fixture-token"), std.sys.Clock.Fixed, client_github.Cache.Memory, Actions.Live(test_client()) } {
+        assert Actions.latest_deployment("ann", "o/r", "prod")?.is_none()
+        assert request_count() == 1
+    }
+}
+
+priv layer Fails(fail_status: bool): client_test_support.Answers {
+    fn reply(request: http.ClientRequest, _earlier: [http.ClientRequest]) -> http.StubReply {
+        if fail_status && !is_status_read(request) { return client_test_support.json(200, r#"[{"id":1,"environment":"prod"}]"#) }
+        client_test_support.json(403, "{}")
+    }
+}
+
+test "latest deployment propagates list and status errors" {
+    for fail_status in [false, true] {
+        provide { http.Client.Stub(.empty()), client_test_support.Mock, Fails(fail_status), client_github.fixture.Signed(.Environment, "ann", "fixture-token"), std.sys.Clock.Fixed, client_github.Cache.Memory, Actions.Live(test_client()) } {
+            let result = try Actions.latest_deployment("ann", "o/r", "prod")
+            assert status_of(result) == 403
+            assert request_count() == if fail_status { 2 } else { 1 }
+        }
+    }
+}
+
+test "historical deployments still hydrate every record" {
+    provide { http.Client.Stub(.empty()), client_test_support.Mock, Hundred(""), client_github.fixture.Signed(.Environment, "ann", "fixture-token"), std.sys.Clock.Fixed, client_github.Cache.Memory, Actions.Live(test_client()) } {
+        let history = Actions.deployments("ann", "o/r", .Some("prod"))?
+        assert history.items.len() == 100
+        for i in 0..history.items.len() { assert history.items[i].latest_status.is_some() }
+        let requests = client_test_support.requests()
+        assert requests.len() == 101
+        assert client_test_support.line(requests[0]).ends_with("per_page=100")
+    }
+}
+
+priv fn is_readable(login: str, repo: str, sha: str, path: str) -> bool needs { Actions } fails { client_github.Error } {
+    Actions.workflow_definition(login, repo, sha, path)? is .Readable(_)
+}
+
+test "immutable workflows cache by account repository commit and path" {
+    provide { http.Client.Stub(.empty()), client_test_support.Mock, Says(200, YAML), client_github.fixture.Signed(.Environment, "ann", "fixture-token"), std.sys.Clock.Fixed, client_github.Cache.Memory, Actions.Live(test_client()) } {
+        let reads: Vec<(str, str, str, str)> = [
+            ("ann", "o/r", SHA, PATH),
+            ("bob", "o/r", SHA, PATH),
+            ("ann", "o/other", SHA, PATH),
+            ("ann", "o/r", "abcdef0123456789abcdef0123456789abcdef01", PATH),
+            ("ann", "o/r", SHA, ".github/workflows/other.yml"),
+        ]
+        for (login, repo, sha, path) in reads {
+            for _ in 0..2 { assert is_readable(login, repo, sha, path)? }
+        }
+        assert request_count() == 5
+    }
+}
+
+test "workflow branches tags and abbreviated commits are not cached" {
+    provide { http.Client.Stub(.empty()), client_test_support.Mock, Says(200, YAML), client_github.fixture.Signed(.Environment, "ann", "fixture-token"), std.sys.Clock.Fixed, client_github.Cache.Memory, Actions.Live(test_client()) } {
+        let references: Vec<str> = ["main", "v1.0", "abcdef0", "z123456789abcdef0123456789abcdef01234567"]
+        for reference in references {
+            for _ in 0..2 { assert is_readable("ann", "o/r", reference, PATH)? }
+        }
+        assert request_count() == 8
+    }
+}
+
+priv const OTHER: str = "https://other.github.test"
+
+/// The workflow file, but 403 at the other address.
+priv layer TwoServers: client_test_support.Answers {
+    fn reply(request: http.ClientRequest, _earlier: [http.ClientRequest]) -> http.StubReply {
+        if request.url.starts_with(OTHER) { return client_test_support.json(403, "{}") }
+        client_test_support.json(200, YAML)
+    }
+}
+
+priv fn authorizations() -> Vec<str> needs { http.ClientStubCtrl } {
+    let requests = client_test_support.requests()
+    [client_test_support.header(requests[i], "authorization") for i in 0..requests.len()]
+}
+
+test "workflow cache tracks exact download credential and endpoint" {
+    provide { http.Client.Stub(.empty()), client_test_support.Mock, TwoServers, client_github.fixture.Signed(.Environment, "ann", "fixture-token"), std.sys.Clock.Fixed, client_github.Cache.Memory, Actions.Live(test_client()) } {
+        let tokens: Vec<str> = ["first-fixture", "second-fixture", "first-fixture"]
+        for token in tokens {
+            client_github.fixture.Tokens.set("ann", token)
+            assert is_readable("ann", "o/r", SHA, PATH)?
+        }
+        assert authorizations() == ["Bearer first-fixture", "Bearer second-fixture"]
+        provide { Actions.Live(client_github.Client.new().with_api_url(OTHER)) } {
+            let refused = try Actions.workflow_definition("ann", "o/r", SHA, PATH)
+            assert status_of(refused) == 403
+        }
+    }
+}
+
+/// Rejects one token, while the user replaces it.
+priv layer Rotates: client_test_support.Answers needs { client_github.fixture.Tokens } {
+    fn reply(request: http.ClientRequest, _earlier: [http.ClientRequest]) -> http.StubReply {
+        if client_test_support.header(request, "authorization") == "Bearer rejected-fixture" {
+            client_github.fixture.Tokens.set("ann", "accepted-fixture")
+            return client_test_support.json(401, "{}")
+        }
+        client_test_support.json(200, YAML)
+    }
+}
+
+test "workflow retry caches only under the credential that succeeded" {
+    provide { http.Client.Stub(.empty()), client_test_support.Mock, Rotates, client_github.fixture.Signed(.Environment, "ann", "fixture-token"), std.sys.Clock.Fixed, client_github.Cache.Memory, Actions.Live(test_client()) } {
+        client_github.fixture.Tokens.set("ann", "rejected-fixture")
+        for _ in 0..2 { assert is_readable("ann", "o/r", SHA, PATH)? }
+        assert authorizations() == ["Bearer rejected-fixture", "Bearer accepted-fixture"]
+        client_github.fixture.Tokens.set("ann", "rejected-fixture")
+        assert is_readable("ann", "o/r", SHA, PATH)?
+        assert request_count() == 3
+    }
+}
+
+test "workflow cache preserves unreadable and permission errors" {
+    let cases: Vec<(str, u16, u64)> = [
+        ("jobs: [invalid", 200, 1),
+        ("x".repeat(1024 * 1024 + 1), 200, 2),
+        ("{}", 403, 2),
+    ]
+    for (body, status, expected_requests) in cases {
+        provide { http.Client.Stub(.empty()), client_test_support.Mock, Says(status, body), client_github.fixture.Signed(.Environment, "ann", "fixture-token"), std.sys.Clock.Fixed, client_github.Cache.Memory, Actions.Live(test_client()) } {
+            for _ in 0..2 {
+                let result = try Actions.workflow_definition("ann", "o/r", SHA, PATH)
+                if status == 403 {
+                    assert status_of(result) == 403 && message_of(result).contains("Contents: read")
+                } else {
+                    assert result is .Ok(definition) && definition is .Unreadable(_)
+                }
+            }
+            assert request_count() == expected_requests
+        }
+    }
+}
