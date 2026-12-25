@@ -47,7 +47,7 @@ test "the relay reaches the chat endpoint and its writes ask the chat" {
             })
             assert text_at(got[0], "result/protocolVersion") == LEGACY
             assert text_at(got[0], "result/instructions").contains("- Test board (test): Fixture notes.")
-            assert at(got[1], "result/tools").len() == 3
+            assert at(got[1], "result/tools").len() == 4
             assert text_at(got[2], "method") == "notifications/progress" && text_at(got[2], "params/progressToken") == "r-1"
             assert at(got[4], "result/structuredContent/approved").encode() == "true"
             assert number_at(got[5], "error/code") == -32602.0

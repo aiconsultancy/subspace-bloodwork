@@ -95,9 +95,9 @@
       "package": "mcp-server",
       "rust_lines": 3942,
       "rust_tests": 56,
-      "ported_tests": 42,
-      "status": "partial",
-      "note": "Ported: the catalogue, MCP over stdio, and the HTTP endpoint that gives chat agents the tools of the app. Not yet: the HTTP server of Settings, the options of the command and the relay `mcp --attach`. One test is dropped: it uses the client of the Rust SDK."
+      "ported_tests": 55,
+      "status": "ported",
+      "note": "One test is dropped: it uses the client of the Rust SDK. The official TypeScript clients were run by hand instead."
     },
     {
       "name": "subspace-report-issue",

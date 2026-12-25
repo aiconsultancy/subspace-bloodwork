@@ -105,6 +105,7 @@ test "a stopped server ends a call that runs" {
             reply
         }
         assert events_of(reply).is_empty()
+        assert reply.is_whole
         assert Gate.arrived() == 1
     } }
 }
