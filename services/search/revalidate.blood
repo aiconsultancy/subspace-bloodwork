@@ -1,0 +1,133 @@
+/// Checks, just before a response leaves, that each candidate is still retained unchanged.
+namespace search
+
+priv const MAX_RECHECK_PASSES: u64 = 3
+
+/// What a board's candidates were read at.
+@derive(Copy)
+priv struct BoardSnapshot {
+    generation: i64
+    observed: u64
+    earliest_expiry: i64
+    latest_refreshed: i64
+}
+
+/// A board whose hits, by their index, are not yet accepted.
+priv struct PendingBoard {
+    board: str
+    state: BoardSnapshot
+    indices: Vec<u64>
+}
+
+pub fn Engine.revalidate(engine: Engine, hits: [Hit], snapshots: std.BTreeMap<str, BoardSnapshot>, use_revisions: bool) -> Vec<Hit> needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let by_board: std.BTreeMap<str, Vec<u64>> = std.BTreeMap.new()
+    for i in 0..hits.len() {
+        let board = hits[i].target.scope.board.clone()
+        let indices = by_board.get_cloned(board) ?? Vec.new()
+        indices.push(i)
+        by_board.insert(board, indices)
+    }
+    let pending: Vec<PendingBoard> = []
+    for (board, indices) in std.BTreeMap.entries_cloned(by_board) {
+        let state = snapshots.get_cloned(board) ?? fail .ScopeUnavailable
+        pending.push(PendingBoard { board: board.clone(), state, indices: indices.clone() })
+    }
+    if use_revisions {
+        for _ in 0..MAX_RECHECK_PASSES {
+            let next: Vec<PendingBoard> = []
+            let changed: Vec<PendingBoard> = []
+            for batch in pending {
+                if engine.is_unchanged(batch)? { next.push(batch.clone()) } else { changed.push(batch.clone()) }
+            }
+            if changed.is_empty() {
+                return kept(hits, next.view_of())
+            }
+            for batch in changed {
+                if engine.recheck(batch, hits)? is .Some(refreshed) { next.push(refreshed.clone()) }
+            }
+            pending = next
+        }
+    }
+    // Each remaining board's lock and read snapshot are held together, in board order, so that
+    // no write commits on a checked board while a later one is checked.
+    pending.sort_by({ a, b => std.text.cmp(a.board, b.board) })
+    let positions: Vec<u64> = []
+    for batch in pending {
+        positions.push(engine.position(batch.board)?)
+    }
+    let valid = engine.holding(positions.view_of()) { engine.check_together(pending.view_of(), hits)? }?
+    kept(hits, valid.view_of())
+}
+
+priv fn kept(hits: [Hit], boards: [PendingBoard]) -> Vec<Hit> {
+    let keep: Vec<bool> = Vec.filled(hits.len(), false)
+    for board in boards {
+        for i in board.indices {
+            keep[i] = true
+        }
+    }
+    let out: Vec<Hit> = []
+    for i in 0..hits.len() {
+        if keep[i] { out.push(hits[i].clone()) }
+    }
+    out
+}
+
+pub fn Engine.is_unchanged(engine: Engine, batch: PendingBoard) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let now = now_seconds()
+    let at = engine.position(batch.board)?
+    now >= batch.state.latest_refreshed && now <= batch.state.earliest_expiry &&
+        is_current(engine.stores[at].path, batch.state.observed)
+}
+
+pub fn Engine.recheck(engine: Engine, batch: PendingBoard, hits: [Hit]) -> Option<PendingBoard> needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let at = engine.position(batch.board)?
+    engine.holding([at]) { check_together_one(engine.stores[at], batch, hits)? }?
+}
+
+priv fn check_together_one(store: Store, batch: PendingBoard, hits: [Hit]) -> Option<PendingBoard> needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let seen = observed(store.path)?
+    let db = open_reader(store)?
+    defer bsqlite.Database.close(move db)
+    script(mut db, "BEGIN")?
+    let generation = selected(mut db)?.generation
+    validate_batch(mut db, batch, hits, seen, generation)?
+}
+
+/// Takes each board's snapshot, then validates them all while every snapshot is open.
+pub fn Engine.check_together(engine: Engine, pending: [PendingBoard], hits: [Hit]) -> Vec<PendingBoard> needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    if pending.is_empty() { return [] }
+    let store = engine.stores[engine.position(pending[0].board)?].clone()
+    let seen = observed(store.path)?
+    let db = open_reader(store)?
+    defer bsqlite.Database.close(move db)
+    script(mut db, "BEGIN")?
+    let generation = selected(mut db)?.generation
+    let out = engine.check_together(pending[1..pending.len()], hits)?
+    if validate_batch(mut db, pending[0], hits, seen, generation)? is .Some(valid) {
+        out.push(valid.clone())
+    }
+    out
+}
+
+priv fn validate_batch(mut db: bsqlite.Database, batch: PendingBoard, hits: [Hit], seen: u64, generation: i64) -> Option<PendingBoard> needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    if generation != batch.state.generation || batch.indices.is_empty() { return .None }
+    let policy = read_policy(mut db)?
+    let ids: Vec<str> = []
+    for i in batch.indices {
+        ids.push(hits[i].target.id.clone())
+    }
+    let current = read_batch(mut db, hits[batch.indices[0]].target.scope, ids)?
+    let state = BoardSnapshot { generation, observed: seen, earliest_expiry: std.i64.MAX, latest_refreshed: std.i64.MIN }
+    let surviving: Vec<u64> = []
+    for i in batch.indices {
+        let document = hits[i].document.clone()
+        if current.get_cloned(hits[i].target.id) == .Some(document.clone()) {
+            state.earliest_expiry = std.num.min(state.earliest_expiry, document.refreshed_at + retention_seconds(policy))
+            state.latest_refreshed = std.num.max(state.latest_refreshed, document.refreshed_at)
+            surviving.push(i)
+        }
+    }
+    if surviving.is_empty() { return .None }
+    .Some(PendingBoard { board: batch.board.clone(), state, indices: surviving })
+}

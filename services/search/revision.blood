@@ -1,0 +1,163 @@
+/// The revision counter of a board, which fences cached reads without the database lock, also
+/// across processes.
+///
+/// It is the file `<database>-revision`: two little-endian `u64`, the revision and the token of
+/// the writer at work (0 for none). A change reads and writes them under an exclusive advisory
+/// lock, and a check reads them under a shared lock that does not wait. A writer raises the
+/// revision when it starts and when it ends, so a permit made at or before either step is stale.
+/// A writer that stops between the two leaves its token, and every check answers invalid until
+/// the next open recovers it under the database write lock. A check that cannot lock or read the
+/// file answers invalid.
+namespace search
+
+priv const REVISION_BYTES: u64 = 16
+
+@derive(Copy)
+priv struct Counters {
+    revision: u64
+    writer: u64
+}
+
+priv fn revision_path(database: str) -> str { "$database-revision" }
+
+priv fn read_counters(fd: std.os.Fd) -> Counters needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let bytes = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(fd, 0, REVISION_BYTES + 1, mut bytes)?
+    if bytes.len() != REVISION_BYTES { fail Error.InvalidRevision }
+    let raw = std.bytes.Bytes.into_vec(move bytes)
+    Counters { revision: le_u64(raw.view_of(), 0), writer: le_u64(raw.view_of(), 8) }
+}
+
+priv fn le_u64(bytes: [u8], at: u64) -> u64 {
+    let value: u64 = 0
+    for i in 0..8 {
+        value |= bytes[at + i].to_u64() << (i * 8)
+    }
+    value
+}
+
+priv fn write_counters(fd: std.os.Fd, counters: Counters) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_u64_le(counters.revision)
+    bytes.push_u64_le(counters.writer)
+    let _ = std.sys.Fs.write_at(fd, 0, bytes.view_of())?
+}
+
+priv fn open_revision(database: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.open_mode_os(std.path.OsPath.from_str(revision_path(database)), std.sys.OpenHow.ReadWriteCreateNoFollow, PRIVATE_FILE)?
+}
+
+/// Creates the revision file of a database, or checks the one that is there.
+priv fn create_revision(database: str) needs { std.sys.Fs } fails { Error } {
+    try {
+        let fd = open_revision(database)?
+        defer std.sys.Fs.close_quiet(move fd)
+        restrict(fd, PRIVATE_FILE)?
+        std.sys.Fs.lock(fd, std.os.FlockMode.Exclusive)?
+        let size = std.sys.Fs.size(fd)?
+        if size == 0 {
+            write_counters(fd, Counters { revision: 0, writer: 0 })?
+        } else if size != REVISION_BYTES {
+            fail Error.InvalidRevision
+        }
+    } catch {
+        std.sys.IoError { .. } => fail Error.Storage,
+        e => fail e,
+    }
+}
+
+@derive(Copy)
+priv enum Step {
+    Revoke
+    Begin
+    Finish { token: u64 }
+}
+
+/// Applies one step under the exclusive lock and answers the counters after it.
+priv fn advance(database: str, step: Step) -> Counters needs { std.sys.Fs } fails { Error } {
+    try {
+        let fd = std.sys.Fs.open(revision_path(database), std.sys.OpenHow.ReadWriteNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.lock(fd, std.os.FlockMode.Exclusive)?
+        let counters = read_counters(fd)?
+        counters.revision = counters.revision.wrapping_add(1)
+        match step {
+            .Revoke => ()
+            .Begin => { counters.writer = counters.revision }
+            .Finish(token) => {
+                if counters.writer == token { counters.writer = 0 }
+            }
+        }
+        write_counters(fd, counters)?
+        counters
+    } catch {
+        std.sys.IoError { .. } => fail Error.Storage,
+        e => fail e,
+    }
+}
+
+priv fn revoke(database: str) needs { std.sys.Fs } fails { Error } {
+    let _ = advance(database, .Revoke)?
+}
+
+/// Marks a writer at work and answers its token for [[finish_write]].
+priv fn begin_write(database: str) -> u64 needs { std.sys.Fs } fails { Error } {
+    advance(database, .Begin)?.writer
+}
+
+/// A failure leaves the writer marked, so checks stay invalid until the next open.
+priv fn finish_write(database: str, token: u64) needs { std.sys.Fs } {
+    let _ = (try advance(database, .Finish(token))).ok()
+}
+
+priv fn counters(database: str) -> Counters needs { std.sys.Fs } fails { Error } {
+    try {
+        let fd = std.sys.Fs.open(revision_path(database), std.sys.OpenHow.ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.lock(fd, std.os.FlockMode.SharedNonBlocking)?
+        read_counters(fd)?
+    } catch {
+        std.sys.IoError { .. } => fail Error.Storage,
+        e => fail e,
+    }
+}
+
+/// The current revision. It waits for a step in progress.
+priv fn observed(database: str) -> u64 needs { std.sys.Fs } fails { Error } {
+    try {
+        let fd = std.sys.Fs.open(revision_path(database), std.sys.OpenHow.ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.lock(fd, std.os.FlockMode.Shared)?
+        read_counters(fd)?.revision
+    } catch {
+        std.sys.IoError { .. } => fail Error.Storage,
+        e => fail e,
+    }
+}
+
+/// Whether no writer is at work and the revision is still `seen`. Never waits.
+priv fn is_current(database: str, seen: u64) -> bool needs { std.sys.Fs } {
+    match try counters(database) {
+        .Ok(now) => now.writer == 0 && now.revision == seen
+        .Err(_) => false
+    }
+}
+
+/// Proof that a cached document may still be shown. Keep it with the view and check it again
+/// before the content is rendered or used.
+pub struct ReadPermit {
+    priv database: str
+    priv observed: u64
+    priv expires: i64
+}
+
+/// Whether no later write, revoke or clear happened, in this process or another, and the record
+/// is still in its retention window. Never waits.
+pub fn ReadPermit.valid(permit: ReadPermit) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    is_current(permit.database, permit.observed) && now_seconds() <= permit.expires
+}
+
+pub struct CachedRead {
+    pub document: Document
+    pub permit: ReadPermit
+}

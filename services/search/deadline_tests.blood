@@ -1,0 +1,18 @@
+namespace search
+
+test "expired deadline interrupts queries and drop removes the handler" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, Visibility.None, Reranker.None } {
+        let service = open_test(["irc"])?
+        defer Engine.close(move service)
+        let scope = test_scope()
+        enable_engine(service, scope)?
+        service.upsert(scope, [test_document("1", "hello")])?
+        let words: Vec<Word> = [Word { term: "hello", prefix: false }]
+        let db = open_reader(service.stores[0])?
+        defer bsqlite.Database.close(move db)
+        let expired = deadline_after(0)
+        assert (try find(mut db, words.view_of(), Filters {}, expired)) is .Err(.Deadline)
+        // The deadline belongs to the call: the same connection answers without it.
+        assert find(mut db, words.view_of(), Filters {}, no_deadline())?.hits.len() == 1
+    }
+}

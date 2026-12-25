@@ -1,0 +1,72 @@
+/// Private storage: directories are 0700 and database files 0600, and symbolic links are refused.
+namespace search
+
+priv const PRIVATE_DIRECTORY: u32 = 0o700
+priv const PRIVATE_FILE: u32 = 0o600
+
+priv fn private_app_directory(root: str, app: str) -> str needs { std.sys.Fs } fails { Error } {
+    let path = std.path.join(root, hex_name(app))
+    private_directory(root)?
+    private_directory(path)?
+    path
+}
+
+priv fn private_directory(path: str) needs { std.sys.Fs } fails { Error } {
+    try {
+        if std.sys.Fs.exists(path)? && std.sys.Fs.lstat(path)?.kind is .Symlink {
+            fail Error.SymlinkStorage
+        }
+        std.sys.Fs.make_dir_all(path)?
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        restrict(fd, PRIVATE_DIRECTORY)?
+    } catch {
+        std.sys.IoError { .. } => fail Error.Storage,
+        e => fail e,
+    }
+}
+
+/// Sets the permission bits of the open file `fd` and checks that they hold. A file system that
+/// keeps no POSIX modes reports mode 0 and is left alone.
+priv fn restrict(fd: std.os.Fd, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    if std.sys.Fs.stat_fd(fd)?.mode == 0 { return }
+    std.sys.set_file_mode(fd, mode)?
+    if std.sys.Fs.stat_fd(fd)?.mode.to_u32() % 512 != mode { fail Error.Storage }
+}
+
+/// The database file of `board` under `root`, created private if it is missing.
+priv fn database_path(root: str, board: str) -> str needs { std.sys.Fs } fails { Error } {
+    let path = std.path.join(root, "${hex_name(board)}.search.sqlite")
+    try {
+        if std.sys.Fs.exists(path)? && !(std.sys.Fs.lstat(path)?.kind is .File) {
+            fail Error.NotRegularFile
+        }
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.ReadWriteCreateNoFollow, PRIVATE_FILE)?
+        defer std.sys.Fs.close_quiet(move fd)
+        restrict(fd, PRIVATE_FILE)?
+    } catch {
+        std.sys.IoError { .. } => fail Error.Storage,
+        e => fail e,
+    }
+    path
+}
+
+priv fn hex_name(text: str) -> str { std.text.to_hex(std.bytes.of_str(text)) }
+
+/// The bytes of a database with its sidecars.
+// greybeard: counts file lengths, not allocated blocks; `std.sys.Stat` has no block count. A file
+// system that preallocates uses more than this reports.
+priv fn file_usage(path: str) -> u64 needs { std.sys.Fs } fails { Error } {
+    let total: u64 = 0
+    try {
+        for suffix in ["", "-journal", "-wal", "-shm", "-revision"] {
+            let file = "$path$suffix"
+            if std.sys.Fs.exists(file)? {
+                total += std.sys.Fs.stat(file)?.len
+            }
+        }
+    } catch {
+        std.sys.IoError { .. } => fail Error.Storage,
+    }
+    total
+}

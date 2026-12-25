@@ -1,0 +1,30 @@
+/// The records a board hides for a while without deleting them: from each search, while
+/// candidates are selected and again before a result shows, from related items, and from reading
+/// a result by its citation. Only the board's own record pages ([[Index.records]]) return them.
+namespace search
+
+/// The app's rule. It is asked each time, so it may change with the signed-in account; call
+/// [[Index.visibility_changed]] when it does.
+pub shareable service Visibility default Visibility.None {
+    /// Whether `document` of the verified `scope` must not show now.
+    fn hides(scope: Scope, document: Document) -> bool
+}
+
+/// Hides nothing.
+pub layer Visibility.None: Visibility {
+    fn hides(scope: Scope, document: Document) -> bool { false }
+}
+
+/// The boards search is limited to, and a version that each change raises.
+pub struct Rules {
+    active: Option<Vec<str>> = .None
+    version: u64 = 0
+}
+
+pub fn Rules.includes(rules: Rules, board: str) -> bool {
+    if rules.active is .Some(active) { active.contains(board) } else { true }
+}
+
+priv fn hides(rules: Rules, scope: Scope, document: Document) -> bool needs { Visibility } {
+    !rules.includes(scope.board) || Visibility.hides(scope, document)
+}

@@ -1,0 +1,45 @@
+namespace search
+
+test "newer schema is rejected without modification" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, Visibility.None, Reranker.None } {
+        let path = {
+            let service = open_test(["irc"])?
+            defer Engine.close(move service)
+            service.stores[0].path.clone()
+        }
+        set_user_version(path, 99)?
+        match try open_test(["irc"]) {
+            .Ok(engine) => {
+                Engine.close(move engine)
+                assert false
+            }
+            .Err(error) => assert error.message() == "Search database uses a newer schema"
+        }
+        assert user_version(path)? == 99
+    }
+}
+
+priv fn set_user_version(path: str, version: u64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("PRAGMA user_version=$version")?
+}
+
+priv fn user_version(path: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let db = open_reader(Store { board: "irc", path: path.clone(), key: std.crypto.SipKey.from_bytes([0; 16]) })?
+    defer bsqlite.Database.close(move db)
+    scalar(mut db, "PRAGMA user_version")?
+}
+
+test "only last query term is a prefix" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, Visibility.None, Reranker.None } {
+        provide { Index.Live("/store/search", "app", ["irc"]) } {
+            let scope = test_scope()
+            enable(scope)?
+            Index.upsert(scope, [test_document("one", "deployment migration")])?
+            assert search_count("deployment migr")? == 1
+            assert search_count("deploy migration")? == 0
+            assert search_count("unrelated migr")? == 0
+        }
+    }
+}

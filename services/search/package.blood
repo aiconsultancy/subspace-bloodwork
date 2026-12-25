@@ -1,0 +1,10 @@
+/// Subspace search: private, opt-in, local full-text search over selected board scopes.
+Package {
+    name: "search"
+    caps: [.Clock, .Fs, .Stdio]
+    test_caps: [.Env, .Process, .Scheduler, .Random]
+    deps: [
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] },
+        Dep { name: "core" },
+    ]
+}

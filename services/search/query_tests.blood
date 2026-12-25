@@ -1,0 +1,76 @@
+namespace search
+
+priv fn board(name: str) -> Scope {
+    Scope { app: "app", board: name.clone(), account: "acct", endpoint: "https://example.com", tenant: "tenant" }
+}
+
+priv fn item(id: str, title: str) -> Document needs { std.sys.Clock } {
+    Document { id: id.clone(), kind: "item", title: title.clone(), body: "body for $title", navigation: "", refreshed_at: now_seconds() }
+}
+
+/// Replaces doc-1 while the search is between its candidates and its response.
+priv layer Reranker.Upserting: Reranker needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    fn rerank(query: str, hits: [Hit]) -> Vec<Hit> fails { RerankError } {
+        if (try replace_first()) is .Err { fail .Failed }
+        copy_hits(hits)
+    }
+    fn status() -> Option<RerankerStatus> {
+        .Some(RerankerStatus { installed: true, name: "test", download_bytes: 0, message: "" })
+    }
+    fn install() fails { RerankError } {}
+}
+
+priv fn replace_first() needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    let other = Engine.open("/store/search", "app", ["alpha", "beta"])?
+    defer Engine.close(move other)
+    other.upsert(board("alpha"), [item("doc-1", "harbour manifest revised")])?
+}
+
+priv fn hit_ids(response: Response) -> Vec<str> {
+    let ids: Vec<str> = []
+    for hit in response.hits {
+        ids.push(hit.target.id.clone())
+    }
+    ids.sort()
+    ids
+}
+
+test "revision fast path and batched revalidation keep exact parity" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, Visibility.None, Reranker.Upserting } {
+        provide { Index.Live("/store/search", "app", ["alpha", "beta"]) } {
+            let alpha = board("alpha")
+            enable(alpha)?
+            Index.upsert(alpha, [item("doc-1", "harbour manifest"), item("doc-2", "harbour schedule")])?
+
+            // Unchanged revision fast path returns both matching documents.
+            let response = Index.search(Query { text: "harbour", limit: 10 })?
+            let both: Vec<str> = ["doc-1", "doc-2"]
+            assert hit_ids(response) == both
+
+            // An upsert during the search raises the revision without changing the generation;
+            // batched revalidation drops the stale doc-1 and keeps doc-2.
+            let after = Index.search(Query { text: "harbour", limit: 10, ranking: .Reranked })?
+            let kept: Vec<str> = ["doc-2"]
+            assert hit_ids(after) == kept
+        }
+    }
+}
+
+test "locking one board store does not block operations on another board" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, Visibility.None, Reranker.None } {
+        let service = Engine.open("/store/search", "app", ["alpha", "beta"])?
+        defer Engine.close(move service)
+        let beta = board("beta")
+        enable_engine(service, beta)?
+        service.upsert(beta, [item("b-1", "independent query")])?
+
+        // Hold alpha's lock across a read and a record query on beta.
+        service.locks[0].acquire(1)
+        defer service.locks[0].release(1)
+        assert service.is_locked("alpha")?
+        let read = service.read(Target { scope: beta.clone(), id: "b-1" })? ?? fail Error.NotRetained
+        assert read.title == "independent query"
+        let page = service.records(beta, RecordQuery { limit: 10 })?
+        assert page.documents.len() == 1
+    }
+}

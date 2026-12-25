@@ -1,0 +1,31 @@
+/// An optional local reranker, supplied by the app.
+namespace search
+
+@derive(Copy, Eq)
+pub enum RerankError {
+    /// No reranker is supplied.
+    Unavailable
+    Failed
+}
+
+@derive(std.Json)
+pub struct RerankerStatus {
+    pub installed: bool
+    pub name: str
+    pub download_bytes: u64
+    pub message: str
+}
+
+pub shareable service Reranker default Reranker.None {
+    /// `hits` in the new order with new scores. Only the order and the scores are used.
+    fn rerank(query: str, hits: [Hit]) -> Vec<Hit> fails { RerankError }
+    /// `.None` when there is no reranker.
+    fn status() -> Option<RerankerStatus>
+    fn install() fails { RerankError }
+}
+
+pub layer Reranker.None: Reranker {
+    fn rerank(query: str, hits: [Hit]) -> Vec<Hit> fails { RerankError } { fail .Unavailable }
+    fn status() -> Option<RerankerStatus> { .None }
+    fn install() fails { RerankError } { fail .Unavailable }
+}

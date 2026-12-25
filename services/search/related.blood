@@ -1,0 +1,108 @@
+/// The documents of each board that refer to one identity.
+namespace search
+
+priv const MAX_RELATED: u64 = 100
+priv const MAX_RELATED_FILTERS: u64 = 32
+priv const MAX_RULE_RETRIES: u64 = 4
+
+/// The documents related to `reference`, without those the app's rule hides, which never count
+/// towards the limit. The boards are locked and their snapshots held together, in board order.
+/// It retries when the active boards change during the call.
+pub fn Engine.related(engine: Engine, reference: ReferenceIdentity, query: RelatedQuery) -> Vec<RelatedItem> needs { std.sys.Fs, std.sys.Clock, Visibility } fails { Error } {
+    validate_related(query)?
+    for board in query.boards {
+        let _ = engine.position(board)?
+    }
+    for _ in 0..MAX_RULE_RETRIES {
+        let before = engine.rules()
+        let positions: Vec<u64> = []
+        for i in 0..engine.stores.len() {
+            let board = engine.stores[i].board.clone()
+            if before.includes(board) && (query.boards.is_empty() || query.boards.contains(board)) {
+                positions.push(i)
+            }
+        }
+        let attempt = engine.holding(positions.view_of()) { engine.related_locked(positions.view_of(), before.version, reference, query)? }?
+        if attempt is .Some(items) && engine.rules().version == before.version {
+            let out: Vec<RelatedItem> = []
+            for item in items {
+                if out.len() == query.limit { break }
+                out.push(item.clone())
+            }
+            return out
+        }
+    }
+    fail .RulesChanged
+}
+
+pub fn Engine.related_locked(engine: Engine, positions: [u64], version: u64, reference: ReferenceIdentity, query: RelatedQuery) -> Option<Vec<RelatedItem>> needs { std.sys.Fs, std.sys.Clock, Visibility } fails { Error } {
+    let rules = engine.rules()
+    if rules.version != version { return .None }
+    .Some(engine.related_from(positions, rules, reference, query)?)
+}
+
+/// Each board's snapshot is opened before a later board is read.
+pub fn Engine.related_from(engine: Engine, positions: [u64], rules: Rules, reference: ReferenceIdentity, query: RelatedQuery) -> Vec<RelatedItem> needs { std.sys.Fs, std.sys.Clock, Visibility } fails { Error } {
+    if positions.is_empty() { return [] }
+    let db = open_reader(engine.stores[positions[0]])?
+    defer bsqlite.Database.close(move db)
+    script(mut db, "BEGIN")?
+    let current = selected(mut db)?
+    let later = engine.related_from(positions[1..positions.len()], rules, reference, query)?
+    let out = board_related(mut db, current.active, rules, reference, query)?
+    for item in later {
+        if out.len() >= query.limit { break }
+        out.push(item.clone())
+    }
+    out
+}
+
+priv fn board_related(mut db: bsqlite.Database, active: Option<str>, rules: Rules, reference: ReferenceIdentity, query: RelatedQuery) -> Vec<RelatedItem> needs { std.sys.Fs, std.sys.Clock, Visibility } fails { Error } {
+    let policy = read_policy(mut db)?
+    let .Some(key) = active else { return [] }
+    if !policy.enabled { return [] }
+    let scope = decode_scope(key)?
+    let rows = select(mut db,
+        "SELECT d.id,d.json,r.relation_type,r.exact,r.evidence,r.confidence FROM \"references\" r JOIN documents d ON d.scope=r.scope AND d.id=r.document_id WHERE r.scope=?1 AND r.identity=?2 AND d.refreshed>=?3 AND d.refreshed<=?4 ORDER BY d.refreshed DESC,d.id",
+        [text_value(key), text_value(reference.as_str()), int_value(cutoff(policy)), int_value(now_seconds())])?
+    let out: Vec<RelatedItem> = []
+    for row in 0..rows.len() {
+        if out.len() == query.limit { break }
+        let relation_type = text_at(rows, row, 2)?
+        if !query.relation_types.is_empty() && !query.relation_types.contains(relation_type) { continue }
+        let document = decode_document(text_at(rows, row, 1)?)?
+        if hides(rules, scope, document) { continue }
+        let matched = if int_at(rows, row, 3)? != 0 {
+            ReferenceMatch.Exact
+        } else {
+            let cell = rows.cell(row, 5) ?? fail .Storage
+            ReferenceMatch.Heuristic {
+                evidence: optional_text_at(rows, row, 4)? ?? "",
+                confidence: (cell.as_f64() ?? 0.0).to_f32(),
+            }
+        }
+        out.push(RelatedItem {
+            hit: Hit {
+                target: Target { scope: scope.clone(), id: text_at(rows, row, 0)? },
+                document,
+                excerpt: "",
+                score: 0.0,
+            },
+            relation_type,
+            matched,
+        })
+    }
+    out
+}
+
+priv fn validate_related(query: RelatedQuery) fails { Error } {
+    if query.limit < 1 || query.limit > MAX_RELATED || query.boards.len() > MAX_RELATED_FILTERS ||
+        query.relation_types.len() > MAX_RELATED_FILTERS {
+        fail .RelatedBounds
+    }
+    for values in [query.boards.clone(), query.relation_types.clone()] {
+        for value in values {
+            if value.is_empty() || value.len() > MAX_RELATION_TYPE { fail .RelatedBounds }
+        }
+    }
+}

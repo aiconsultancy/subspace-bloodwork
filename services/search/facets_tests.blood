@@ -1,0 +1,129 @@
+namespace search
+
+priv fn facet_fixture() -> i64 needs { Index, std.sys.Clock } fails { Error } {
+    let scope = test_scope()
+    enable(scope)?
+    let now = now_seconds()
+    let first = test_document("first", "shared needle")
+    first.kind = "pull-request"
+    first.parent_id = .Some("parent-1")
+    first.refreshed_at = now - 10
+    let second = test_document("second", "shared needle")
+    second.kind = "issue"
+    second.parent_id = .Some("parent-2")
+    second.refreshed_at = now
+    Index.upsert(scope, [first, second])?
+    Index.index_metadata(scope, "first", project_metadata("repo-one", []))?
+    Index.index_metadata(scope, "second", project_metadata("repo-two", []))?
+    now
+}
+
+priv fn project_metadata(project: str, move references: Vec<Reference>) -> IndexMetadata {
+    IndexMetadata { project: .Some(project.clone()), references }
+}
+
+priv fn exact(identity: ReferenceIdentity, relation_type: str) -> Reference {
+    Reference { identity: identity.clone(), relation_type: relation_type.clone() }
+}
+
+priv fn filtered_count(filters: Filters) -> u64 needs { Index } fails { Error } {
+    Index.search_filtered(test_query("needle"), filters)?.hits.len()
+}
+
+priv fn board_references(board: str, github: ReferenceIdentity, commit: ReferenceIdentity, task: ReferenceIdentity) -> Vec<Reference> {
+    if board == "github" {
+        [exact(github, "pull-request"), exact(task, "result")]
+    } else if board == "actions" {
+        [exact(github, "pull-request-run")]
+    } else if board == "irc" {
+        [
+            exact(github, "mentioned-pull-request"),
+            Reference {
+                identity: commit.clone(),
+                relation_type: "mentioned-commit",
+                matched: .Heuristic { evidence: "service supplied commit prefix", confidence: 0.8 },
+            },
+        ]
+    } else {
+        [exact(github, "resulting-pull-request"), exact(task, "task")]
+    }
+}
+
+priv struct Identities {
+    github: ReferenceIdentity
+    commit: ReferenceIdentity
+    task: ReferenceIdentity
+}
+
+priv fn relation_fixture() -> Identities needs { Index, std.sys.Clock, ReferenceKinds } fails { Error } {
+    let out = Identities {
+        github: ReferenceIdentity.github("owner/repo", 42)?,
+        commit: ReferenceIdentity.commit("owner/repo", "abc123")?,
+        task: ReferenceIdentity.github_copilot_agents("task-7")?,
+    }
+    for board in ["github", "actions", "irc", "github-copilot-agents"] {
+        let scope = test_scope()
+        scope.board = board.clone()
+        enable(scope)?
+        Index.upsert(scope, [test_document(board, "linked needle")])?
+        let references = board_references(board, out.github, out.commit, out.task)
+        Index.index_metadata(scope, board, project_metadata("owner/repo", move references))?
+    }
+    out
+}
+
+priv fn related_query(boards: [str]) -> RelatedQuery {
+    let names: Vec<str> = []
+    for board in boards {
+        names.push(board.clone())
+    }
+    RelatedQuery { boards: names, limit: 20 }
+}
+
+test "every facet narrows results and values are parameters" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, Visibility.None, Reranker.None, ReferenceKinds.Live } {
+        provide { Index.Live("/store/search", "app", ["irc"]) } {
+            let now = facet_fixture()?
+            assert filtered_count(Filters { kind: .Some("pull-request") })? == 1
+            assert filtered_count(Filters { account: .Some("account"), project: .Some("repo-one") })? == 1
+            assert filtered_count(Filters { parent_id: .Some("parent-1") })? == 1
+            assert filtered_count(Filters { refreshed_before: .Some(now - 5) })? == 1
+            assert filtered_count(Filters { refreshed_after: .Some(now - 5) })? == 1
+            assert filtered_count(Filters { project: .Some("repo-one' OR 1=1 --") })? == 0
+            assert search_count("needle")? == 2
+        }
+    }
+}
+
+test "exact cross board links and labelled heuristics are isolated" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, Visibility.None, Reranker.None, ReferenceKinds.Live } {
+        provide { Index.Live("/store/search", "app", ["github", "actions", "irc", "github-copilot-agents"]) } {
+            let ids = relation_fixture()?
+            let related = Index.related_items(ids.github, related_query([]))?
+            assert related.len() == 4
+            assert related.view_of().all { item => item.matched is .Exact }
+            assert Index.related_items(ids.task, related_query([]))?.len() == 2
+            let heuristic = Index.related_items(ids.commit, related_query(["irc"]))?
+            assert heuristic.len() == 1
+            assert heuristic[0].matched is .Heuristic { evidence, confidence } &&
+                evidence.contains("commit prefix") && confidence == 0.8
+        }
+    }
+}
+
+test "inactive account never leaks through a filter or relation" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, Visibility.None, Reranker.None, ReferenceKinds.Live } {
+        provide { Index.Live("/store/search", "app", ["irc"]) } {
+            let scope = test_scope()
+            enable(scope)?
+            Index.upsert(scope, [test_document("old", "needle")])?
+            let identity = ReferenceIdentity.repository("owner/repo")?
+            Index.index_metadata(scope, "old", project_metadata("repo", [exact(identity, "repository")]))?
+            let other = scope.clone()
+            other.account = "other"
+            Index.activate(other)?
+            assert filtered_count(Filters { account: .Some("account") })? == 0
+            assert Index.related_items(identity, RelatedQuery { limit: 20 })?.is_empty()
+        }
+    }
+}

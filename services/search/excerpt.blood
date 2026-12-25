@@ -1,0 +1,127 @@
+/// The excerpt of a body, chosen as SQLite's `snippet()` chooses it with 32 tokens.
+namespace search
+
+priv const EXCERPT_TOKENS: u64 = 32
+priv const ELLIPSIS: str = " … "
+
+/// One word of a query. The last word of a query also matches the words it starts.
+pub struct Word {
+    term: str
+    prefix: bool
+}
+
+pub fn Word.matches(word: Word, term: str) -> bool {
+    if word.prefix { term.starts_with(word.term) } else { term == word.term }
+}
+
+/// A token of the body that a query word matches.
+@derive(Copy)
+priv struct Instance {
+    at: u64
+    word: u64
+}
+
+@derive(Copy)
+priv struct Window {
+    score: u64
+    start: u64
+}
+
+priv fn excerpt(body: str, words: [Word]) -> str {
+    let tokens = tokenize(body)
+    let total = tokens.len()
+    if total == 0 {
+        return body.clone()
+    }
+    let start = best_start(body, tokens.view_of(), words)
+    let end = std.num.min(start + EXCERPT_TOKENS, total)
+    let from = if start == 0 { 0 } else { tokens[start].start }
+    let out = if start == 0 { "" } else { ELLIPSIS.clone() }
+    if end == total {
+        out.push(body[from..body.len()])
+    } else {
+        out.push(body[from..tokens[end - 1].end])
+        out.push(ELLIPSIS)
+    }
+    out
+}
+
+priv fn best_start(body: str, tokens: [Token], words: [Word]) -> u64 {
+    let instances: Vec<Instance> = []
+    for at in 0..tokens.len() {
+        for word in 0..words.len() {
+            if words[word].matches(tokens[at].term) {
+                instances.push(Instance { at, word })
+            }
+        }
+    }
+    let starts = sentence_starts(body, tokens)
+    let best = Window { score: 0, start: 0 }
+    for instance in instances {
+        let around = centred(instances.view_of(), instance.at, tokens.len(), words.len())
+        if around.score > best.score { best = around }
+        if tokens.len() > EXCERPT_TOKENS {
+            let sentence = starts[0]
+            for s in starts {
+                if s > instance.at { break }
+                sentence = s
+            }
+            if sentence < instance.at {
+                let bonus = if sentence == 0 { 120 } else { 100 }
+                let score = window_score(instances.view_of(), sentence, words.len()).score + bonus
+                if score > best.score { best = Window { score, start: sentence } }
+            }
+        }
+    }
+    best.start
+}
+
+/// The score of the window starting at `start`, and the first and last match in it.
+@derive(Copy)
+priv struct Span {
+    score: u64
+    first: u64
+    last: u64
+}
+
+priv fn window_score(instances: [Instance], start: u64, words: u64) -> Span {
+    let seen: Vec<bool> = Vec.filled(words, false)
+    let span = Span { score: 0, first: start, last: start }
+    let any = false
+    for instance in instances {
+        if instance.at < start || instance.at >= start + EXCERPT_TOKENS { continue }
+        span.score += if seen[instance.word] { 1 } else { 1000 }
+        seen[instance.word] = true
+        if !any { span.first = instance.at }
+        any = true
+        span.last = instance.at + 1
+    }
+    span
+}
+
+/// The window that holds the matches from `at` on, moved so that they sit in its middle.
+priv fn centred(instances: [Instance], at: u64, total: u64, words: u64) -> Window {
+    let span = window_score(instances, at, words)
+    let slack = (EXCERPT_TOKENS - std.num.min(span.last - span.first, EXCERPT_TOKENS)) / 2
+    let start = if span.first > slack { span.first - slack } else { 0 }
+    if start + EXCERPT_TOKENS > total {
+        start = if total > EXCERPT_TOKENS { total - EXCERPT_TOKENS } else { 0 }
+    }
+    Window { score: span.score, start }
+}
+
+/// The first token, and each token after a `.` or `:` and white space.
+priv fn sentence_starts(body: str, tokens: [Token]) -> Vec<u64> {
+    let bytes: [u8] = body
+    let starts: Vec<u64> = [0]
+    for at in 1..tokens.len() {
+        let before = tokens[at].start
+        while before > 0 && (bytes[before - 1] == ' ' || bytes[before - 1] == '\t' || bytes[before - 1] == '\n' || bytes[before - 1] == '\r') {
+            before -= 1
+        }
+        if before != tokens[at].start && before > 0 && (bytes[before - 1] == '.' || bytes[before - 1] == ':') {
+            starts.push(at)
+        }
+    }
+    starts
+}
