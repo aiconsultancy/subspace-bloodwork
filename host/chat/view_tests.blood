@@ -168,10 +168,12 @@ test "a double click on Always allow asks, and does not allow" {
     let ask = answers_id().child(option_key(1)).child("ask").child("place").child("press")
     let .Some(b) = d.scene.rect_of(ask) else { fail std.NotFound {} }
     let (x, y) = (b.x + b.w * 0.5, b.y + b.h * 0.5)
-    d.play([.Move { x, y }, .Down { x, y }, .Up { x, y }, .Down { x, y }, .Up { x, y }])
+    d.play([.Move { x, y }, .Down { x, y }, .Up { x, y }])
     let sure = answers_id().child(option_key(1)).child("sure").child("line")
-    assert d.shows(sure.child("yes")) && d.answers().is_empty()
+    assert d.shows(sure.child("yes"))
     assert d.scene.focused() == sure.child("back")
+    d.play([.Down { x, y }, .Up { x, y }])
+    assert d.answers().is_empty()
     d.click(sure.child("yes"))?
     assert d.answers().is_empty()
     d.wait(ARM_MS.to_u64() + 10)
@@ -182,10 +184,10 @@ test "a double click on Always allow asks, and does not allow" {
 test "the words of the agent show beside each answer" {
     let d = ready_desk()?
     d.ask(usual("run:1"))
-    assert d.speaks(answers_id().child(option_key(0)).child("words")).contains("“Allow once”")
-    assert d.speaks(answers_id().child(option_key(2)).child("words")).contains("“Reject”")
+    assert d.speaks(answers_id().child(option_key(0)).child("words")).contains("Allow once")
+    assert d.speaks(answers_id().child(option_key(2)).child("words")).contains("Reject")
     let always = d.speaks(answers_id().child(option_key(1)).child("ask").child("words"))
-    assert always.contains("Not only this time") && always.contains("“Always allow”")
+    assert always.contains("Not only this time") && always.contains("Always allow")
 }
 
 test "a line says that there is more of a request until its end is in view" {

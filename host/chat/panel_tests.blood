@@ -196,15 +196,16 @@ test "a standing yes needs its own question, and a second answer after a moment"
     assert p.requests == [chosen("run:1", 1)]
 }
 
+priv fn notes(request: agent.ApprovalRequest) -> Vec<str> { [note.0.clone() for note in Card.new(request).notices()] }
+
 test "a card says what the person cannot see" {
-    let notes = { move r => [n.0.clone() for n in Card.new(r).notices()] }
     let title_only = usual("r")
     let full = agent.ApprovalRequest { parts: [.Text { text: "Why" }], ..usual("r") }
-    assert notes(title_only.clone()) == ["The agent sent only this title, and no details of what it will do."]
-    assert notes(agent.ApprovalRequest { call_id: .None, ..title_only }) == ["The request has only this text, and no details."]
-    assert notes(full.clone()) == Vec.new<str>()
+    assert notes(title_only) == ["The agent sent only this title, and no details of what it will do."]
+    assert notes(agent.ApprovalRequest { call_id: .None, ..title_only.clone() }) == ["The request has only this text, and no details."]
+    assert notes(full).is_empty()
     assert notes(agent.ApprovalRequest { is_masked: true, ..full.clone() }) == ["A secret in this request is masked. You do not see the text behind [redacted]."]
-    assert notes(agent.ApprovalRequest { options: [agent.ApprovalOption { name: "Always", kind: .AllowAlways }], ..full }) == ["The agent offers no approval for this one time."]
+    assert notes(agent.ApprovalRequest { options: [agent.ApprovalOption { name: "Always", kind: .AllowAlways }], ..full.clone() }) == ["The agent offers no approval for this one time."]
 }
 
 test "an answer that the engine did not take leaves the card" {

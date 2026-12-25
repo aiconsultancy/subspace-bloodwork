@@ -206,9 +206,9 @@ priv fn Script.stream(mut s: Script, input: std.sync.Channel<str>, kib: u64, ms:
 priv fn Script.ask(mut s: Script, input: std.sync.Channel<str>, ask: Ask) needs { std.sys.Stdio } {
     s.next_id += 1
     let id = "c${s.next_id}"
-    let call = ask.call(id)
+    let call = tool_members(ask, id)
     update("{\"sessionUpdate\":\"tool_call\",\"status\":\"pending\",$call}")
-    say("{\"jsonrpc\":\"2.0\",\"id\":${s.next_id},\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"scripted-1\",\"toolCall\":{$call},\"options\":[${ask.answers()}]}}")
+    say("{\"jsonrpc\":\"2.0\",\"id\":${s.next_id},\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"scripted-1\",\"toolCall\":{$call},\"options\":[${option_items(ask)}]}}")
     let answer = ""
     while answer == "" && !s.ended {
         let record = s.receive(input)

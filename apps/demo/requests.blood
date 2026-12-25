@@ -59,7 +59,7 @@ priv fn long_script() -> str {
 priv fn config_text(port: u64) -> str {
     let out = "# The settings of the app\n[server]\nhost = \"127.0.0.1\"\nport = $port\n\n[assays]\n"
     for i in 1..25u64 { out.push("assay_$i = \"T-${100 + i}\"\n") }
-    out.push("retries = ${if port == 8000 { 3 } else { 5 }}\n")
+    out.push("retries = ${if port == 8000 { "3" } else { "5" }}\n")
     out
 }
 
@@ -71,7 +71,7 @@ priv fn kind_id(kind: agent.ApprovalKind) -> str {
 }
 
 /// The members of the tool call, for the scripted agent.
-priv fn Ask.call(ask: Ask, id: str) -> str {
+priv fn tool_members(ask: Ask, id: str) -> str {
     let out = "\"toolCallId\":\"$id\",\"title\":${std.json.encode(ask.title)}"
     if ask.input != "" { out.push(",\"rawInput\":${ask.input}") }
     if !ask.places.is_empty() { out.push(",\"locations\":[${std.text.join([("{\"path\":${std.json.encode(place)}}") for place in ask.places], ",")}]") }
@@ -79,7 +79,7 @@ priv fn Ask.call(ask: Ask, id: str) -> str {
     out
 }
 
-priv fn Ask.answers(ask: Ask) -> str {
+priv fn option_items(ask: Ask) -> str {
     let out: Vec<str> = ["{\"optionId\":\"${o.0}\",\"name\":${std.json.encode(o.1)},\"kind\":\"${kind_id(o.2)}\"}" for o in ask.options]
     std.text.join(out, ",")
 }

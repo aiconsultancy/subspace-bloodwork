@@ -35,7 +35,7 @@ test "a name that comes two times shows two times" {
 
 test "arguments that were cut show as they came" {
     let json = r#"{"command":"echo one && ec"#
-    assert pieces_of([.Arguments { json }])[1] == value(0, "", "", json)
+    assert pieces_of([.Arguments { json: json.clone() }])[1] == value(0, "", "", json)
 }
 
 test "a value shows its lines, and what does not show" {
@@ -69,7 +69,7 @@ test "a long text is whole, in pieces that a window can draw" {
     }
 }
 
-priv fn change(before: Option<str>, after: str) -> Vec<Piece> { pieces_of([.Change { path: "/work/a.txt", before, after: after.clone() }]) }
+priv fn change(before: Option<str>, after: str) -> Vec<Piece> { pieces_of([.Change { path: "/work/a.txt", before: before.clone(), after: after.clone() }]) }
 
 test "a change shows the lines that go and come, and folds a long unchanged run" {
     let (old, new) = ("", "")
@@ -99,22 +99,22 @@ test "a change of only the last line break or of nothing says so" {
 
 test "a masked line that looks unchanged says that it can differ" {
     let text = "a\ntoken=[redacted]\nb\n"
-    let request = agent.ApprovalRequest { is_masked: true, ..asking([.Change { path: "a", before: .Some(text), after: text }]) }
+    let request = agent.ApprovalRequest { is_masked: true, ..asking([.Change { path: "a", before: .Some(text.clone()), after: text.clone() }]) }
     let pieces = request_pieces(request)
     assert pieces[1] is .Head { note, .. } && note == "only masked text can differ"
     assert pieces.contains(.Lines { kind: .Unclear, note: "", text: "token=[redacted]" })
     // The agent can write the same word itself. Then nothing is behind it.
-    assert !change(.Some(text), text).any({ piece => piece is .Lines { kind: .Unclear, .. } })
+    assert !change(.Some(text.clone()), text).any({ piece => piece is .Lines { kind: .Unclear, .. } })
 }
 
 test "every other part shows, and the long words of an answer" {
     let long = "Allow ${"very ".repeat(20)}much"
     let request = agent.ApprovalRequest {
-        options: [agent.ApprovalOption { name: long, kind: .AllowOnce }]
+        options: [agent.ApprovalOption { name: long.clone(), kind: .AllowOnce }]
         ..asking([.Text { text: "Why" }, .Places { paths: ["/a:3", "/b"] }, .Other { json: r#"{"type":"terminal","terminalId":"t-1"}"# }])
     }
     let pieces = request_pieces(request)
-    for text in ["OpenCode asks to Run", "Why", "/a:3", "/b", "terminal", "t-1", long] {
+    for text in ["OpenCode asks to Run", "Why", "/a:3", "/b", "terminal", "t-1", long.clone()] {
         assert pieces.any({ piece => piece is .Value { text: shown, .. } && shown == text })
     }
     assert short_name(long) is .None && short_name("Always\nallow") == .Some("Always\\nallow")

@@ -8,7 +8,11 @@ Package {
         Dep { name: "agent-tools", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "core" }
         Dep { name: "dashboard", caps: [] }
-        Dep { name: "diff", source: .Blood, caps: [], allow_ffi: true }
+        Dep {
+            name: "diff", source: .Blood, caps: [], allow_ffi: true
+            // Its interface for C, which this package does not use.
+            allow_callbacks: ["blood_diff_abi_version", "blood_diff_lines", "blood_diff_patch", "blood_diff_unified", "blood_differ_free", "blood_differ_lines", "blood_differ_new", "blood_differ_unified", "blood_edit_find", "blood_edit_replace"]
+        }
         Dep { name: "md", source: .Blood, caps: [] }
         Dep { name: "product", caps: [] }
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
