@@ -32,7 +32,7 @@ itself holds no credential and no answer.
 | `work` | `work.blood` | ported |
 | `actions` | `client_github.actions` | ported |
 | `lifecycle` | `client_github.lifecycle` | ported |
-| `bound::packages` | `client_github.packages` | ported, without the checkout of a folder through Git |
+| `bound::packages` | `client_github.packages` | ported |
 | `copilot_agents`, `copilot_agent_sessions` | | deferred: only the Copilot Agents Space and the Copilot engine use them |
 | `issue_report` | | not ported: only `host/report-issue` uses it, and that crate is deferred |
 
@@ -84,8 +84,9 @@ provide { http.Client.Host, client_github.RequestLog } { .. }
 ## Proxies
 
 > **Gap.** Blood 0.0.23 has no proxy support in `http.Client`. `HTTPS_PROXY` and `NO_PROXY` have no
-> effect, and on a network that needs a proxy the client cannot reach GitHub. Rust reads both. Some
-> messages still say "Check your proxy settings", because they are the texts of Rust.
+> effect on it, and on a network that needs a proxy the client cannot reach GitHub. Rust reads both.
+> Only the Git of `packages.checkout_folder` gets them. Some messages still say "Check your proxy
+> settings", because they are the texts of Rust.
 
 ## Redirects and links
 
@@ -113,6 +114,21 @@ let zip = client_github.packages.download_repository(bound, "acme/board", found.
   GitHub uses for downloads. No redirect carries the credential.
 - An archive has at most 300 MiB, unless the caller passes another `DownloadLimit`, up to 1,024 MiB.
 - No error repeats a text of GitHub, an address or the cause of a failed connection.
+
+`checkout_folder` fetches one folder at a commit with the Git of this computer, without the rest of
+the repository. It answers `.NoGit` when there is no Git, and then the caller can download the archive.
+
+- The credential reaches Git only through the environment of each child process, and Git sends it only
+  to github.com. It is in no argument, file, error or log record. Other processes of the same user can
+  read that environment while Git runs.
+- GitHub's list of the folder is read and checked before Git fetches anything. It may hold only
+  ordinary files with portable names: 32 MiB for a file, 256 MiB in total and 10,000 entries. Git's own
+  lists, and the files that it wrote, must match that list.
+- Git reads no settings of the computer or the user. Hooks, filters, credential helpers, submodules,
+  redirects and every protocol but `https` are off.
+- A checkout has 180 seconds. After that, or after a failure, Git and its helpers are stopped. The
+  caller removes the destination, also after a failure.
+- An API at another address is refused, because Git would still read from github.com.
 
 ## Workflow files
 
@@ -148,7 +164,13 @@ are expanded.
 - An integer beyond 64 bits in a workflow file makes it unreadable. Rust reads one beyond 128 bits as a
   float. The text after `invalid workflow YAML:` comes from Blood's parser.
 - The operations of `packages` are functions that take the `BoundRead` first. The download limit is an
-  argument, not a setting of the binding.
+  argument, not a setting of the binding. `checkout_repository_folder` is `checkout_folder`, and its
+  answer is `Checkout.Ready` or `.NoGit`, not a boolean.
+- Only the owner can read the destination of a checkout. In Rust its mode follows the umask.
+- `std.sys.spawn_io` stops the process group, or the job object on Windows. The four Rust tests of its
+  own Windows job object have no counterpart.
+- GitHub answers from the test repository itself in the checkout tests, so they run the whole checkout.
+  In Rust most of them skip GitHub's list.
 - Rust writes no log record for a package request. `RequestLog` writes one, without the path of a
   redirect.
 - The functions of `lifecycle` take the client as their first argument. `merged_at` covers the years

@@ -1,0 +1,113 @@
+namespace client_github.packages
+
+priv const SECOND: u64 = 1_000_000_000
+
+/// A Git whose program is `text`, in `root`, with `limit_ns` to run.
+priv fn scripted(root: str, text: str, limit_ns: u64) -> Git needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    Git {
+        tool: write_program("$root/test-only-git", text)?
+        request: CheckoutRequest {
+            credential: dummy_credential(), remote: "https://github.com/acme/board.git", commit: commit_sha(), folder: "board"
+            destination: root.clone()
+        }
+        deadline: std.sys.Clock.now() + limit_ns
+    }
+}
+
+test "output capture is bounded even for successful children" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let git = scripted(temp.path(), "#!/bin/sh\nprintf '%s' '${"x".repeat(65)}'\n", 5 * SECOND)?
+        let message = message_of(try run_git(git, ["status"], 64))
+        assert message.contains("Git")
+        assert !message.contains("xxxxx")
+        assert run_git(git, ["status"], 65)?.len() == 65
+    }
+}
+
+// Rust also searches its log. `run_git` does not need `std.Log`, so it cannot write a record.
+test "child stderr and encoded credentials never enter errors" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let script = r#"#!/bin/sh
+index=$((GIT_CONFIG_COUNT - 1))
+eval "header=\$GIT_CONFIG_VALUE_$index"
+printf '%s\n' dummy-test-only-canary-token "$header" | tee "$1" >&2
+exit 1
+"#
+        let git = scripted(temp.path(), script, 5 * SECOND)?
+        let written = temp.join("written")?
+        let message = message_of(try run_git(git, [written.clone()]))
+        // The child did have the credential.
+        let encoded = std.enc.base64_str("x-access-token:dummy-test-only-canary-token", .Standard)
+        assert std.sys.Fs.read_text(written)?.contains("Authorization: Basic $encoded")
+        for secret in ["dummy-test-only-canary-token", encoded, "Authorization: Basic"] {
+            std.test.assert_eq(message, message.contains(secret), false)
+        }
+    }
+}
+
+test "unsupported filter warning is terminal even when git exits successfully" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let script = "#!/bin/sh\nprintf '%s\\n' 'warning: filtering not recognized by server, ignoring' >&2\nexit 0\n"
+        let message = message_of(try run_git(scripted(temp.path(), script, 5 * SECOND)?, ["fetch", "origin"]))
+        assert message.contains("filtered partial fetches")
+        assert message.contains("No archive fallback")
+    }
+}
+
+test "a warning early in a large stderr chunk is detected" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        // One write, in which the warning is further from the end than the overlap.
+        let script = "#!/bin/sh\nprintf '%s\\n%s' 'warning: filtering not recognized by server, ignoring' '${"x".repeat(512)}' >&2\n"
+        assert (try run_git(scripted(temp.path(), script, 5 * SECOND)?, ["fetch", "origin"])) is .Err(_)
+        let harmless = "#!/bin/sh\nprintf '%s' '${"x".repeat(512)}' >&2\n"
+        assert (try run_git(scripted(temp.path(), harmless, 5 * SECOND)?, ["fetch", "origin"])) is .Ok(_)
+    }
+}
+
+test "unsupported filter warning aborts a slow transfer early" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let script = "#!/bin/sh\nprintf '%s\\n' 'warning: filtering not recognized by server, ignoring' >&2\nsleep 30\n"
+        let git = scripted(temp.path(), script, 60 * SECOND)?
+        let started = std.sys.Clock.now()
+        assert (try run_git(git, ["fetch", "origin"])) is .Err(_)
+        assert std.sys.Clock.now() - started < 5 * SECOND
+    }
+}
+
+/// Whether the process `pid` is gone within a second.
+priv fn is_gone(pid: str) -> bool needs { std.sys.Process } {
+    let command = std.sys.command("/bin/sh")
+    for argument in ["-c", r#"while kill -0 "$1" 2>/dev/null; do sleep 0.01; done"#, "sh", pid.clone()] { command.args.push(argument.clone()) }
+    command.timeout_ns = SECOND
+    (try std.sys.Process.run_status(command)) is .Ok(output) && output.status is .Code(0)
+}
+
+test "deadline terminates git and its helpers" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let pids = temp.join("child-processes")?
+        let script = r#"#!/bin/sh
+sleep 30 &
+printf '%s %s' "$$" "$!" > "$1"
+wait
+"#
+        let git = scripted(temp.path(), script, 2 * SECOND)?
+        let started = std.sys.Clock.now()
+        assert (try run_git(git, [pids.clone()])) is .Err(_)
+        assert std.sys.Clock.now() - started < 4 * SECOND
+        let written = std.sys.Fs.read_text(pids)?.split_once(" ")?
+        assert is_gone(written.before)
+        assert is_gone(written.after)
+    }
+}

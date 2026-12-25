@@ -1,0 +1,171 @@
+/// Fetches one folder at a pinned commit with Git, without the rest of the repository.
+///
+/// The credential reaches Git only through the environment of each child process. It is in no
+/// argument, file, error or log record.
+namespace client_github.packages
+
+priv const CHECKOUT_NS: u64 = 180 * 1_000_000_000
+priv const PROBE_NS: u64 = 10 * 1_000_000_000
+
+/// What a checkout needs from this computer.
+priv bundle GitHost = { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process }
+
+/// A folder of a repository at a commit.
+pub struct FolderAt {
+    /// `owner/name`.
+    pub repository: str
+    /// The full SHA.
+    pub commit: str
+    /// The path from the root of the repository, with `/`.
+    pub folder: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum Checkout {
+    /// The files are below `destination`, at the path of the folder.
+    Ready
+    /// This computer has no Git. The destination was not created.
+    NoGit
+}
+
+/// Where the commit comes from and where it goes.
+priv struct CheckoutRequest {
+    credential: core.credentials.Credential
+    remote: str
+    commit: str
+    folder: str
+    destination: str
+    /// Git settings after those of [[restrictions]].
+    settings: Vec<(str, str)> = []
+}
+
+/// Fetches one folder into `destination`, which must not exist yet.
+///
+/// Copy only the folder, never `.git`, and remove the whole destination afterwards, also after a
+/// failure. Git reads from github.com, so an API at another address is refused: the commit would come
+/// from one place and the files from another.
+pub fn checkout_folder(bound: client_github.BoundRead, finder: core.path.Finder, at: FolderAt, destination: str) -> Checkout
+    needs { http.Client, GitHost }
+    fails { core.http.Error } {
+    let _ = readable(bound, at.repository)?
+    client_github.check_sha(at.commit)?
+    check_folder(at.folder)?
+    if !is_public_api(bound.api_url()) {
+        fail client_github.invalid(
+            "Installing a repository folder uses github.com and is available only with the public GitHub API. Use a release ZIP for this GitHub endpoint.",
+        )
+    }
+    let tool = match try finder.find_tool_readonly("git") {
+        .Ok(path) => path.clone(),
+        .Err(.NotFound { .. }) => return .NoGit,
+        .Err(.NotExecutable { .. }) => fail checkout_failed(),
+    }
+    let request = CheckoutRequest {
+        credential: bound.credential.clone(), remote: remote_of(at.repository)?, commit: at.commit.clone()
+        folder: at.folder.clone(), destination: destination.clone()
+    }
+    checkout(bound, at.repository, request, tool)?
+}
+
+/// The checkout with the Git at `tool`. GitHub's list of the folder is read and checked before Git
+/// fetches anything, and Git's own lists and files must match it.
+priv fn checkout(bound: client_github.BoundRead, repository: str, request: CheckoutRequest, tool: str) -> Checkout
+    needs { http.Client, GitHost }
+    fails { core.http.Error } {
+    let deadline = std.sys.Clock.now() + CHECKOUT_NS
+    // Each child starts in the destination, so a path from here would lead somewhere else there.
+    let here = std.sys.Fs.resolve(".") ?? fail checkout_failed()
+    let git = Git { tool: anchored(tool, here), request: request.clone(), deadline }
+    // Without the command line tools, macOS has a launcher here that cannot run Git.
+    if std.os.target() is .MacOs && git.tool == "/usr/bin/git" && !is_usable(git, here) { return .NoGit }
+    let (tree, contents) = preflight(bound, repository, request.commit, request.folder)?
+    acquire(git, tree, contents)?
+    .Ready
+}
+
+/// Fetches the commit and writes the folder. In Git, the folder must be `tree` and hold `contents`.
+priv fn acquire(git: Git, tree: str, contents: Contents) needs { GitHost } fails { core.http.Error } {
+    fetch(git)?
+    if !std.text.eq_ignore_ascii_case(tree, folder_tree(git)?) { fail metadata_mismatch() }
+    materialize(git, contents)?
+}
+
+/// Whether the Git at the path of `git` runs. It starts in `directory` and writes nothing.
+priv fn is_usable(git: Git, directory: str) -> bool needs { std.sys.Clock, std.sys.Env, std.sys.Process } {
+    let probe = Git {
+        tool: git.tool.clone()
+        request: CheckoutRequest { destination: directory.clone(), ..git.request.clone() }
+        deadline: std.sys.Clock.now() + PROBE_NS
+    }
+    (try run_git(probe, ["--version"])).is_ok()
+}
+
+/// Creates the destination and fetches the one commit into it, without the content of its files.
+priv fn fetch(git: Git) needs { GitHost } fails { core.http.Error } {
+    let request = git.request
+    // It fails when the destination exists, so nothing of another checkout is used again.
+    std.sys.Fs.create_dir_mode(request.destination, 0o700) ?? fail checkout_failed()
+    let _ = run_git(git, ["init", "--template=", "."])?
+    let _ = run_git(git, ["remote", "add", "origin", request.remote])?
+    let _ = run_git(git, [
+        "fetch", "--depth=1", "--filter=blob:none", "--no-tags", "--no-recurse-submodules", "origin", request.commit.clone(),
+    ])?
+}
+
+/// Writes the files of the folder, and only those, after Git's list of them matched `contents`.
+priv fn materialize(git: Git, contents: Contents) needs { GitHost } fails { core.http.Error } {
+    let request = git.request
+    let listed = run_git(git, ["ls-tree", "-r", "-z", request.commit.clone(), "--", ":(literal)${request.folder}/"], TREE_LISTING_BYTES)?
+    check_listing(listed.view_of(), request.folder, contents)?
+    write_folder(git)?
+    verify_materialized("${request.destination}/${request.folder}", contents)?
+}
+
+priv fn write_folder(git: Git) needs { GitHost } fails { core.http.Error } {
+    let request = git.request
+    let info = "${request.destination}/.git/info"
+    std.sys.Fs.make_dir_all(info) ?? fail checkout_failed()
+    // The attributes of the repository can neither run a filter nor change a byte.
+    std.sys.write_text("$info/attributes", "* -filter -ident -text -eol -working-tree-encoding\n") ?? fail checkout_failed()
+    std.sys.write_text("$info/sparse-checkout", sparse_pattern(request.folder)) ?? fail checkout_failed()
+    let _ = run_git(git, ["config", "core.sparseCheckout", "true"])?
+    let _ = run_git(git, ["config", "core.sparseCheckoutCone", "false"])?
+    // Else a folder whose name differs only in case is written too, on a disk that ignores case.
+    let _ = run_git(git, ["config", "core.ignoreCase", "false"])?
+    let _ = run_git(git, ["checkout", "--detach", "--no-recurse-submodules", request.commit.clone(), "--"])?
+    let head = text_of(run_git(git, ["rev-parse", "--verify", "HEAD"])?)
+    if !std.text.eq_ignore_ascii_case(core.text.trim(head), request.commit) { fail checkout_failed() }
+    // Only the pinned commit, not its history.
+    if core.text.trim(text_of(run_git(git, ["rev-list", "--count", "HEAD"])?)) != "1" { fail checkout_failed() }
+}
+
+priv fn text_of(output: Vec<u8>) -> str { std.text.from_utf8_lossy(output.view_of()) }
+
+priv fn remote_of(repository: str) -> str fails { core.http.Error } {
+    let _ = client_github.Repo.parse(repository)?
+    "https://github.com/$repository.git"
+}
+
+/// Whether `api_url` is the API of github.com and nothing else.
+priv fn is_public_api(api_url: str) -> bool {
+    let url = std.url.parse(api_url) ?? return false
+    url.scheme == "https"
+        && url.host == "api.github.com"
+        && (url.port ?? 443) == 443
+        && url.path.split("/").all({ part => part.is_empty() })
+        && url.query.is_none()
+        && url.fragment.is_none()
+        && url.userinfo.is_empty()
+}
+
+/// `tool`, from `directory` when it is a relative path.
+priv fn anchored(tool: str, directory: str) -> str {
+    if core.path.is_absolute(tool, std.os.target()) { tool.clone() } else { std.path.join(directory, tool) }
+}
+
+/// The one message for every failure of Git. It never repeats what Git wrote.
+priv fn checkout_failed() -> core.http.Error {
+    .Network(
+        "Could not acquire the selected Git folder. Check the selected account, repository access, network and proxy settings. Git must support filtered partial fetches; install a current Git version or select a release ZIP. No archive fallback was attempted. github.packageDownloadLimitMiB applies to archives, not Git transfers.",
+    )
+}

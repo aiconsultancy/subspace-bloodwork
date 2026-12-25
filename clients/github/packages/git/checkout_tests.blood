@@ -1,0 +1,285 @@
+namespace client_github.packages
+
+test "rejects empty escaping and git metadata paths before writes" {
+    let refused: [str; 14] = [
+        "", "/board", "../board", "a/../board", "a//b", "a\\b", "a/.git/b", "a/./b", "a\nb", "a:b", "a/b.", "a/CON", "a/COM0", "a/LPT0",
+    ]
+    for folder in refused {
+        std.test.assert_eq(folder, status_of(try check_folder(folder)), 400)
+    }
+    check_folder(FOLDER)?
+    assert sparse_pattern(FOLDER) == "/boards/web \\[literal\\]/\n"
+    assert sparse_pattern("a!b#c*d?e") == "/a\\!b\\#c\\*d\\?e/\n"
+}
+
+test "only the public github api origin may start a github com checkout" {
+    for address in ["https://api.github.com", "https://api.github.com/"] {
+        std.test.assert_eq(address, is_public_api(address), true)
+    }
+    let refused = [
+        "http://api.github.com",
+        "https://ghe.example.test/api/v3",
+        "https://api.github.com:8443",
+        "https://api.github.com/tenant",
+        "https://user@api.github.com",
+        "https://api.github.com/?x=1",
+        "https://api.github.com/#fragment",
+        "",
+    ]
+    for address in refused {
+        std.test.assert_eq(address, is_public_api(address), false)
+    }
+}
+
+test "a relative git tool is anchored before the child changes directory" {
+    assert anchored("bin/git", "/start") == "/start/bin/git"
+    assert anchored("/start/bin/git", "/elsewhere") == "/start/bin/git"
+}
+
+test "missing git is the only fallback and never touches destination" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let repo = repository(temp.path())?
+        let destination = temp.join("absent")?
+        // No PATH, so there is no Git to find. The address is the public API, but the stub answers.
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(.empty()), client_test_support.Mock, Accessible, client_github.fixture.Signed(.Environment, "ann", TOKEN) } {
+            let bound = client_github.Client.new().bind_read("ann")?
+            let at = FolderAt { repository: "acme/board", commit: repo.pinned.clone(), folder: FOLDER }
+            assert checkout_folder(bound, core.path.Finder.new(), at, destination)? == .NoGit
+        }
+        assert !std.sys.Fs.exists(destination)?
+        assert checkout_with(repo, destination, FOLDER, temp.join("missing-git")?)? is .Err(.Network(_))
+    }
+}
+
+/// Lets `ann` read `acme/board`.
+priv layer Accessible: client_test_support.Answers {
+    fn reply(request: http.ClientRequest, _earlier: [http.ClientRequest]) -> http.StubReply { discovery(request, "ann") }
+}
+
+// In Rust this test runs on macOS only. The probe is the same on every system.
+test "macos launcher probe is local and creates no destination" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let destination = temp.join("probe-destination")?
+        let request = CheckoutRequest {
+            credential: dummy_credential(), remote: "", commit: commit_sha(), folder: "board", destination: destination.clone()
+        }
+        let broken = Git { tool: write_program(temp.join("broken")?, "#!/bin/sh\nexit 1\n")?, request: request.clone(), deadline: 0 }
+        assert !is_usable(broken, temp.path())
+        let working = Git { tool: write_program(temp.join("working")?, "#!/bin/sh\nexit 0\n")?, request, deadline: 0 }
+        assert is_usable(working, temp.path())
+        assert !std.sys.Fs.exists(destination)?
+    }
+}
+
+test "sparse partial checkout keeps pinned commit after branch moves" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let repo = repository(temp.path())?
+        assert core.text.trim(run_at(repo, bare_of(repo), ["rev-parse", "refs/heads/main"])?) != repo.pinned
+        let destination = temp.join("checkout")?
+        assert (checkout_with(repo, destination, FOLDER, repo.git)?)? == .Ready
+        assert std.sys.Fs.read_text("$destination/$FOLDER/index.html")? == "pinned board\n"
+        assert !std.sys.Fs.exists("$destination/unrelated.txt")?
+        assert !std.sys.Fs.exists("$destination/boards/other")?
+        assert core.text.trim(run_at(repo, destination, ["rev-parse", "HEAD"])?) == repo.pinned
+        assert core.text.trim(run_at(repo, destination, ["rev-list", "--count", "HEAD"])?) == "1"
+        // Git notes the filter in its settings even when the server ignored it, so this looks at the
+        // objects: some are missing.
+        let objects = run_at(repo, destination, ["rev-list", "--objects", "--all", "--missing=print"])?
+        assert objects.split("\n").any({ line => line.starts_with("?") })
+    }
+}
+
+test "a real server that ignores the filter is rejected even though config claims it" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let repo = repository(temp.path())?
+        disable_filter(repo)?
+        let destination = temp.join("no-filter")?
+        assert message_of(checkout_with(repo, destination, FOLDER, repo.git)?).contains("filtered partial fetches")
+        assert core.text.trim(run_at(repo, destination, ["config", "--get", "remote.origin.partialclonefilter"])?) == "blob:none"
+    }
+}
+
+test "case variant sibling is not selected into the folder" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let repo = repository(temp.path())?
+        add_mode(mut repo, "100644", "boards/WEB [literal]/evil.txt")?
+        assert run_at(repo, source_of(repo), ["ls-tree", "-r", "--name-only", "HEAD"])?.contains("boards/WEB [literal]/evil.txt")
+        let destination = temp.join("case-variant")?
+        assert (checkout_with(repo, destination, FOLDER, repo.git)?)? == .Ready
+        let names: Vec<str> = [entry.name.clone() for entry in std.sys.Fs.list("$destination/$FOLDER")?]
+        assert names == ["index.html"]
+        assert std.sys.Fs.stat("$destination/$FOLDER/index.html")?.kind == .File
+    }
+}
+
+test "selected and ancestor symlink and gitlink modes are rejected before checkout" {
+    let cases = [
+        ("120000", "$FOLDER/link", FOLDER),
+        ("160000", "$FOLDER/submodule", FOLDER),
+        ("120000", "alias", "alias"),
+        ("160000", "module", "module"),
+    ]
+    provide { std.sys.Host } {
+        for (mode, path, selected) in cases {
+            let temp = std.test.TempDir.new()?
+            defer std.test.TempDir.close_quiet(move temp)
+            let repo = repository(temp.path())?
+            add_mode(mut repo, mode, path)?
+            let whole = temp.join("whole")?
+            // GitHub's list already shows it, so Git fetches nothing.
+            std.test.assert_eq("$mode $path", message_of(checkout_with(repo, whole, selected, repo.git)?).contains("symlink or submodule"), true)
+            assert !std.sys.Fs.exists(whole)?
+            // Git's own list shows it too.
+            let git_only = temp.join("git-only")?
+            std.test.assert_eq("$mode $path", message_of(acquire_only(repo, git_only, selected)?).contains("symlink or submodule"), true)
+            assert !std.sys.Fs.exists("$git_only/$selected")?
+        }
+    }
+}
+
+test "selected folder below a symlink is rejected" {
+    provide { std.sys.Host } {
+        for mode in ["120000", "160000"] {
+            let temp = std.test.TempDir.new()?
+            defer std.test.TempDir.close_quiet(move temp)
+            let repo = repository(temp.path())?
+            add_mode(mut repo, mode, "alias")?
+            let whole = temp.join("ancestor")?
+            assert status_of(checkout_with(repo, whole, "alias/board", repo.git)?) == 400
+            assert !std.sys.Fs.exists("$whole/alias")?
+            let git_only = temp.join("git-only")?
+            assert status_of(acquire_only(repo, git_only, "alias/board")?) == 400
+            assert !std.sys.Fs.exists("$git_only/alias")?
+        }
+    }
+}
+
+test "existing destination is never reused or removed" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let repo = repository(temp.path())?
+        let destination = temp.join("existing")?
+        std.sys.Fs.make_dir_all(destination)?
+        std.sys.write_text("$destination/sentinel", "preserve")?
+        assert checkout_with(repo, destination, FOLDER, repo.git)? is .Err(_)
+        assert std.sys.Fs.read_text("$destination/sentinel")? == "preserve"
+        assert std.sys.Fs.list(destination)?.len() == 1
+    }
+}
+
+test "a tree or a list of git that differs from the one of github writes no file" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let repo = repository(temp.path())?
+        let entry = TreeEntry { path: "index.html", mode: "100644", kind: "blob", sha: object_of(repo, "${repo.pinned}:$FOLDER/index.html")?, size: .Some(13) }
+        let tree = object_of(repo, "${repo.pinned}:$FOLDER")?
+        let cases = [
+            ("same", tree.clone(), entry.clone(), 200u16),
+            ("tree", object_of(repo, "${repo.pinned}:boards/other")?, entry.clone(), 400),
+            ("file", tree.clone(), TreeEntry { sha: "a".repeat(40), ..entry.clone() }, 400),
+            ("name", tree.clone(), TreeEntry { path: "other.html", ..entry.clone() }, 400),
+        ]
+        for (name, wanted, listed, status) in cases {
+            let destination = temp.join(name)?
+            let git = Git { tool: repo.git.clone(), request: fixture_request(repo, destination, FOLDER), deadline: std.sys.Clock.now() + CHECKOUT_NS }
+            std.test.assert_eq(name, status_of(try { acquire(git, wanted, contents_of([listed.clone()], FOLDER)?)? }), status)
+            std.test.assert_eq(name, std.sys.Fs.exists("$destination/$FOLDER")?, status == 200)
+        }
+    }
+}
+
+test "untrusted transport cannot be chosen by production repository name" {
+    assert (try remote_of("https://attacker.test/repo")) is .Err(_)
+    assert (try remote_of("acme/repo.git/extra")) is .Err(_)
+    assert remote_of("acme/board")? == "https://github.com/acme/board.git"
+}
+
+test "credential is only in ephemeral child environment not arguments or errors" {
+    let secrets: Vec<(str, str)> = [("PATH", "/bin"), ("GH_TOKEN", "dummy-other-token"), ("GIT_TRACE", "1"), ("HTTPS_PROXY", "http://proxy.test")]
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from(secrets)?) } {
+        let request = CheckoutRequest {
+            credential: dummy_credential(), remote: "https://github.com/acme/board.git", commit: commit_sha(), folder: "board"
+            destination: "/dummy-test-only/checkout"
+        }
+        let command = git_command("git", request, ["fetch", "origin"])
+        let arguments = std.text.join(command.args, " ")
+        assert arguments == "fetch origin"
+        assert !arguments.contains("dummy-test-only-canary-token")
+        assert !arguments.contains("Authorization")
+        let environment = command.env.clone() ?? []
+        assert environment.any({ entry => entry.starts_with("GIT_CONFIG_VALUE_") && entry.contains("=Authorization: Basic ") })
+        assert !environment.any({ entry => entry.starts_with("GIT_TRACE") || entry.starts_with("GH_TOKEN=") })
+        assert environment.any({ entry => entry == "PATH=/bin" })
+        assert environment.any({ entry => entry == "HTTPS_PROXY=http://proxy.test" })
+    }
+    assert !"${checkout_failed()}".contains("dummy-test-only-canary-token")
+}
+
+test "api preflight completes before the git tool starts" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let repo = repository(temp.path())?
+        let sentinel = temp.join("fake-git-invoked")?
+        let boards = object_of(repo, "${repo.pinned}:boards")?
+        let folder = object_of(repo, "${repo.pinned}:$FOLDER")?
+        let tool = write_program(temp.join("fake-git")?, """
+            #!/bin/sh
+            touch '$sentinel'
+            case "$$*" in
+              *':(literal)boards/web [literal]'*) printf '040000 tree $folder\\tboards/web [literal]\\0' ;;
+              *':(literal)boards'*) printf '040000 tree $boards\\tboards\\0' ;;
+              *) exit 0 ;;
+            esac
+            """)?
+        let answers = answers_of(repo, FOLDER)?
+        provide { http.Client.Stub(.empty()), client_test_support.Mock, Api(answers, .Some(sentinel.clone())), client_github.fixture.Signed(.Environment, "ann", TOKEN) } {
+            // `Api` checks at each request that Git has not started.
+            let refused = try checkout(bind("ann")?, "acme/board", fixture_request(repo, temp.join("api-order")?, FOLDER), tool)
+            // The fake Git lists a folder where the files should be.
+            assert message_of(refused).contains("symlink or submodule")
+            // The viewer, the commit, the two folders on the way and the folder itself.
+            assert client_test_support.requests().len() == 5
+        }
+        assert std.sys.Fs.exists(sentinel)?
+    }
+}
+
+test "git folder checkout fails closed for a non public api origin" {
+    provide { std.sys.Host } {
+        provide { http.Client.Stub(.empty()), client_test_support.Mock, Accessible, client_github.fixture.Signed(.Environment, "ann", TOKEN) } {
+            let at = FolderAt { repository: "acme/board", commit: commit_sha(), folder: "board" }
+            let refused = try checkout_folder(bind("ann")?, core.path.Finder.new(), at, "unused-test-destination")
+            assert message_of(refused).contains("public GitHub API")
+        }
+    }
+}
+
+test "git folder operation rechecks authorization before rejecting invalid sha" {
+    provide { std.sys.Host } {
+        provide { http.Client.Stub(.empty()), client_test_support.Mock, Accessible, client_github.fixture.Signed(.Environment, "ann", "dummy-test-only-bound-token") } {
+            let bound = bind("ann")?
+            client_github.fixture.Tokens.set("ann", "dummy-test-only-switched-token")
+            for read in [bound.clone(), bound.clone()] {
+                let at = FolderAt { repository: "acme/board", commit: "invalid-sha", folder: "board" }
+                let message = message_of(try checkout_folder(read, core.path.Finder.new(), at, "unused-test-destination"))
+                assert message.contains("40-character")
+                assert !message.contains("dummy-test-only")
+            }
+            assert client_test_support.requests().all({ request => authorization(request) == "Bearer dummy-test-only-bound-token" })
+            assert count_of("/user/memberships/orgs/acme") == 2
+        }
+    }
+}
