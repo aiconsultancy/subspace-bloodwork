@@ -1,0 +1,80 @@
+namespace client_github
+
+/// One pull request for each row search, numbered by the length of its query.
+priv layer OneRow: client_test_support.Answers {
+    fn reply(request: http.ClientRequest, _earlier: [http.ClientRequest]) -> http.StubReply {
+        let query = text_at(sent(request), ["variables", "query"]) ?? ""
+        let row = if is_row_search(request) { "{${pr_fields("N${query.len()}", query.len())}}" } else { "" }
+        client_test_support.json(200, "{\"data\":{\"search\":{\"issueCount\":3,\"nodes\":[$row]}}}")
+    }
+}
+
+priv fn is_row_search(request: http.ClientRequest) -> bool { sent_document(request).contains("isDraft") }
+
+/// The queries of the row searches so far.
+priv fn row_queries() -> Vec<str> needs { http.ClientStubCtrl } {
+    [text_at(sent(request), ["variables", "query"]) ?? "" for request in client_test_support.requests() if is_row_search(request)]
+}
+
+test "all open searches only the given repositories" {
+    provide { http.Client.Stub(.empty()), client_test_support.Mock, OneRow, client_github.fixture.Signed(.Environment, "ann", "tok"), std.sys.Clock.Fixed } {
+        let section = test_client().section("ann", "open", .Some(["acme/web", "acme/api"]))?
+        assert row_queries() == ["is:pr is:open archived:false repo:acme/web repo:acme/api sort:updated-desc"]
+        assert section.section == "open"
+        assert section.total == 3
+        assert section.items.len() == 1
+    }
+}
+
+test "all open without repositories is empty and sends nothing" {
+    provide { http.Client.Stub(.empty()), client_test_support.Mock, OneRow, client_github.fixture.Signed(.Environment, "ann", "tok"), std.sys.Clock.Fixed } {
+        let none: Vec<Option<Vec<str>>> = [.None, .Some([])]
+        for repos in none {
+            let section = test_client().section("ann", "open", repos)?
+            assert section.total == 0
+            assert section.items.is_empty()
+        }
+        assert client_test_support.requests().is_empty()
+    }
+}
+
+test "a personal section can be limited to repositories in chunks" {
+    provide { http.Client.Stub(.empty()), client_test_support.Mock, OneRow, client_github.fixture.Signed(.Environment, "ann", "tok"), std.sys.Clock.Fixed } {
+        let repos: Vec<str> = ["acme/service-${n / 10}${n % 10}" for n in 0..30]
+        let section = test_client().section("ann", "mine", .Some(repos))?
+        let queries = row_queries()
+        assert queries.len() > 1
+        assert queries.all({ query => query.contains("author:@me") && query.len() <= 256 })
+        assert section.total.to_u64() == 3 * queries.len()
+        assert test_client().section("ann", "mine", .None)?.total == 3
+    }
+}
+
+test "every section comes in order and only named repositories are left out" {
+    provide { http.Client.Stub(.empty()), client_test_support.Mock, OneRow, client_github.fixture.Signed(.Environment, "ann", "tok"), std.sys.Clock.Fixed } {
+        let sections = test_client().sections("ann")
+        assert [found.id.clone() for found in sections] == [section.id.clone() for section in SECTIONS]
+        for found in sections {
+            assert found.result is .Ok(section) && section.section == found.id && section.total == (if found.id == "open" { 0 } else { 3 })
+        }
+        assert row_queries().len() == 6
+        assert test_client().sections("bad login").all({ found => found.result is .Err(_) })
+    }
+}
+
+test "empty and inaccessible pr sections skip optional enrichment requests" {
+    for nodes in ["", "null,null"] {
+        let answer = "{\"data\":{\"search\":{\"issueCount\":0,\"nodes\":[$nodes]}}}"
+        provide { http.Client.Stub(.empty()), client_test_support.Mock, Says(200, answer), client_github.fixture.Signed(.Environment, "ann", "tok"), std.sys.Clock.Fixed } {
+            assert test_client().section("ann", "review", .None)?.items.is_empty()
+            assert client_test_support.requests().len() == 1
+        }
+    }
+}
+
+test "a failed row query does not launch optional enrichment" {
+    provide { http.Client.Stub(.empty()), client_test_support.Mock, Says(403, r#"{"message":"API rate limit exceeded"}"#), client_github.fixture.Signed(.Environment, "ann", "tok"), std.sys.Clock.Fixed } {
+        assert (try test_client().section("ann", "review", .None)) is .Err(_)
+        assert client_test_support.requests().len() == 1
+    }
+}

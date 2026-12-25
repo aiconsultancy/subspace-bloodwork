@@ -27,7 +27,8 @@ priv fn qualifiers(repos: [str]) -> Vec<str> fails { client_github.Error } {
     [" repo:$repo" for repo in seen]
 }
 
-priv fn query(base: str, qualifiers: str) -> str { "$base$qualifiers sort:updated-desc" }
+/// One search of `base`, most recently updated first.
+pub fn query(base: str, qualifiers: str) -> str { "$base$qualifiers sort:updated-desc" }
 
 /// Packs `qualifiers`, in order, into queries of at most [[MAX_QUERY_LENGTH]].
 priv fn grouped(base: str, qualifiers: [str]) -> Vec<str> fails { client_github.Error } {

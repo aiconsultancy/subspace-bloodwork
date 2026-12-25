@@ -1,0 +1,126 @@
+namespace client_github
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct SearchResult {
+    issue_count: u32 = 0
+    nodes: Vec<client_github.internal.RawJson> = []
+}
+
+@derive(std.Json)
+priv struct SearchData {
+    search: SearchResult
+}
+
+@derive(std.Json)
+priv struct SearchVars {
+    query: str
+}
+
+/// One search of a section.
+priv struct Search {
+    kind: ItemKind
+    query: str
+}
+
+priv fn search_call(client: Client, document: str, query: str) -> client_github.internal.Call {
+    client_github.internal.Call.graphql(client.api_url, document, SearchVars { query: query.clone() })
+}
+
+/// Partial data is kept: items of an organisation that asks for single sign-on are `null`.
+priv fn search_result(move result: Result<client_github.internal.Answer, Error>) -> SearchResult fails { Error } {
+    client_github.internal.decode<SearchData>((move result)?.data(true)?)?.search
+}
+
+/// Runs every search in one batch, then asks for the review decision and the diff size of the pull
+/// requests in a second batch. A search that failed or found nothing asks for no more, and a failed
+/// request of the second batch only leaves its fields out.
+priv fn run_searches(client: Client, login: str, searches: [Search]) -> Vec<Result<client_github.scope.Found, Error>> needs { Online } {
+    let document = client_github.internal.section_query()
+    let rows: Vec<Result<SearchResult, Error>> = []
+    for answer in move client_github.internal.send_as(.Some(login.clone()), [search_call(client, document, search.query) for search in searches]) {
+        rows.push(try search_result(move answer))
+    }
+    let enriched: Vec<u64> = []
+    let calls: Vec<client_github.internal.Call> = []
+    let extra_documents = client_github.internal.pr_extra_queries()
+    for i in 0..rows.len() {
+        if searches[i].kind == .Pr && rows[i] is .Ok(main) && !client_github.internal.section_items(main.nodes, []).is_empty() {
+            for extra in extra_documents {
+                enriched.push(i)
+                calls.push(search_call(client, extra, searches[i].query))
+            }
+        }
+    }
+    let extras: Vec<Vec<client_github.internal.RawExtra>> = [[] for _ in searches]
+    if !calls.is_empty() {
+        let at: u64 = 0
+        for answer in move client_github.internal.send_as(.Some(login.clone()), calls) {
+            if (try search_result(move answer)) is .Ok(extra) {
+                extras[enriched[at]].append_move(client_github.internal.extras(extra.nodes))
+            }
+            at += 1
+        }
+    }
+    let found: Vec<Result<client_github.scope.Found, Error>> = []
+    for i in 0..rows.len() {
+        found.push(match rows[i] {
+            .Ok(main) => .Ok(client_github.scope.Found {
+                total: main.issue_count, items: client_github.internal.section_items(main.nodes, extras[i]),
+            }),
+            .Err(error) => .Err(error.clone()),
+        })
+    }
+    found
+}
+
+/// One section: up to 50 items, most recently updated first. `repos` limits it to those
+/// repositories; `.None` is everything the account can see. A section that searches only named
+/// repositories is empty without any, and sends nothing.
+pub fn Client.section(client: Client, login: str, id: str, repos: Option<Vec<str>>) -> SectionResponse needs { Online } fails { Error } {
+    check_login(login)?
+    let section = SectionDef.find(id)?
+    let scoped: Option<Vec<str>> = if section.repos_only { .Some(repos.clone() ?? []) } else { repos.clone() }
+    let queries = client_github.scope.searches(section.query, scoped)?
+    let searches: Vec<Search> = [Search { kind: section.kind, query: query.clone() } for query in queries]
+    if searches.is_empty() { return SectionResponse { account: login.clone(), section: section.id, total: 0, items: [] } }
+    section_response(login, section, run_searches(client, login, searches))?
+}
+
+/// The first failure, or all searches as one section.
+priv fn section_response(login: str, section: SectionDef, move results: Vec<Result<client_github.scope.Found, Error>>) -> SectionResponse
+    fails { Error } {
+    let found: Vec<client_github.scope.Found> = []
+    for result in move results { found.push((move result)?) }
+    let client_github.scope.Found { total, items } = client_github.scope.merge(found)
+    SectionResponse { account: login.clone(), section: section.id.clone(), total, items }
+}
+
+/// The ID of a section and what came of it.
+pub struct SectionResult {
+    pub id: str
+    pub result: Result<SectionResponse, Error>
+}
+
+/// Every section of the account, in the order of [[SECTIONS]], in two batches of requests.
+pub fn Client.sections(client: Client, login: str) -> Vec<SectionResult> needs { Online } {
+    let checked = try check_login(login)
+    if checked is .Err(error) {
+        return [SectionResult { id: section.id.clone(), result: .Err(error.clone()) } for section in SECTIONS]
+    }
+    let searched: Vec<SectionDef> = [section.clone() for section in SECTIONS if !section.repos_only]
+    let results = run_searches(client, login, [
+        Search { kind: section.kind, query: client_github.scope.query(section.query, "") } for section in searched
+    ])
+    let sections: Vec<SectionResult> = []
+    let at: u64 = 0
+    for section in SECTIONS {
+        let own: Vec<Result<client_github.scope.Found, Error>> = []
+        if !section.repos_only {
+            own.push(results.replace(at, .Err(client_github.internal.unreachable())) ?? .Err(client_github.internal.unreachable()))
+            at += 1
+        }
+        sections.push(SectionResult { id: section.id.clone(), result: try section_response(login, section, move own) })
+    }
+    sections
+}

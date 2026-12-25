@@ -1,0 +1,59 @@
+namespace client_github
+
+priv fn open_pr(number: u64) -> str {
+    "{\"number\":$number,\"url\":\"https://github.com/Example-Org/Example-App/pull/$number\",\"isDraft\":true,\"repository\":{\"nameWithOwner\":\"Example-Org/Example-App\"}}"
+}
+
+priv fn open_page(count: u64, nodes: str, page: str) -> str {
+    "{\"data\":{\"search\":{\"issueCount\":$count,\"nodes\":[$nodes],\"pageInfo\":$page}}}"
+}
+
+priv layer TwoPages: client_test_support.Answers {
+    fn reply(request: http.ClientRequest, _earlier: [http.ClientRequest]) -> http.StubReply {
+        let query = text_at(sent(request), ["variables", "query"]) ?? ""
+        assert query == "is:pr is:open repo:example-org/example-app sort:updated-desc"
+        if text_at(sent(request), ["variables", "after"]) == .Some("next") {
+            return client_test_support.json(200, open_page(2, "${open_pr(1)},${open_pr(2)}", r#"{"hasNextPage":false,"endCursor":null}"#))
+        }
+        client_test_support.json(200, open_page(2, "${open_pr(1)},null", r#"{"hasNextPage":true,"endCursor":"next"}"#))
+    }
+}
+
+test "open pull requests page deduplicate and keep repository spelling" {
+    provide { http.Client.Stub(.empty()), client_test_support.Mock, TwoPages, client_github.fixture.Signed(.Environment, "example-user", "fixture"), std.sys.Clock.Fixed } {
+        let open = test_client().open_pull_requests("example-user", ["example-org/example-app"])?
+        assert open.repo("EXAMPLE-ORG/EXAMPLE-APP").len() == 2
+        assert open.repo("example-org/example-app")[0].repo == "Example-Org/Example-App"
+        assert open.repo("example-org/example-app")[0].draft
+        assert !open.truncated
+        assert client_test_support.requests().len() == 2
+    }
+}
+
+priv layer NeverEnds: client_test_support.Answers {
+    fn reply(request: http.ClientRequest, _earlier: [http.ClientRequest]) -> http.StubReply {
+        let query = text_at(sent(request), ["variables", "query"]) ?? ""
+        assert query.starts_with("is:pr is:open")
+        assert !query.contains("repo:")
+        client_test_support.json(200, open_page(0, "", r#"{"hasNextPage":true,"endCursor":"more"}"#))
+    }
+}
+
+test "account wide open pr searches each stop at the page cap" {
+    provide { http.Client.Stub(.empty()), client_test_support.Mock, NeverEnds, client_github.fixture.Signed(.Environment, "example-user", "fixture"), std.sys.Clock.Fixed } {
+        assert test_client().open_pull_requests("example-user", [])?.truncated
+        assert client_test_support.requests().len() == 30
+        assert (try test_client().open_pull_requests("example-user", ["bad/repo repo:other/repo"])) is .Err(_)
+        assert client_test_support.requests().len() == 30
+    }
+}
+
+test "open pull requests report matches github did not return" {
+    let answer = open_page(1001, open_pr(1), r#"{"hasNextPage":false,"endCursor":null}"#)
+    provide { http.Client.Stub(.empty()), client_test_support.Mock, Says(200, answer), client_github.fixture.Signed(.Environment, "example-user", "fixture"), std.sys.Clock.Fixed } {
+        let open = test_client().open_pull_requests("example-user", ["example-org/example-app"])?
+        assert open.repo("example-org/example-app").len() == 1
+        assert open.truncated
+        assert client_test_support.requests().len() == 1
+    }
+}

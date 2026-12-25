@@ -1,0 +1,65 @@
+namespace client_github
+
+test "chosen account wins over an emu login using gh spelling" {
+    let logins: Vec<str> = ["octo-dev_acme", "octo-dev"]
+    let client = test_client().with_work_account(.Some("OCTO-DEV"))
+    assert pick_work_login(logins, client.work_account) == .Some("octo-dev")
+}
+
+test "unknown or absent choice falls back to the first emu login" {
+    let logins: Vec<str> = ["octo-dev", "first_acme", "second_acme"]
+    assert pick_work_login(logins, .None) == .Some("first_acme")
+    assert pick_work_login(logins, .Some("unknown")) == .Some("first_acme")
+}
+
+test "neither a known choice nor an emu login returns none" {
+    let logins: Vec<str> = ["octo-dev", "trailing_", "invalid_--"]
+    assert pick_work_login(logins, .None) == .None
+    assert pick_work_login(logins, .Some("unknown")) == .None
+    assert pick_work_login([], .None) == .None
+}
+
+test "selected account still requires the same credential viewer" {
+    verify_work_login("octo-dev", "octo-dev")?
+    assert message_of(try verify_work_login("octo-dev", "other-account"))
+        == "The selected work GitHub credential belongs to another account."
+}
+
+/// `token-a` belongs to `work_emu`, any other token to another account. After the first request
+/// GitHub is not available.
+priv layer OwnerOnce: client_test_support.Answers {
+    fn reply(request: http.ClientRequest, earlier: [http.ClientRequest]) -> http.StubReply {
+        if !earlier.is_empty() { return client_test_support.json(503, r#"{"message":"unavailable"}"#) }
+        if authorization(request) == "Bearer token-a" { return client_test_support.json(200, viewer_json("U_a", "work_emu")) }
+        client_test_support.json(200, viewer_json("U_b", "other_emu"))
+    }
+}
+
+test "a credential verified once is pinned again without a lookup even offline" {
+    provide { http.Client.Stub(.empty()), client_test_support.Mock, OwnerOnce, client_github.fixture.Signed(.SignedIn, "work_emu", "token-a"), std.sys.Clock.Fixed, Cache.Memory } {
+        let client = test_client()
+        assert client.pin_work()?.account_id() == "U_a"
+        assert client.pin_work()?.account_id() == "U_a"
+        assert client.work_login()? == "work_emu"
+        assert client_test_support.requests().len() == 1
+        client_github.fixture.Tokens.set("work_emu", "token-b")
+        // A new token is never trusted without a check.
+        assert (try client.pin_work()) is .Err(_)
+        assert client_test_support.requests().len() == 2
+    }
+}
+
+test "a credential of another account is not pinned" {
+    provide { http.Client.Stub(.empty()), client_test_support.Mock, OwnerOnce, client_github.fixture.Signed(.SignedIn, "work_emu", "token-b"), std.sys.Clock.Fixed, Cache.Memory } {
+        assert message_of(try test_client().pin_work()) == "The selected work GitHub credential belongs to another account."
+    }
+}
+
+test "without an account there is nothing to pin" {
+    provide { http.Client.Stub(.empty()), client_test_support.Mock, OwnerOnce, client_github.fixture.Signed(.Environment, "x", "t"), std.sys.Clock.Fixed, Cache.Memory } {
+        let refused = try test_client().pin_work()
+        assert status_of(refused) == 502
+        assert message_of(refused) == "No GitHub accounts are configured for the work account."
+        assert client_test_support.requests().is_empty()
+    }
+}

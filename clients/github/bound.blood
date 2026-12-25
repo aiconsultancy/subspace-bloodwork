@@ -1,0 +1,80 @@
+/// Reads that keep one credential, whatever the account or the environment holds later.
+namespace client_github
+
+priv const MAX_ACCOUNT_ID_BYTES: u64 = 256
+
+/// A credential and the account that GitHub says it belongs to. It has no `Show` and no `Json`.
+pub struct BoundRead {
+    priv credential: Credential
+    priv api_url: str
+    priv account: str
+    priv account_id: str
+}
+
+@derive(std.Json)
+priv struct VerifiedViewer {
+    login: std.json.Value = .Null
+    id: std.json.Value = .Null
+}
+
+@derive(std.Json)
+priv struct VerifiedViewerData {
+    viewer: Option<VerifiedViewer> = .None
+}
+
+/// Reads the login and the node ID from the answer to a viewer document.
+priv fn owner_from(data: str) -> Owner fails { Error } {
+    let viewer = client_github.internal.decode<VerifiedViewerData>(data)?.viewer ?? VerifiedViewer {}
+    let login = viewer.login.as_str() ?? fail client_github.internal.unexpected("viewer")
+    check_login(login)?
+    let account_id = viewer.id.as_str() ?? ""
+    if core.text.trim(account_id).is_empty() || account_id.len() > MAX_ACCOUNT_ID_BYTES || has_control(account_id) {
+        fail client_github.internal.unexpected("viewer identity")
+    }
+    Owner { login, account_id }
+}
+
+/// Takes one credential and verifies, with that same credential, that it belongs to `login`.
+pub fn Client.bind_read(client: Client, login: str) -> BoundRead needs { Online } fails { Error } {
+    check_login(login)?
+    let unverified = BoundRead {
+        credential: client_github.internal.credential(.Some(login.clone()))?
+        api_url: client.api_url.clone()
+        account: login.clone()
+        account_id: ""
+    }
+    let viewer = client_github.internal.Call.graphql(unverified.api_url, "query ViewerBound { viewer { id login } }", NoVars {})
+    let owner = owner_from(bound_data(unverified, viewer)?)?
+    if !std.text.eq_ignore_ascii_case(owner.login, login) {
+        fail client_github.internal.failed(401, "The GitHub credential belongs to another account.")
+    }
+    BoundRead { account: owner.login.ascii_lower_str(), account_id: owner.account_id, ..unverified }
+}
+
+/// The verified login, in lower case.
+pub fn BoundRead.account(bound: BoundRead) -> view str { bound.account }
+
+/// The verified node ID, which stays the same when the login changes.
+pub fn BoundRead.account_id(bound: BoundRead) -> view str { bound.account_id }
+
+pub fn BoundRead.api_url(bound: BoundRead) -> view str { bound.api_url }
+
+/// The issue or pull request `key`, with its comments and reviews.
+pub fn BoundRead.item(bound: BoundRead, key: str) -> ItemDetail needs { Online } fails { Error } {
+    let data = bound_data(bound, detail_call(bound.api_url, ItemRef.parse(key)?))?
+    detail_from(client_github.internal.decode<DetailData>(data)?, bound.account)?
+}
+
+/// The `data` of one GraphQL call with the bound credential. It is sent once: no retry, and no
+/// redirect, because only a GET follows one. No message of GitHub reaches the error.
+priv fn bound_data(bound: BoundRead, call: client_github.internal.Call) -> str needs { Online } fails { Error } {
+    let results = client_github.internal.exchange(bound.credential, [call.clone()])
+    let received = (results.pop() ?? .Err(client_github.internal.unreachable()))?
+    if received.status == 401 { Credentials.invalidate(bound.credential) }
+    if received.status < 200 || received.status >= 300 { fail bound_refusal(received.status) }
+    let answer = received.checked(bound.credential, bound.account, call)?
+    let response = client_github.internal.decode<client_github.internal.GraphQlResponse>(answer.body.view_of())?
+    client_github.internal.graphql_data(bound.account, response, false) catch { error => fail bound_refusal(error.status() ?? 502) }
+}
+
+priv fn bound_refusal(status: u16) -> Error { client_github.internal.failed(status, "GitHub rejected the bound read.") }

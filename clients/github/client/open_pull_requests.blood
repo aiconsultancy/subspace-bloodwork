@@ -1,0 +1,85 @@
+/// Which pull requests are open, with as few fields as possible.
+namespace client_github
+
+/// Of 100 rows each.
+priv const MAX_SEARCH_PAGES: u64 = 10
+
+priv const OPEN_PRS_QUERY: str = r#"query OpenPrs($query: String!, $after: String) {
+  search(type: ISSUE, query: $query, first: 100, after: $after) {
+    issueCount
+    pageInfo { hasNextPage endCursor }
+    nodes { ... on PullRequest { number url isDraft repository { nameWithOwner } } }
+  }
+}"#
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct PageInfo {
+    has_next_page: bool
+    end_cursor: Option<str> = .None
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct RawOpenPr {
+    number: u32
+    url: str
+    is_draft: bool
+    repository: client_github.internal.RawRepository
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct OpenPrSearch {
+    issue_count: u64
+    nodes: Vec<Option<RawOpenPr>>
+    page_info: PageInfo
+}
+
+@derive(std.Json)
+priv struct OpenPrData {
+    search: OpenPrSearch
+}
+
+@derive(std.Json)
+priv struct OpenPrVars {
+    query: str
+    after: Option<str>
+}
+
+/// The open pull requests of `repos`, in groups that fit GitHub's search query, at most 1,000 rows
+/// for each group. Without `repos`, those in the pull request sections of the account.
+pub fn Client.open_pull_requests(client: Client, login: str, repos: Vec<str>) -> OpenPullRequests needs { Online } fails { Error } {
+    check_login(login)?
+    let queries: Vec<str> = if repos.is_empty() {
+        [section.query.clone() for section in SECTIONS if section.kind == .Pr && !section.repos_only]
+    } else {
+        client_github.scope.searches("is:pr is:open", .Some(repos.clone()))?
+    }
+    let open = OpenPullRequests {}
+    for query in queries { read_open_prs(client, login, query, mut open)? }
+    open
+}
+
+priv fn read_open_prs(client: Client, login: str, query: str, mut open: OpenPullRequests) needs { Online } fails { Error } {
+    let after: Option<str> = .None
+    let read: u64 = 0
+    for _ in 0..MAX_SEARCH_PAGES {
+        let vars = OpenPrVars { query: query.clone(), after: after.clone() }
+        let call = client_github.internal.Call.graphql(client.api_url, OPEN_PRS_QUERY, vars)
+        let found = client_github.internal.graphql<OpenPrData>(.Some(login.clone()), call, true)?.search
+        read += found.nodes.len()
+        for node in found.nodes {
+            if node is .Some(pr) {
+                open.insert(OpenPr { repo: pr.repository.name_with_owner.clone(), number: pr.number, url: pr.url.clone(), draft: pr.is_draft })
+            }
+        }
+        if !found.page_info.has_next_page {
+            open.truncated = open.truncated || read < found.issue_count
+            return
+        }
+        after = found.page_info.end_cursor
+        if after.is_none() { break }
+    }
+    open.truncated = true
+}

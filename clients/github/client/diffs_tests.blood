@@ -1,0 +1,71 @@
+namespace client_github
+
+priv const HEAD: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+priv const TIP: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+priv const MERGE_BASE: str = "cccccccccccccccccccccccccccccccccccccccc"
+
+/// A pull request of 101 files.
+priv layer LongPull: client_test_support.Answers {
+    fn reply(request: http.ClientRequest, _earlier: [http.ClientRequest]) -> http.StubReply {
+        let line = client_test_support.line(request)
+        if line == "GET /repos/o/r/compare/$TIP...$HEAD?per_page=1&page=2" {
+            return client_test_support.json(200, "{\"merge_base_commit\":{\"sha\":\"$MERGE_BASE\"}}")
+        }
+        match line {
+            "GET /repos/o/r/pulls/5" =>
+                client_test_support.json(200, "{\"head\":{\"sha\":\"$HEAD\"},\"base\":{\"sha\":\"$TIP\"},\"changed_files\":101}"),
+            "GET /repos/o/r/pulls/5/files?per_page=100&page=1" =>
+                client_test_support.json(200, "[${std.text.join(["{\"filename\":\"f$i\",\"status\":\"added\"}" for i in 0..100], ",")}]"),
+            "GET /repos/o/r/pulls/5/files?per_page=100&page=2" =>
+                client_test_support.json(200, r#"[{"filename":"last","status":"removed"}]"#),
+            _ => client_test_support.json(500, "{}"),
+        }
+    }
+}
+
+test "a diff uses the merge base and pages files" {
+    provide { http.Client.Stub(.empty()), client_test_support.Mock, LongPull, client_github.fixture.Signed(.Environment, "ann", "tok"), std.sys.Clock.Fixed, Cache.Memory } {
+        let diff = test_client().diff("ann", "o/r#5")?
+        assert diff.base_sha == MERGE_BASE
+        assert diff.head_sha == HEAD
+        assert diff.total == 101
+        assert diff.files.len() == 101
+        assert diff.files[100].path == "last"
+        // The same commits are not read again.
+        assert test_client().diff("ann", "o/r#5")? == diff
+        assert client_test_support.requests().len() == 5
+    }
+}
+
+priv layer Files: client_test_support.Answers {
+    fn reply(request: http.ClientRequest, _earlier: [http.ClientRequest]) -> http.StubReply {
+        if client_test_support.target(request).contains("/contents/dir/a%20b.rs?ref=") { return client_test_support.json(200, "fn main() {}") }
+        client_test_support.json(200, "bin\u{0}ary")
+    }
+}
+
+test "files are text and paths are encoded" {
+    let sha = "d".repeat(40)
+    provide { http.Client.Stub(.empty()), client_test_support.Mock, Files, client_github.fixture.Signed(.Environment, "ann", "tok"), std.sys.Clock.Fixed, Cache.Memory } {
+        let client = test_client()
+        let file = FileAt { repo: "o/r", sha: sha.clone(), path: "dir/a b.rs" }
+        assert client.file("ann", file)?.text == "fn main() {}"
+        assert client_test_support.header(client_test_support.requests()[0], "accept") == "application/vnd.github.raw+json"
+        assert status_of(try client.file("ann", FileAt { path: "x.bin", ..file.clone() })) == 415
+        assert status_of(try client.image("ann", FileAt { path: "x.rs", ..file.clone() })) == 415
+        assert client.image("ann", FileAt { path: "x.png", ..file.clone() })?.content_type == "image/png"
+        // Another account does not get what the first one read.
+        let before = client_test_support.requests().len()
+        let _ = client.file("ann", file)?
+        assert client_test_support.requests().len() == before
+        let _ = client.file("bob", file)?
+        assert client_test_support.requests().len() == before + 1
+    }
+}
+
+test "file page counts" {
+    assert file_pages(0) == 1
+    assert file_pages(100) == 1
+    assert file_pages(101) == 2
+    assert file_pages(10_000) == 30
+}

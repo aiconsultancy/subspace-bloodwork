@@ -1,0 +1,100 @@
+/// REST writes that are sent once. The caller reads the item again on its own.
+namespace client_github
+
+/// What the viewer may do in the repository, and how it merges.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct MergeSettings {
+    viewer_permission: Option<str> = .None
+    merge_commit_allowed: bool = false
+    squash_merge_allowed: bool = false
+    rebase_merge_allowed: bool = false
+}
+
+/// What to merge and how, when GitHub would let this viewer merge now.
+priv fn merge_target(settings: MergeSettings, node: client_github.internal.RawDetail, item: Item) -> Option<MergeTarget> {
+    let may_write = (settings.viewer_permission.clone() ?? "") is "ADMIN" | "MAINTAIN" | "WRITE"
+    let is_ready = (node.merge_state_status.clone() ?? "") is "CLEAN" | "HAS_HOOKS" | "UNSTABLE"
+    if item.kind != .Pr || item.state != .Open || node.is_merge_queue_enabled || !may_write || !is_ready { return .None }
+    if node.mergeable != .Some("MERGEABLE") { return .None }
+    let method: MergeMethod = if settings.squash_merge_allowed { .Squash }
+        else if settings.rebase_merge_allowed { .Rebase }
+        else if settings.merge_commit_allowed { .Merge }
+        else { return .None }
+    let head_sha = node.head_ref_oid.clone() ?? ""
+    let .Some(base_ref) = item.base_ref else { return .None }
+    if head_sha.is_empty() { return .None }
+    .Some(MergeTarget { head_sha, base_ref: base_ref.clone(), method })
+}
+
+/// Sends a write once and returns the body of the answer. As in Rust, the rate limit headers of a
+/// refused write are not read, only its message.
+priv fn write_once(credential: Credential, login: str, call: client_github.internal.Call) -> Vec<u8>
+    needs { http.Client, std.sys.Clock }
+    fails { Error } {
+    let results = client_github.internal.exchange(credential, [call.clone()])
+    let received = (results.pop() ?? .Err(client_github.internal.unreachable()))?
+    received.headers = http.ClientHeaders.new()
+    received.checked(credential, credential.account(.Some(login.clone())), call)?.body
+}
+
+@derive(std.Json)
+priv struct CommentBody {
+    body: str
+}
+
+/// Comments on an issue or pull request, without a read of it.
+pub fn Client.issue_comment(client: Client, login: str, key: str, body: str) needs { Online } fails { Error } {
+    check_login(login)?
+    let item = ItemRef.parse(key)?
+    let text = core.text.trim(body)
+    check_body(text, true)?
+    let url = client_github.internal.rest_url(client.api_url, ["repos", item.repo.owner.clone(), item.repo.name.clone(), "issues", "${item.number}", "comments"], [])?
+    let call = client_github.internal.Call.write(.Post, url, std.json.encode(CommentBody { body: text }))
+    let _ = write_once(client_github.internal.credential(.Some(login.clone()))?, login, call)?
+}
+
+priv fn pull_url(client: Client, item: ItemRef, more: [str]) -> str fails { Error } {
+    let segments: Vec<str> = ["repos", item.repo.owner.clone(), item.repo.name.clone(), "pulls", "${item.number}"]
+    for segment in more { segments.push(segment.clone()) }
+    client_github.internal.rest_url(client.api_url, segments, [])?
+}
+
+/// Closes a pull request, without a read of it.
+pub fn Client.close_pull_request(client: Client, login: str, key: str) needs { Online } fails { Error } {
+    check_login(login)?
+    let item = ItemRef.parse(key)?
+    let call = client_github.internal.Call.write(.Patch, pull_url(client, item, [])?, r#"{"state":"closed"}"#)
+    let _ = write_once(client_github.internal.credential(.Some(login.clone()))?, login, call)?
+}
+
+@derive(std.Json)
+priv struct MergeBody {
+    sha: str
+    merge_method: str
+}
+
+@derive(Copy, std.Json)
+priv struct MergeResult {
+    merged: bool = false
+}
+
+/// Merges exactly the head that the viewer confirmed. It reads the pull request again with the same
+/// credential, and refuses when the head, the base branch or the method is no longer `target`.
+pub fn Client.merge_pull_request(client: Client, login: str, key: str, target: MergeTarget) needs { Online } fails { Error } {
+    let item = ItemRef.parse(key)?
+    let bound = client.bind_read(login)?
+    let fresh = bound.item(key)?
+    if !std.text.eq_ignore_ascii_case(fresh.item.key, key) || fresh.merge_target != .Some(target.clone()) {
+        fail client_github.internal.failed(409, "The confirmed merge target changed.")
+    }
+    let merge_method = match target.method {
+        .Merge => "merge",
+        .Squash => "squash",
+        .Rebase => "rebase",
+    }
+    let body = std.json.encode(MergeBody { sha: target.head_sha.clone(), merge_method })
+    let answer = write_once(bound.credential, bound.account, client_github.internal.Call.write(.Put, pull_url(client, item, ["merge"])?, body))?
+    let result = std.json.decode_bytes<MergeResult>(answer.view_of()) ?? MergeResult {}
+    if !result.merged { fail client_github.internal.failed(502, "GitHub did not confirm the merge.") }
+}

@@ -1,0 +1,54 @@
+namespace client_github
+
+priv layer Repositories: client_test_support.Answers {
+    fn reply(request: http.ClientRequest, _earlier: [http.ClientRequest]) -> http.StubReply {
+        let web = r#"{"full_name":"acme/web","description":null,"private":true}"#
+        if client_test_support.target(request).starts_with("/search/repositories") {
+            return client_test_support.json(200, "{\"total_count\":1,\"items\":[$web]}")
+        }
+        client_test_support.json(200, "[$web,{\"full_name\":\"acme/api\"}]")
+    }
+}
+
+test "repository search uses github search or the accounts own repositories" {
+    provide { http.Client.Stub(.empty()), client_test_support.Mock, Repositories, client_github.fixture.Signed(.Environment, "ann", "tok"), std.sys.Clock.Fixed } {
+        let found = test_client().repositories("ann", " web ui ")?
+        assert found[0].full_name == "acme/web"
+        assert found[0].private
+        let own = test_client().repositories("ann", "")?
+        assert own.len() == 2
+        assert !own[1].archived
+        let requests = client_test_support.requests()
+        assert client_test_support.line(requests[0]) == "GET /search/repositories?q=web+ui&per_page=30"
+        assert client_test_support.line(requests[1]).starts_with("GET /user/repos?sort=pushed&per_page=30&affiliation=")
+        assert (try test_client().repositories("ann", "a\u{7}")) is .Err(_)
+    }
+}
+
+/// Fails first, then names one more user each time.
+priv layer MoreUsers: client_test_support.Answers {
+    fn reply(_request: http.ClientRequest, earlier: [http.ClientRequest]) -> http.StubReply {
+        if earlier.is_empty() { return client_test_support.json(500, "{}") }
+        let users = std.text.join(["{\"login\":\"u$i\"}" for i in 0..earlier.len()], ",")
+        client_test_support.json(200, "{\"data\":{\"repository\":{\"assignableUsers\":{\"nodes\":[$users]}}}}")
+    }
+}
+
+test "the ttl cache keeps successes only" {
+    provide { http.Client.Stub(.empty()), client_test_support.Mock, MoreUsers, client_github.fixture.Signed(.Environment, "ann", "tok"), std.sys.Clock.Test, Cache.Memory } {
+        let client = test_client()
+        assert (try client.assignable("ann", "acme/web")) is .Err(_)
+        assert client.assignable("ann", "acme/web")?.users.len() == 1
+        assert client.assignable("ANN", "Acme/Web")?.users.len() == 1
+        assert client_test_support.requests().len() == 2
+        std.sys.Clock.Test.advance(std.time.seconds(10 * 60))
+        assert client.assignable("ann", "acme/web")?.users.len() == 2
+    }
+}
+
+test "assignable users come from the repository query" {
+    let answer = r#"{"data":{"repository":{"assignableUsers":{"nodes":[{"login":"ann","name":"Ann"},null,{"login":"bob"}]}}}}"#
+    provide { http.Client.Stub(.empty()), client_test_support.Mock, Says(200, answer), client_github.fixture.Signed(.Environment, "ann", "fixture"), std.sys.Clock.Fixed, Cache.Memory } {
+        assert test_client().assignable("ann", "acme/web")?.users == [User { login: "ann", name: .Some("Ann") }, User { login: "bob" }]
+    }
+}

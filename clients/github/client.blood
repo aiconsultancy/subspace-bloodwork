@@ -1,0 +1,77 @@
+namespace client_github
+
+pub const API_URL: str = "https://api.github.com"
+
+/// What a request to GitHub needs.
+pub bundle Online = { client_github.internal.Online }
+
+/// Where to send requests, and which account does Copilot work. It holds no credential and no
+/// answer, so it can be cloned for each task. [[Cache]] keeps answers.
+pub struct Client {
+    priv api_url: str = API_URL
+    priv work_account: Option<str> = .None
+}
+
+pub fn Client.new() -> Client { Client {} }
+
+/// Sends every request to `api_url`, such as `https://github.example.com/api/v3`.
+///
+/// This address receives the credential. Never take it from input that a person did not choose.
+pub fn Client.with_api_url(move client: Client, api_url: str) -> Client {
+    let end = api_url.len()
+    while end > 0 && api_url.byte(end - 1) == '/' { end -= 1 }
+    Client { api_url: api_url[0..end].clone(), ..client }
+}
+
+/// Prefers this gh account for Copilot work, before an enterprise (EMU) account.
+pub fn Client.with_work_account(move client: Client, login: Option<str>) -> Client {
+    Client { work_account: login.clone(), ..client }
+}
+
+pub fn Client.api_url(client: Client) -> view str { client.api_url }
+
+@derive(std.Json)
+priv struct Viewer {
+    login: str
+}
+
+@derive(std.Json)
+priv struct ViewerData {
+    viewer: Viewer
+}
+
+/// The variables of a document that has none.
+@derive(Copy, std.Json)
+priv struct NoVars {}
+
+/// The login of the token for `login`, or of the default token.
+pub fn Client.viewer_login(client: Client, login: Option<str>) -> str needs { Online } fails { Error } {
+    let call = client_github.internal.Call.graphql(client.api_url, client_github.internal.VIEWER_QUERY, NoVars {})
+    client_github.internal.graphql<ViewerData>(login, call, false)?.viewer.login
+}
+
+/// The accounts to offer: those of the app and of gh; but when the token comes from the environment
+/// or the config file, the one account that the token belongs to.
+pub fn Client.accounts(client: Client) -> Accounts needs { Online } fails { Error } {
+    let known = try Credentials.accounts()
+    let login: Option<str> = match known {
+        .Ok(accounts) => if accounts.active.is_some() { accounts.active.clone() } else { accounts.logins.get_cloned(0) },
+        .Err(_) => .None,
+    }
+    let credential = client_github.internal.credential(login)?
+    if known is .Ok(accounts) && credential.source is .GhCli(_) | .SignedIn(_) { return accounts.clone() }
+    let owner = client.viewer_login(.None)?
+    Accounts { logins: [owner.clone()], active: .Some(owner) }
+}
+
+/// The login that owns `credential`, from GitHub. Nothing is retried or cached, and no other
+/// credential is used, so the answer is about exactly this token.
+pub fn Client.credential_login(client: Client, credential: Credential) -> str
+    needs { http.Client, std.sys.Clock }
+    fails { Error } {
+    let call = client_github.internal.Call { max_bytes: 64 * 1024, ..client_github.internal.Call.get("${client.api_url}/user") }
+    let answer = client_github.internal.send(credential, .None, call)?
+    let user = std.json.decode_bytes<Viewer>(answer.body.view_of()) ?? fail client_github.internal.unexpected("user")
+    check_login(user.login)?
+    user.login
+}
