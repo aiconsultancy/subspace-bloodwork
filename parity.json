@@ -182,8 +182,8 @@
       "rust_lines": 1247,
       "rust_tests": 20,
       "ported_tests": 18,
-      "status": "ported",
-      "note": "flint-chart is a native compiler in place of QuickJS. services/charts/README.md gives the reason for the two dropped tests."
+      "status": "partial",
+      "note": "All Rust tests are ported or dropped with a reason, but the Flint compiler lacks eleven chart types that the Rust app draws. See services/charts/README.md."
     },
     {
       "name": "subspace-contracts",
@@ -323,7 +323,7 @@
       "rust_tests": 0,
       "ported_tests": 0,
       "status": "todo",
-      "note": "A JavaScript bundle, part of subspace-charts, so it has no Rust lines. A native compiler in services/charts is to replace it and is not merged."
+      "note": "A JavaScript bundle, part of subspace-charts, so it has no Rust lines. charts.flint covers the eight chart types of the guide. Eleven other types that the bundle also draws in the Rust app are not ported, such as Histogram and Slope Chart."
     }
   ]
 }
