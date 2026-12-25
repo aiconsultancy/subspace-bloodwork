@@ -1,0 +1,58 @@
+namespace agent
+
+test "a command to a stopped runtime repeats the failure that stopped it" {
+    let (handle, link) = connect(.Acp)
+    link.with_events { queue => queue.fail_with("The agent rejected ghp_example.") }
+    link.close()
+    assert handle.is_stopped()
+    let error = (try handle.send(.Refresh)).err()
+    assert error is .Some(e) && "$e" == "ACP agent is not running. The agent rejected [redacted]."
+    let clean = SendError.Stopped { engine: "ACP agent", failure: .None }
+    // A runtime that shut down cleanly says how to start it again.
+    assert "$clean".contains("Click Reconnect")
+    handle.close()
+}
+
+test "commands reach the engine in order and a full queue refuses the next" {
+    let (handle, link) = connect(.Acp)
+    defer handle.close()
+    defer link.close()
+    handle.send(.Activate { chat: tab(4) })?
+    handle.send(.ListSessions)?
+    assert link.next_command() == .Some(Command.Activate { chat: tab(4) })
+    assert link.next_command() == .Some(Command.ListSessions)
+    for _ in 0..COMMAND_LIMIT { handle.send(.Refresh)? }
+    assert (try handle.send(.Refresh)) is .Err(.QueueFull { .. })
+}
+
+test "the engine sees the end of its commands when the last handle closes" {
+    let (handle, link) = connect(.Acp)
+    let second = handle.share()
+    assert second.is_same_runtime(handle)
+    handle.close()
+    assert link.commands.try_recv() is .Err(.Empty)
+    second.close()
+    assert link.commands.try_recv() is .Err(.Closed)
+    link.close()
+}
+
+test "a runtime does not wait for a panel that is gone" {
+    let (handle, link) = connect(.Acp)
+    handle.close()
+    for _ in 0..EVENT_LIMIT + 10 {
+        link.with_events { queue => queue.push(Event.in_chat(tab(1), .TurnDone)) }
+    }
+    // Nothing waited, and nothing was kept for a panel that cannot take it.
+    assert link.with_events { queue => queue.take().is_empty() }
+    link.close()
+}
+
+test "events reach the panel once" {
+    let (handle, link) = connect(.Acp)
+    link.with_events { queue => queue.push(Event.in_chat(tab(1), .TurnDone)) }
+    assert handle.take_events() == [Event.in_chat(tab(1), .TurnDone)]
+    assert handle.take_events().is_empty()
+    assert handle.engine() is .Acp
+    link.close()
+    handle.close()
+}
