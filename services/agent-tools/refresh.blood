@@ -1,0 +1,102 @@
+/// Refresh coordination for any board (REQ-17/REQ-18). Concurrent refreshes of one target share one
+/// fetch. A repeated refresh within the cooldown is refused and reported, never silently served from a
+/// cache. `refreshedAt` only ever rises for a target. A board picks its own target keys, such as
+/// `item:42` or `scope`.
+namespace agent_tools.refresh
+
+/// The least time between two performed refreshes of one target.
+priv const COOLDOWN_SECONDS: i64 = 5
+
+priv enum Outcome {
+    Refreshed { value: std.json.Value }
+    Limited { retry_after: i64 }
+}
+
+/// One board's refresh coordinator. Each target is on its own. Its fields make it linear: give it back
+/// with [[Refresher.close]]. Tasks may share it.
+// greybeard: the time of each target's last refresh is kept until `close`, as in Rust.
+pub struct Refresher {
+    priv flights: std.sync.SingleFlight<str, Outcome, agent_tools.Error>
+    priv last: std.sync.Mutex<std.BTreeMap<str, i64>>
+}
+
+pub fn Refresher.new() -> Refresher {
+    Refresher {
+        flights: std.sync.SingleFlight.new<str, Outcome, agent_tools.Error>(),
+        last: std.sync.Mutex.new(std.BTreeMap.new<str, i64>()),
+    }
+}
+
+pub fn Refresher.close(move r: Refresher) {
+    let Refresher { flights, last } = move r
+    std.sync.SingleFlight.release(move flights)
+    let _ = std.sync.Mutex.into_inner(move last)
+}
+
+/// Runs `fetch` for `key`, or joins the fetch that runs now, or reports the cooldown. `fetch` answers
+/// with a JSON object. `now` is the Unix time of the request in seconds.
+pub fn Refresher.run(
+    r: Refresher,
+    key: str,
+    now: i64,
+    fetch: () -> Result<std.json.Value, agent_tools.Error> from { fetch },
+) -> std.json.Value fails { agent_tools.Error } {
+    let led = false
+    let result = r.flights.run_cloned(key.clone()) {
+        led = true
+        let previous = r.last.with { mut last => last.get_cloned(key.clone()) }
+        if cooldown_remaining(previous, now, COOLDOWN_SECONDS) is .Some(retry_after) {
+            .Ok(Outcome.Limited { retry_after })
+        } else {
+            let at = monotonic(previous, now)
+            let fetched = fetch()
+            r.last.with { mut last => last.insert(key.clone(), at) }
+            match fetched {
+                .Ok(value) => .Ok(Outcome.Refreshed { value: with_member(value, "refreshedAt", std.json.Value.from_i64(at)) }),
+                .Err(error) => .Err(error),
+            }
+        }
+    } catch {
+        std.tasks.Cancelled {} => fail agent_tools.Error.RefreshCancelled,
+    }
+    match result {
+        .Ok(.Refreshed { value }) => {
+            let marked = with_member(value, "coalesced", .Bool { value: !led })
+            with_member(marked, "rateLimited", .Bool { value: false })
+        },
+        .Ok(.Limited { retry_after }) => agent_tools.schema.object_of([
+            ("refreshed", .Bool { value: false }),
+            ("rateLimited", .Bool { value: true }),
+            ("retryAfterSeconds", std.json.Value.from_i64(retry_after)),
+            ("coalesced", .Bool { value: false }),
+        ]),
+        .Err(error) => fail error,
+    }
+}
+
+/// `value` with the member `key`, which replaces one of that name. Other values stay as they are.
+priv fn with_member(value: std.json.Value, key: str, member: std.json.Value) -> std.json.Value {
+    let .Object { keys, values } = value else { return value.clone() }
+    let out = std.json.object()
+    for i in 0..keys.len() {
+        if keys.get(i) != key { out.push(keys.get(i), values.get(i)) }
+    }
+    out.push(key, member)
+    out.finish()
+}
+
+/// `.None` once `now` is at least `cooldown` seconds past `last`; otherwise the whole seconds that
+/// remain, always at least one.
+pub fn cooldown_remaining(last: Option<i64>, now: i64, cooldown: i64) -> Option<i64> {
+    let .Some(refreshed) = last else { return .None }
+    let elapsed = now.saturating_sub(refreshed)
+    if elapsed < cooldown { .Some(std.num.max(cooldown.saturating_sub(elapsed), 1)) } else { .None }
+}
+
+/// Strictly greater than `previous` when there is one, even if the clock stood still or went back.
+pub fn monotonic(previous: Option<i64>, now: i64) -> i64 {
+    match previous {
+        .Some(last) => if now <= last { last + 1 } else { now },
+        .None => now,
+    }
+}

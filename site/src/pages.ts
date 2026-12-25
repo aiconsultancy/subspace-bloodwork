@@ -5,7 +5,9 @@ import {
   areas, layers, portingOrder, repositoryUrl, rustCommit, rustUrl, shortName, statusClass, statusLabel, types,
   type Ability, type Crate, type Entry, type Example, type Layer,
 } from "./data.ts";
-import { html, number, raw, slug, type Raw, type Value } from "./html.ts";
+import { evaluationParts } from "./evaluation-view.ts";
+import type { Evaluation, History } from "./evaluation.ts";
+import { day, html, number, raw, slug, type Raw, type Value } from "./html.ts";
 import { markdown } from "./markdown.ts";
 
 export interface Site {
@@ -14,6 +16,7 @@ export interface Site {
   entries: Entry[];
   examples: Example[];
   abilities: Ability[];
+  evaluation?: { evaluation: Evaluation; history: History };
   commit: string;
   builtAt: Date;
   themeScript: string;
@@ -21,6 +24,7 @@ export interface Site {
 
 const pages = [
   { path: "", nav: "Status", file: "status.md", description: "Progress of the Subspace Framework port from Rust to Blood, by layer and crate." },
+  { path: "evaluation/", nav: "Evaluation", file: "evaluation.md", description: "Findings for and against Blood and Suco, with evidence for each." },
   { path: "changelog/", nav: "Changelog", file: "changelog.md", description: "Each change merged into Subspace Bloodwork, with its layer, type and proof." },
   { path: "design/", nav: "Design", file: "design.md", description: "Layers, porting order, and differences between the Rust and Blood code." },
   { path: "process/", nav: "Process", file: "process.md", description: "How agents write the port, how they use Suco, and where the numbers on this site come from." },
@@ -29,8 +33,6 @@ const pages = [
 const plural = (n: number, one: string, many = `${one}s`) => `${number(n)} ${n === 1 ? one : many}`;
 const sum = (crates: Crate[], key: "tests" | "ported" | "lines") => crates.reduce((n, c) => n + (c[key] ?? 0), 0);
 const portedTests = (c: Crate) => (c.ported === undefined ? "?" : number(c.ported));
-const day = (date: string | Date) =>
-  new Date(date).toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric", timeZone: "UTC" });
 const byLayer = (crates: Crate[]) =>
   (Object.keys(layers) as Layer[]).map((layer) => ({ layer, crates: crates.filter((c) => c.layer === layer) })).filter((g) => g.crates.length);
 
@@ -279,6 +281,7 @@ export async function renderPages(site: Site): Promise<Map<string, string>> {
       order: () => order(site),
       examples: () => examples(site),
       abilities: () => abilities(site),
+      ...evaluationParts({ history: new Map(), ...site.evaluation, abilities: site.abilities, commit: site.commit }),
     };
     const source = await Bun.file(join(import.meta.dir, "../content", page.file)).text();
     out.set(`${page.path}index.html`, shell(page, content(source, parts), site).text);

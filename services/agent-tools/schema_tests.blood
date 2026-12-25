@@ -1,0 +1,31 @@
+namespace agent_tools
+
+test "schemas are flat objects that list every action and merge field types" {
+    let schema_of_reads = schema.flat([
+        schema.Action {
+            name: "item",
+            purpose: "One item.",
+            fields: [schema.required("id", schema.id()), schema.optional("page", schema.id())],
+        },
+        schema.Action { name: "risk", purpose: "One risk.", fields: [schema.required("id", schema.text())] },
+        schema.Action { name: "scope", purpose: "Boundaries." },
+    ]).input_schema()
+    assert at(schema_of_reads, "oneOf") == "absent"
+    assert at(schema_of_reads, "additionalProperties") == "false"
+    assert at(schema_of_reads, "properties/action/enum") == r#"["item","risk","scope"]"#
+    assert at(schema_of_reads, "properties/id/anyOf/0/type") == r#""integer""#
+    assert at(schema_of_reads, "properties/id/anyOf/1/type") == r#""string""#
+    assert at(schema_of_reads, "properties/id/anyOf/2") == "absent"
+    let guide = at(schema_of_reads, "properties/action/description")
+    assert guide.contains("item (id; optional page): One item.")
+    assert guide.contains("scope: Boundaries.")
+    let write = schema.batch([
+        schema.Action { name: "note", purpose: "A note.", fields: [schema.required("body", schema.text())] },
+    ]).input_schema()
+    assert at(write, "properties/operations/maxItems") == "20"
+    assert at(write, "required") == r#"["operations"]"#
+    assert at(write, "properties/operations/minItems") == "1"
+    let single = schema.single([schema.required("query", schema.text())]).input_schema()
+    assert single.encode() ==
+        r#"{"type":"object","additionalProperties":false,"required":["query"],"properties":{"query":{"type":"string"}}}"#
+}

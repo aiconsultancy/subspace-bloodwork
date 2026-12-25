@@ -1,0 +1,79 @@
+namespace agent_tools
+
+/// Answers a search with an empty list and keeps the query.
+priv layer FixtureSearch: web.SearchProvider needs { fixture.Recorder } {
+    fn id() -> str { "fixture" }
+    fn search(query: str) -> std.json.Value fails { web.SearchError } {
+        fixture.Recorder.asked(query)
+        try { json(r#"{"source":"web-search","untrusted":true,"items":[]}"#)? } catch {
+            std.json.Bad { .. } => fail web.SearchError { message: "fixture" },
+        }
+    }
+}
+
+priv layer OneBoard: Tools needs { Tools } {
+    fn specs() -> Vec<ToolSpec> { listed(Tools.specs(), [fixture.read_tool("one", "one_read")]) }
+    ..
+}
+
+/// Reads `silent` without asking and answers every URL with its text.
+priv layer FixtureReader(silent: str): WebReader needs { fixture.Recorder } {
+    fn allows_silently(url: str) -> bool { url == silent }
+    fn read(url: str) -> web.ReadResult fails { web.Error } {
+        fixture.Recorder.reported(1, 1)
+        web.ReadResult {
+            source: "web", untrusted: true, url: url.clone(), final_url: url.clone(),
+            fetched_at: "2026-01-01T00:00:00Z", content_type: "text/plain", text: "page", truncated: false,
+        }
+    }
+}
+
+test "search is absent without configuration or provider" {
+    provide { Approval.Unattended, WebReader.Denied, fixture.Recorder.Memory, FixtureSearch } {
+        provide { Tools.None, OneBoard, Tools.Web } {
+            assert Catalog.current()?.names() == ["one_read", "web_read"]
+        }
+        provide { Tools.None, OneBoard, Tools.Web, Tools.WebSearch(.None) } {
+            assert Catalog.current()?.names() == ["one_read", "web_read"]
+        }
+        provide { Tools.None, OneBoard, Tools.Web, Tools.WebSearch(.Some("other")) } {
+            assert Catalog.current()?.names() == ["one_read", "web_read"]
+            assert (try Tools.call(WEB_SEARCH_TOOL, Invocation.new(.External, json(r#"{"query":"x"}"#)?))) is .Err(Error.UnknownTool { .. })
+        }
+    }
+}
+
+test "fixture search receives only the query" {
+    let config = core.config.WebConfig.new()
+    config.search = core.config.WebSearchConfig {
+        provider: .Some("fixture"),
+        endpoint: .Some("https://search.example/secret-canary"),
+    }
+    provide { fixture.Recorder.Memory, FixtureSearch } {
+        provide { Tools.None, Tools.WebSearch(config.search.provider) } {
+            let result = run_tool(WEB_SEARCH_TOOL, json(r#"{"query":"one phrase"}"#)?)?
+            assert at(result, "untrusted") == "true"
+            assert fixture.Recorder.summaries() == ["one phrase"]
+            assert !result.encode().contains("secret-canary")
+        }
+    }
+}
+
+test "a page is read only after approval unless its host is silent" {
+    let url = json(r#"{"url":"https://example.com/a"}"#)?
+    let silent = json(r#"{"url":"https://example.com/silent"}"#)?
+    provide { fixture.Recorder.Memory, FixtureReader("https://example.com/silent"), fixture.RecordingApproval(false) } {
+        provide { Tools.None, OneBoard, Tools.Web } {
+            assert refusal(WEB_READ_TOOL, url) == "web_read was not approved"
+            assert fixture.Recorder.summaries() == ["Fetch https://example.com/a"]
+            assert fixture.Recorder.reports().is_empty()
+            assert at(run_tool(WEB_READ_TOOL, silent)?, "text") == r#""page""#
+            assert fixture.Recorder.summaries().len() == 1
+        }
+    }
+    provide { fixture.Recorder.Memory, FixtureReader(""), fixture.RecordingApproval(true) } {
+        provide { Tools.None, OneBoard, Tools.Web } {
+            assert at(run_tool(WEB_READ_TOOL, url)?, "untrusted") == "true"
+        }
+    }
+}

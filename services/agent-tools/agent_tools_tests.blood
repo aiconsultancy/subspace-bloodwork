@@ -1,0 +1,105 @@
+namespace agent_tools
+
+priv fn first() -> Vec<ToolSpec> { [fixture.read_tool("one", "one_read"), fixture.read_tool("one", "one_write")] }
+
+priv fn second() -> Vec<ToolSpec> { [fixture.read_tool("two", "two_read")] }
+
+priv layer First: Tools needs { Tools } {
+    fn specs() -> Vec<ToolSpec> { listed(Tools.specs(), first()) }
+    fn call(name: str, invocation: Invocation) -> std.json.Value fails { Error } {
+        if name.starts_with("one_") { .Str { value: name.clone() } } else { Tools.call(name, invocation)? }
+    }
+}
+
+priv layer Second: Tools needs { Tools } {
+    fn specs() -> Vec<ToolSpec> { listed(Tools.specs(), second()) }
+    fn call(name: str, invocation: Invocation) -> std.json.Value fails { Error } {
+        if name == "two_read" { .Str { value: name.clone() } } else { Tools.call(name, invocation)? }
+    }
+}
+
+test "the catalog keeps provider order and refuses duplicate names" {
+    provide { Approval.Unattended, WebReader.Denied } {
+        provide { Tools.None, First, Second, Tools.Web } {
+            let tools = Catalog.current()?
+            assert tools.names() == ["one_read", "one_write", "two_read", "web_read"]
+            assert tools.get("two_read") is .Some(_)
+            assert tools.get("missing") is .None
+        }
+    }
+    let twice = first()
+    twice.append_move(first())
+    let error = (try Catalog.new(twice)).err()
+    assert error is .Some(e) && "$e".contains("one_read")
+    assert Catalog.empty().is_empty()
+}
+
+test "the help tool follows the board tools when a board documents itself" {
+    let docs: Vec<BoardDoc> = [BoardDoc { id: "one", title: "One", markdown: "# One" }]
+    provide { Approval.Unattended, WebReader.Denied, CallMonitor.None } {
+        provide { Tools.None, First, Tools.Help(docs), Tools.Web } {
+            assert Catalog.current()?.names() == ["one_read", "one_write", "board_help", "web_read"]
+        }
+        provide { Tools.None, First, Tools.Help([]), Tools.Web } {
+            assert Catalog.current()?.get(HELP_TOOL) is .None
+        }
+    }
+}
+
+test "configured boundaries are case insensitive but not prefixes" {
+    let config = core.config.Config.new()
+    config.repos = ["work/repo"]
+    assert (try configured_repo(config, "WORK/REPO")) is .Ok(_)
+    let refused: Vec<str> = ["work/repo-extra", "other/repo", "work"]
+    for repo in refused { assert (try configured_repo(config, repo)) is .Err(_) }
+}
+
+test "values round trip and decoding errors are visible" {
+    let fields: Vec<str> = ["field"]
+    assert encoded(fields)?.encode() == r#"["field"]"#
+    assert decoded<Vec<u32>>(json("[1,2]")?)? == [1, 2]
+    assert (try decoded<Vec<u32>>(json(r#""text""#)?)) is .Err(_)
+}
+
+test "a write tool cannot disable approval" {
+    let invalid = ToolSpec { name: "invalid_write", access: .Write, ..fixture.read_tool("one", "invalid") }
+    let error = (try Catalog.new([invalid])).err()
+    assert error is .Some(e) && "$e".contains("per-call approval")
+}
+
+test "a name that the catalog does not list is refused although a layer has the tool" {
+    provide { Tools.None, First } {
+        let tools = Catalog.new([fixture.read_tool("one", "one_read")])?
+        assert tools.call("one_read", Invocation.new(.External, .Null))?.encode() == r#""one_read""#
+        assert (try tools.call("one_write", Invocation.new(.External, .Null))) is .Err(Error.UnknownTool { .. })
+        assert Tools.call("one_write", Invocation.new(.External, .Null))?.encode() == r#""one_write""#
+    }
+}
+
+test "a board that is not selected has no listed and no callable tool" {
+    provide { Approval.Unattended, WebReader.Denied } {
+        provide { Tools.None, First, Second, Tools.Only(["two"]), Tools.Web } {
+            assert Catalog.current()?.names() == ["two_read", "web_read"]
+            assert (try Tools.call("one_read", Invocation.new(.External, .Null))) is .Err(Error.UnknownTool { .. })
+            assert Tools.call("two_read", Invocation.new(.External, .Null))?.encode() == r#""two_read""#
+        }
+        provide { Tools.None, First, Tools.Only([]), Tools.Web } {
+            assert Catalog.current()?.is_empty()
+        }
+    }
+}
+
+test "unattended approval is for external clients and never for the app" {
+    provide { Approval.Unattended } {
+        assert Approval.approve(.External, "write")?
+        assert !Approval.approve(.Chat { chat: 1 }, "write")?
+        assert !Approval.approve_in_app(.External, "write")?
+        assert !Approval.approve_in_app(.Chat { chat: 1 }, "write")?
+    }
+}
+
+test "each call has its own id" {
+    let first = Invocation.new(.External, .Null)
+    let second = Invocation.new(.External, .Null)
+    assert first.id != second.id
+}

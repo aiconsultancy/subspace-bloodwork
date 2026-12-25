@@ -1,0 +1,11 @@
+/// Local chat with an Agent Client Protocol agent. No user interface.
+Package {
+    name: "agent"
+    // The ceiling for `agent-tools`, whose web reader needs them.
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "agent-model" }
+        Dep { name: "agent-tools", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "core" }
+    ]
+}

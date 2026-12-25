@@ -1,8 +1,10 @@
 # Porting the Subspace Framework from Rust to Blood
 
+This port has two purposes: a real-world test of [Suco](https://github.com/aiconsultancy/suco) and an experiment to see whether [Blood](https://github.com/anomalyco/blood) is something to build with for real later. The [evaluation](evaluation/) shows the findings so far.
+
 {{summary}}
 
-The [Subspace Framework](https://github.com/aiconsultancy/subspace/tree/main/subspace-framework) is a set of Rust crates for desktop dashboard apps. This project rewrites the crates in [Blood](https://github.com/anomalyco/blood), a systems language in early pre-alpha. It is an experiment. Do not build a product on it.
+The [Subspace Framework](https://github.com/aiconsultancy/subspace/tree/main/subspace-framework) is a set of Rust crates for desktop dashboard apps. This project rewrites the crates in Blood, a systems language in early pre-alpha. It is an experiment. Do not build a product on it.
 
 {{rack}}
 

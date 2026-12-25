@@ -1,0 +1,42 @@
+/// Which saved engine this build can start.
+namespace agent
+
+/// Why chat does not start. The saved choice stays as it is.
+@derive(Copy, Eq)
+pub enum EngineRefusal {
+    Off
+    /// Another build may have this engine.
+    NotIncluded { engine: core.config.ChatEngine }
+    /// ACP chat is turned off as a feature.
+    AcpDisabled { stage: core.features.FeatureStage }
+}
+
+impl std.Show for EngineRefusal {
+    fn show(e: Self, mut out: str) { out.push(e.message()) }
+}
+
+pub fn EngineRefusal.message(refusal: EngineRefusal) -> str {
+    match refusal {
+        .Off => "Chat is off. Choose an engine in Settings > Chat.",
+        .NotIncluded { engine } => {
+            let name = engine.label()
+            "$name chat is not part of this build of Subspace. Your $name choice is kept for a build that includes it. To chat here, choose another engine in Settings > Chat."
+        },
+        .AcpDisabled { stage } => match stage {
+            .Experimental => "ACP agent chat is experimental and disabled. Enable ACP agent chat in Settings > Experiments or choose another engine.",
+            .Stable => "ACP agent chat is disabled. Enable it in Settings > General or choose another engine.",
+            .Removed => "ACP agent chat is unavailable. Choose another engine in Settings > Chat.",
+        },
+    }
+}
+
+/// Fails unless the engine that `config` names can start. It reads nothing and starts nothing.
+pub fn check_engine(config: core.config.Config) fails { EngineRefusal } {
+    match config.chat.engine {
+        .Off => fail .Off,
+        .Copilot | .Pi => fail .NotIncluded { engine: config.chat.engine },
+        .Acp => {
+            if !config.feature_enabled(core.features.ACP_CHAT) { fail .AcpDisabled { stage: core.features.ACP_CHAT.stage } }
+        },
+    }
+}

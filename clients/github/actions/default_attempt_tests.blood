@@ -1,0 +1,41 @@
+/// The default attempt read of the service, for a layer that only reads a run's latest jobs.
+namespace client_github.actions
+
+priv fn unused() -> core.http.Error { .Network("not used by this test") }
+
+/// Reads run 20's latest jobs and nothing else.
+priv layer LatestOnly: Actions {
+    fn workflows(_login: str, _repo: str) -> Page<Workflow> fails { core.http.Error } { fail unused() }
+    fn runs(_login: str, _repo: str, _filters: RunFilters) -> Page<WorkflowRun> fails { core.http.Error } { fail unused() }
+    fn run(_login: str, _repo: str, _run_id: u64) -> WorkflowRun fails { core.http.Error } { fail unused() }
+
+    fn jobs(_login: str, _repo: str, run_id: u64) -> Page<Job> fails { core.http.Error } {
+        Page { items: [Job { id: 32, run_id, name: "Build" }], truncated: false }
+    }
+
+    fn job_log(_login: str, _repo: str, _job_id: u64) -> JobLog fails { core.http.Error } { fail unused() }
+    fn workflow_definition(_login: str, _repo: str, _sha: str, _path: str) -> Definition<WorkflowDefinition>
+        fails { core.http.Error } { fail unused() }
+    fn pending_deployments(_login: str, _repo: str, _run_id: u64) -> Vec<PendingDeployment>
+        fails { core.http.Error } { fail unused() }
+    fn environments(_login: str, _repo: str) -> Page<Environment> fails { core.http.Error } { fail unused() }
+    fn deployments(_login: str, _repo: str, _environment: Option<str>) -> Page<Deployment>
+        fails { core.http.Error } { fail unused() }
+    fn releases(_login: str, _repo: str) -> Page<Release> fails { core.http.Error } { fail unused() }
+    fn tags(_login: str, _repo: str) -> Page<TagRef> fails { core.http.Error } { fail unused() }
+    fn dispatch_workflow(_login: str, _request: DispatchRequest) fails { core.http.Error } { fail unused() }
+    fn rerun_workflow(_login: str, _repo: str, _run_id: u64) fails { core.http.Error } { fail unused() }
+    fn rerun_failed_jobs(_login: str, _repo: str, _run_id: u64) fails { core.http.Error } { fail unused() }
+    fn cancel_workflow(_login: str, _repo: str, _run_id: u64) fails { core.http.Error } { fail unused() }
+    fn review_pending_deployments(_login: str, _request: ReviewPendingRequest) fails { core.http.Error } { fail unused() }
+}
+
+test "the default attempt read gives the latest jobs only for attempt zero" {
+    provide { LatestOnly } {
+        let latest = Actions.attempt_jobs("ann", "o/r", 20, 0)?
+        assert latest.items[0].id == 32
+        let refused = try Actions.attempt_jobs("ann", "o/r", 20, 1)
+        // Attempt 1 is not answered with the latest attempt's jobs.
+        std.test.assert_eq("status: ${message_of(refused)}", status_of(refused), 501)
+    }
+}

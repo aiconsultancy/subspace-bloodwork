@@ -4,7 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
-    paths: [site/**, parity.json, .github/workflows/pages.yml]
+    paths: [site/**, parity.json, docs/evaluation/**, .github/workflows/pages.yml]
   workflow_dispatch:
 
 permissions: {}

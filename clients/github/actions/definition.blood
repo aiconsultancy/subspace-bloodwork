@@ -1,0 +1,219 @@
+namespace client_github.actions
+
+/// The largest workflow file.
+pub const MAX_WORKFLOW_BYTES: u64 = 1024 * 1024
+
+priv const TOO_LARGE: str = "workflow file exceeds the 1 MB limit"
+
+/// Reads the dispatch inputs and the jobs of a workflow file. A file that it cannot read gives
+/// [[Definition.Unreadable]] with the reason.
+pub fn parse_workflow_definition(text: str) -> Definition<WorkflowDefinition> {
+    if text.len() > MAX_WORKFLOW_BYTES { return .Unreadable(TOO_LARGE) }
+    let parsed = try read_definition(text)
+    match parsed {
+        .Ok(definition) => .Readable(definition.clone()),
+        .Err(reason) => .Unreadable(reason.text.clone()),
+    }
+}
+
+priv fn read_definition(text: str) -> WorkflowDefinition fails { Reason } {
+    let root = read_tree(text) catch { error => fail bad("invalid workflow YAML: ${error.text}") }
+    let dispatch = match root.value {
+        .Map(entries) => parse_dispatch(entries)?,
+        .Null | .Bool(_) | .Number(_) | .Str(_) | .Seq(_) => fail bad("workflow YAML root is not a mapping"),
+    }
+    let jobs = match root.value {
+        .Map(entries) => parse_jobs(entries)?,
+        .Null | .Bool(_) | .Number(_) | .Str(_) | .Seq(_) => fail bad("workflow YAML root is not a mapping"),
+    }
+    WorkflowDefinition { dispatch, jobs }
+}
+
+/// The value of the string key `key`, which has no tag.
+priv fn find(entries: [(Node, Node)], key: str) -> Option<u64> {
+    for i in 0..entries.len() {
+        if !entries[i].0.tagged && entries[i].0.value is .Str(name) && name == key { return .Some(i) }
+    }
+    .None
+}
+
+priv fn scalar_is(node: Node, expected: str) -> bool {
+    match node.value {
+        .Str(text) => text == expected,
+        .Seq(items) => items.any({ item => text_of(item) == .Some(expected.clone()) }),
+        .Null | .Bool(_) | .Number(_) | .Map(_) => false,
+    }
+}
+
+priv fn parse_dispatch(root: [(Node, Node)]) -> Option<DispatchDefinition> fails { Reason } {
+    let at = find(root, "on") ?? return .None
+    if scalar_is(root[at].1, "workflow_dispatch") { return .Some(DispatchDefinition {}) }
+    match root[at].1.value {
+        .Map(on) => {
+            let found = find(on, "workflow_dispatch") ?? return .None
+            match on[found].1.value {
+                .Null => .Some(DispatchDefinition {}),
+                .Map(map) => {
+                    let inputs: Vec<DispatchInput> = []
+                    if find(map, "inputs") is .Some(i) { inputs = parse_inputs(map[i].1)? }
+                    .Some(DispatchDefinition { inputs })
+                },
+                .Bool(_) | .Number(_) | .Str(_) | .Seq(_) => fail bad("workflow_dispatch is not a mapping"),
+            }
+        },
+        .Null | .Bool(_) | .Number(_) | .Str(_) | .Seq(_) => .None,
+    }
+}
+
+priv fn parse_inputs(value: Node) -> Vec<DispatchInput> fails { Reason } {
+    match value.value {
+        .Map(entries) => {
+            let inputs: Vec<DispatchInput> = []
+            for i in 0..entries.len() {
+                let name = text_of(entries[i].0) ?? fail bad("dispatch input name is not a string")
+                inputs.push(parse_input(name, entries[i].1)?)
+            }
+            inputs
+        },
+        .Null | .Bool(_) | .Number(_) | .Str(_) | .Seq(_) => fail bad("workflow_dispatch.inputs is not a mapping"),
+    }
+}
+
+priv fn parse_input(name: str, definition: Node) -> DispatchInput fails { Reason } {
+    match definition.value {
+        .Map(fields) => {
+            let kind = input_type(fields, name)?
+            let required = false
+            if find(fields, "required") is .Some(i) {
+                match fields[i].1.value {
+                    .Bool(value) => { required = value },
+                    .Null | .Number(_) | .Str(_) | .Seq(_) | .Map(_) => fail bad("required is not a boolean"),
+                }
+            }
+            let default: Option<str> = .None
+            if find(fields, "default") is .Some(i) { default = .Some(scalar_string(fields[i].1)?) }
+            let description: Option<str> = .None
+            if find(fields, "description") is .Some(i) { description = .Some(scalar_string(fields[i].1)?) }
+            let options = parse_options(fields, name)?
+            if kind == .Choice && options.is_empty() { fail bad("choice input $name has no options") }
+            DispatchInput { name: name.clone(), kind, required, default, options, description }
+        },
+        .Null | .Bool(_) | .Number(_) | .Str(_) | .Seq(_) => fail bad("dispatch input $name is not a mapping"),
+    }
+}
+
+priv fn input_type(fields: [(Node, Node)], name: str) -> DispatchInputType fails { Reason } {
+    let at = find(fields, "type") ?? return .String
+    let kind = text_of(fields[at].1) ?? fail bad("input type is not a string")
+    match kind {
+        "string" => .String,
+        "boolean" => .Boolean,
+        "choice" => .Choice,
+        "environment" => .Environment,
+        other => fail bad("dispatch input $name has unsupported type $other"),
+    }
+}
+
+priv fn parse_options(fields: [(Node, Node)], name: str) -> Vec<str> fails { Reason } {
+    let at = find(fields, "options") ?? return []
+    match fields[at].1.value {
+        .Seq(items) => {
+            let options: Vec<str> = []
+            for i in 0..items.len() { options.push(scalar_string(items[i])?) }
+            options
+        },
+        .Null | .Bool(_) | .Number(_) | .Str(_) | .Map(_) => fail bad("choice input $name options are not a list"),
+    }
+}
+
+priv fn scalar_string(node: Node) -> str fails { Reason } {
+    if node.tagged { fail bad("workflow input value is not a scalar") }
+    match node.value {
+        .Str(text) | .Number(text) => text.clone(),
+        .Bool(value) => "$value",
+        .Null => "",
+        .Seq(_) | .Map(_) => fail bad("workflow input value is not a scalar"),
+    }
+}
+
+priv fn parse_jobs(root: [(Node, Node)]) -> Vec<WorkflowJob> fails { Reason } {
+    let at = find(root, "jobs") ?? fail bad("workflow has no jobs mapping")
+    match root[at].1.value {
+        .Map(entries) => {
+            let jobs: Vec<WorkflowJob> = []
+            for i in 0..entries.len() {
+                let key = text_of(entries[i].0) ?? fail bad("job key is not a string")
+                jobs.push(parse_job(key, entries[i].1)?)
+            }
+            jobs
+        },
+        .Null | .Bool(_) | .Number(_) | .Str(_) | .Seq(_) => fail bad("workflow jobs is not a mapping"),
+    }
+}
+
+priv fn parse_job(key: str, definition: Node) -> WorkflowJob fails { Reason } {
+    match definition.value {
+        .Map(fields) => {
+            let name: Option<str> = .None
+            if find(fields, "name") is .Some(i) { name = .Some(scalar_string(fields[i].1)?) }
+            let needs: Vec<str> = []
+            if find(fields, "needs") is .Some(i) { needs = parse_needs(fields[i].1)? }
+            WorkflowJob { key: key.clone(), name, needs }
+        },
+        .Null | .Bool(_) | .Number(_) | .Str(_) | .Seq(_) => fail bad("job $key is not a mapping"),
+    }
+}
+
+priv fn parse_needs(value: Node) -> Vec<str> fails { Reason } {
+    match value.value {
+        .Str(text) => [text.clone()],
+        .Seq(items) => {
+            let needs: Vec<str> = []
+            for i in 0..items.len() { needs.push(text_of(items[i]) ?? fail bad("job need is not a string")) }
+            needs
+        },
+        .Null | .Bool(_) | .Number(_) | .Map(_) => fail bad("job needs is neither a string nor a list"),
+    }
+}
+
+/// Gives each API job its definition in the workflow file, and the API jobs that it needs. A job
+/// without exactly one definition makes the whole answer unreadable.
+pub fn match_job_dependencies(jobs: [Job], definitions: [WorkflowJob]) -> Definition<Vec<JobDependency>> {
+    let matched: Vec<u64> = []
+    let by_key: std.BTreeMap<str, Vec<u64>> = std.BTreeMap.new()
+    for i in 0..jobs.len() {
+        let candidates = matching_definitions(jobs[i].name, definitions)
+        if candidates.len() != 1 {
+            let reason = if candidates.is_empty() { "no match" } else { "ambiguous match" }
+            return .Unreadable("$reason for API job \"${jobs[i].name}\"")
+        }
+        let key = definitions[candidates[0]].key.clone()
+        let ids = by_key.get_cloned(key) ?? []
+        ids.push(jobs[i].id)
+        by_key.insert(key, ids)
+        matched.push(candidates[0])
+    }
+    let dependencies: Vec<JobDependency> = []
+    for i in 0..jobs.len() {
+        let at = matched[i]
+        let needs: Vec<u64> = []
+        for key in definitions[at].needs {
+            for id in by_key.get_cloned(key) ?? [] { needs.push(id) }
+        }
+        dependencies.push(JobDependency { job_id: jobs[i].id, job_key: definitions[at].key.clone(), needs })
+    }
+    .Readable(dependencies)
+}
+
+/// The definitions with `name` as key or name, or else those whose matrix `name` expands.
+priv fn matching_definitions(name: str, jobs: [WorkflowJob]) -> Vec<u64> {
+    let found: Vec<u64> = [i for i in 0..jobs.len() if jobs[i].key == name || jobs[i].name == .Some(name.clone())]
+    if !found.is_empty() { return found }
+    [i for i in 0..jobs.len() if is_matrix_name(name, jobs[i].name ?? jobs[i].key)]
+}
+
+priv fn is_matrix_name(name: str, base: str) -> bool {
+    if !name.starts_with(base) { return false }
+    let suffix = name[base.len()..].clone()
+    suffix.starts_with(" (") && suffix.ends_with(")")
+}

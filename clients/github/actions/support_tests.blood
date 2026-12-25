@@ -1,0 +1,39 @@
+/// What the Actions tests share. Every value is fictional, and nothing leaves the process.
+namespace client_github.actions
+
+priv const BASE: str = "https://api.github.test"
+
+priv fn test_client() -> client_github.Client { client_github.Client.new().with_api_url(BASE) }
+
+/// Says the same to every request.
+priv layer Says(status: u16, body: str): client_test_support.Answers {
+    fn reply(_request: http.ClientRequest, _earlier: [http.ClientRequest]) -> http.StubReply { client_test_support.json(status, body) }
+}
+
+/// The path of a request, without its query.
+priv fn path_of(request: http.ClientRequest) -> str {
+    let target = client_test_support.target(request)
+    target[0..(target.find("?") ?? target.len())].clone()
+}
+
+priv fn request_count() -> u64 needs { http.ClientStubCtrl } { client_test_support.requests().len() }
+
+priv fn sent_body(request: http.ClientRequest) -> std.json.Value {
+    std.json.Value.parse(client_test_support.body(request)) ?? .Null
+}
+
+priv fn json_of(text: str) -> std.json.Value { std.json.Value.parse(text) ?? .Null }
+
+priv fn status_of<T>(result: Result<T, core.http.Error>) -> u16 {
+    match result {
+        .Err(error) => client_github.error_status(error) ?? 0,
+        .Ok(_) => 200,
+    }
+}
+
+priv fn message_of<T>(result: Result<T, core.http.Error>) -> str {
+    match result {
+        .Err(error) => "$error",
+        .Ok(_) => "no error",
+    }
+}

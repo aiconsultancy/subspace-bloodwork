@@ -1,0 +1,325 @@
+namespace agent_tools
+
+bundle SearchHost = {
+    std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, search.Visibility.None, search.Reranker.None,
+    search.ReferenceKinds.Live, CallMonitor.None,
+}
+
+priv fn irc_scope() -> search.Scope {
+    search.Scope { app: "test", board: "irc", endpoint: "https://example.test", tenant: "tenant", account: "selected" }
+}
+
+/// Turns search on for the board of `scope` and selects its account.
+priv fn start_search(scope: search.Scope) needs { search.Index } fails { search.Error } {
+    search.Index.set_policy(scope.board, search.Policy { enabled: true })?
+    search.Index.activate(scope)?
+}
+
+priv fn message(move body: str) -> search.Document needs { std.sys.Clock } {
+    search.Document {
+        id: "message",
+        title: "ordinary title",
+        body,
+        parent_id: .Some("chat"),
+        kind: "message",
+        navigation: "private-navigation",
+        refreshed_at: std.sys.Clock.wall().ns / 1_000_000_000,
+        payload: .Some("private-payload"),
+    }
+}
+
+priv fn query(text: str) -> std.json.Value { schema.object_of([("query", schema.string(text))]) }
+
+priv fn citation(text: str) -> std.json.Value { schema.object_of([("citation", schema.string(text))]) }
+
+/// The citation of the first hit of `result`.
+priv fn first_citation(result: std.json.Value) -> std.json.Value {
+    let hit = ((try result.get("hits")).ok() ?? std.json.Value.Null).at_view(0)
+    let link = match hit {
+        .Some(found) => (try found.get("open_in_subspace")).ok() ?? std.json.Value.Null,
+        .None => std.json.Value.Null,
+    }
+    citation(link.as_str() ?? "")
+}
+
+priv fn hits(result: std.json.Value) -> u64 { ((try result.get("hits")).ok() ?? std.json.Value.Null).len() }
+
+test "shared catalog searches retained full body and reads without payload" {
+    provide { SearchHost } {
+        let scope = irc_scope()
+        provide { search.Index.Live("/index", "test", ["irc"]) } {
+            start_search(scope)?
+            search.Index.upsert(scope, [message("${"filler ".repeat(2000)} needle")])?
+        }
+        provide { search.Index.Live("/index", "test", ["irc"]) } {
+            provide { Tools.None, Tools.Search(["irc", "nonparticipating"], ["irc", "nonparticipating"]) } {
+                let catalog = Catalog.current()?
+                let names: Vec<str> = ["search_content", "read_search_result"]
+                for name in names {
+                    assert catalog.get(name) is .Some(spec) && spec.access is .Read
+                }
+                let result = run_tool("search_content", query("needle"))?
+                assert hits(result) == 1
+                assert !result.encode().contains("private-")
+                let read = run_tool("read_search_result", first_citation(result))?
+                assert at(read, "available") == "true"
+                assert !read.encode().contains("private-")
+                assert (read.get("body")?).len() <= MAX_BODY_BYTES
+            }
+        }
+    }
+}
+
+test "citations revalidate selection clear and disable" {
+    provide { SearchHost } {
+        let scope = irc_scope()
+        provide { search.Index.Live("/index", "test", ["irc"]) } {
+            start_search(scope)?
+            provide { Tools.None, Tools.Search(["irc", "nonparticipating"], ["irc", "nonparticipating"]) } {
+                search.Index.upsert(scope, [message("needle")])?
+                let cited = first_citation(run_tool("search_content", query("needle"))?)
+                let other = search.Scope { account: "other", ..scope.clone() }
+                search.Index.activate(other)?
+                assert at(run_tool("read_search_result", cited)?, "available") == "false"
+                search.Index.activate(scope)?
+                assert at(run_tool("read_search_result", cited)?, "available") == "true"
+                search.Index.clear("irc")?
+                assert at(run_tool("read_search_result", cited)?, "available") == "false"
+                search.Index.activate(scope)?
+                search.Index.upsert(scope, [message("needle")])?
+                search.Index.set_policy("irc", search.Policy {})?
+                assert at(run_tool("read_search_result", cited)?, "available") == "false"
+            }
+        }
+    }
+}
+
+test "argument errors are bounded and never echo input" {
+    provide { SearchHost } {
+        provide { search.Index.Live("/index", "test", ["irc"]) } {
+            start_search(irc_scope())?
+            provide { Tools.None, Tools.Search(["irc"], ["irc"]) } {
+                let many = std.text.join(Vec.filled<str>(33, "\"irc\""), ",")
+                let refused: Vec<str> = [
+                    r#"{"query":"needle","tenant":"secret"}"#,
+                    r#"{"query":"needle","database":"secret"}"#,
+                    r#"{"query":"needle","limit":"secret"}"#,
+                    "{\"query\":\"${"é".repeat(1025)}\"}",
+                    r#"{"query":"needle","limit":0}"#,
+                    r#"{"query":"needle","limit":51}"#,
+                    "{\"query\":\"needle\",\"boards\":[$many]}",
+                    "{\"query\":\"needle\",\"boards\":[\"${"x".repeat(65)}\"]}",
+                    r#"{"query":"secret","boards":["secret"]}"#,
+                ]
+                for arguments in refused {
+                    let error = refusal("search_content", json(arguments)?)
+                    assert error != "no error"
+                    assert !error.contains("secret")
+                    assert error.len() < 200
+                }
+                assert refusal("search_content", json(r#"{"query":"needle","mystery":true}"#)?).contains("mystery")
+                let long_name = refusal("search_content", json("{\"query\":\"needle\",\"${"n".repeat(5000)}\":true}")?)
+                assert long_name.len() < 200
+                let unreadable: Vec<str> = [
+                    r#"{"citation":"secret","database":"secret"}"#,
+                    r#"{"citation":"secret"}"#,
+                    "{\"citation\":\"${"x".repeat(8193)}\"}",
+                ]
+                for arguments in unreadable {
+                    let error = refusal("read_search_result", json(arguments)?)
+                    assert error != "no error"
+                    assert !error.contains("secret")
+                }
+            }
+        }
+    }
+}
+
+test "actual responses bound large metadata and unicode body" {
+    provide { SearchHost } {
+        let scope = irc_scope()
+        provide { search.Index.Live("/index", "test", ["irc"]) } {
+            start_search(scope)?
+            let documents: Vec<search.Document> = [
+                search.Document { id: "$id", title: "title ".repeat(600), ..message("needle") } for id in 0..50
+            ]
+            search.Index.upsert(scope, documents.view_of())?
+            provide { Tools.None, Tools.Search(["irc"], ["irc"]) } {
+                let result = run_tool("search_content", json(r#"{"query":"needle","limit":50}"#)?)?
+                assert result.encode().len() <= MAX_RESPONSE_BYTES
+                assert at(result, "truncated") == "true"
+                assert hits(result) < 50
+                search.Index.upsert(scope, [message("é".repeat(10000))])?
+                let link = search.link(search.Target { scope: scope.clone(), id: "message" })
+                let read = run_tool("read_search_result", citation(link))?
+                assert (read.get("body")?).len() == MAX_BODY_BYTES
+                assert at(read, "truncated") == "true"
+                assert read.encode().len() <= MAX_RESPONSE_BYTES
+            }
+        }
+    }
+}
+
+test "schemas and runtime accept the documented limits" {
+    provide { SearchHost } {
+        provide { search.Index.Live("/index", "test", ["irc"]) } {
+            start_search(irc_scope())?
+            provide { Tools.None, Tools.Search(["irc"], ["irc"]) } {
+                let spec = Catalog.current()?.get("search_content") ?? fixture.read_tool("none", "none")
+                let published = spec.input_schema()
+                assert at(published, "additionalProperties") == "false"
+                assert at(published, "properties/query/maxLength") == "2048"
+                assert at(published, "properties/boards/maxItems") == "32"
+                assert at(published, "properties/limit/maximum") == "50"
+                let boards = std.text.join(Vec.filled<str>(32, "\"irc\""), ",")
+                let result = run_tool("search_content", json("{\"query\":\"${"x".repeat(2048)}\",\"limit\":50,\"boards\":[$boards]}")?)?
+                assert at(result, "hits") == "[]"
+            }
+        }
+    }
+}
+
+/// Answers `false` one time, and then `true`.
+priv layer CancelAfterStart: CallMonitor {
+    let asked: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+
+    fn progress(_call: CallId, _done: u64, _total: u64, _message: str) {}
+    fn cancelled(_call: CallId) -> bool { asked.fetch_add(1, .SeqCst) > 0 }
+}
+
+test "cancellation discards completed worker results" {
+    provide { SearchHost } {
+        let scope = irc_scope()
+        provide { search.Index.Live("/index", "test", ["irc"]) } {
+            start_search(scope)?
+            search.Index.upsert(scope, [message("needle")])?
+            provide { CancelAfterStart } {
+                provide { Tools.None, Tools.Search(["irc"], ["irc"]) } {
+                    assert refusal("search_content", query("needle")) == "Search cancelled."
+                }
+            }
+        }
+    }
+}
+
+/// Retains the same message for the boards `irc` and `hidden`.
+priv fn start_two_boards() -> search.Scope needs { search.Index, std.sys.Clock } fails { search.Error } {
+    let hidden = search.Scope { board: "hidden", ..irc_scope() }
+    for scope in [irc_scope(), hidden.clone()] {
+        start_search(scope)?
+        search.Index.upsert(scope, [message("needle")])?
+    }
+    hidden
+}
+
+test "catalog allowlist constrains queries citations and source statuses" {
+    provide { SearchHost } {
+        provide { search.Index.Live("/index", "test", ["irc", "hidden"]) } {
+            let hidden = start_two_boards()?
+            provide { Tools.None, Tools.Search(["irc", "nonparticipating"], ["irc", "nonparticipating"]) } {
+                let result = run_tool("search_content", query("needle"))?
+                assert hits(result) == 1
+                assert at(result, "sources/1") == "absent"
+                assert at(result, "hits/0/board") == r#""irc""#
+                assert at(result, "sources/0/board") == r#""irc""#
+                assert refusal("search_content", json(r#"{"query":"needle","boards":["hidden"]}"#)?).starts_with("No permitted")
+                let link = search.link(search.Target { scope: hidden, id: "message" })
+                assert refusal("read_search_result", citation(link)).contains("outside the permitted boards")
+            }
+        }
+    }
+}
+
+test "empty participation never falls back to all boards" {
+    provide { SearchHost } {
+        provide { search.Index.Live("/index", "test", ["irc", "hidden"]) } {
+            let _ = start_two_boards()?
+            provide { Tools.None, Tools.Search(["nonparticipating"], ["nonparticipating"]) } {
+                assert refusal("search_content", query("needle")).starts_with("No permitted")
+            }
+            provide { Tools.None, Tools.Search(["irc"], []) } {
+                assert refusal("search_content", query("needle")).starts_with("No permitted")
+            }
+            provide { Tools.None, Tools.Search([], []) } {
+                assert Catalog.current()?.get("search_content") is .None
+                assert (try Tools.call("search_content", Invocation.new(.External, query("needle")))) is .Err(Error.UnknownTool { .. })
+            }
+        }
+    }
+}
+
+test "filtered search and related items keep untrusted bounded results" {
+    provide { SearchHost } {
+        let scope = irc_scope()
+        provide { search.Index.Live("/index", "test", ["irc"]) } {
+            start_search(scope)?
+            search.Index.upsert(scope, [search.Document { kind: "pull-request", ..message("needle") }])?
+            let reference = search.ReferenceIdentity.github("owner/repo", 42)?
+            search.Index.index_metadata(scope, "message", search.IndexMetadata {
+                project: .Some("owner/repo"),
+                references: [search.Reference { identity: reference.clone(), relation_type: "pull-request" }],
+            })?
+            provide { Tools.None, Tools.Search(["irc"], ["irc"]) } {
+                let filtered = run_tool("search_content", json(
+                    r#"{"query":"needle","kind":"pull-request","project":"owner/repo","account":"selected","parent_id":"chat"}"#,
+                )?)?
+                assert hits(filtered) == 1
+                assert at(filtered, "untrusted") == "true"
+                let related = run_tool("related_items", schema.object_of([
+                    ("reference", schema.string(reference.as_str())),
+                    ("boards", schema.strings(["irc"])),
+                    ("relation_types", schema.strings(["pull-request"])),
+                ]))?
+                assert hits(related) == 1
+                assert at(related, "hits/0/match") == r#""Exact""#
+                assert at(related, "untrusted") == "true"
+                assert related.encode().len() <= MAX_RESPONSE_BYTES
+            }
+        }
+    }
+}
+
+test "related items accept a registered reference kind" {
+    provide { SearchHost } {
+        let scope = irc_scope()
+        search.ReferenceKinds.register("example-ref")?
+        provide { search.Index.Live("/index", "test", ["irc"]) } {
+            start_search(scope)?
+            search.Index.upsert(scope, [message("needle")])?
+            let reference = search.ReferenceIdentity.from_kind("example-ref", ["42"])?
+            search.Index.index_metadata(scope, "message", search.IndexMetadata {
+                references: [search.Reference { identity: reference.clone(), relation_type: "work-item" }],
+            })?
+            provide { Tools.None, Tools.Search(["irc"], ["irc"]) } {
+                let related = run_tool("related_items", schema.object_of([
+                    ("reference", schema.string(reference.as_str())), ("boards", schema.strings(["irc"])),
+                ]))?
+                assert hits(related) == 1
+                assert refusal("related_items", json(r#"{"reference":"example-unknown:1"}"#)?).contains("Invalid reference identity")
+            }
+        }
+    }
+}
+
+test "unknown inputs cannot supply a database or account scope" {
+    assert (try decoded<SearchArguments>(json(r#"{"query":"test","tenant":"other"}"#)?)) is .Err(_)
+    assert (try decoded<SearchArguments>(json(r#"{"query":"test","database":"/elsewhere"}"#)?)) is .Err(_)
+    // An app without an index has no search layer, so it lists no search tools.
+    provide { Tools.None } { assert Catalog.current()?.is_empty() }
+    assert decoded<SearchArguments>(query("test"))?.limit == 20
+}
+
+test "excerpts stop on a unicode boundary" {
+    assert bounded("aéz", 2) == "a"
+    assert bounded("aéz", 3) == "aé"
+}
+
+test "budget includes envelope and sources not only hits" {
+    let response = bounded_response(json("{\"hits\":[\"${"x".repeat(MAX_RESPONSE_BYTES - 20)}\"],\"sources\":[\"source\"],\"untrusted\":true,\"truncated\":false}")?)?
+    assert response.encode().len() <= MAX_RESPONSE_BYTES
+    assert at(response, "truncated") == "true"
+    assert at(response, "hits") == "[]"
+    let sources = bounded_response(json("{\"hits\":[],\"sources\":[\"${"x".repeat(MAX_RESPONSE_BYTES)}\"],\"truncated\":false}")?)?
+    assert at(sources, "sources") == "[]"
+    assert (try bounded_response(json("{\"body\":\"${"x".repeat(MAX_RESPONSE_BYTES)}\"}")?)) is .Err(_)
+}

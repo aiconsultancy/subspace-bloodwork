@@ -10,7 +10,7 @@ priv const MAX_SEARCH_TEXT_LENGTH: u64 = 256
 
 /// The searches of one section. Without `repos` that is one search of everything the account can
 /// see. With `repos` it is one search for each group of qualifiers, and none for an empty list.
-pub fn searches(base: str, repos: Option<Vec<str>>) -> Vec<str> fails { client_github.Error } {
+pub fn searches(base: str, repos: Option<Vec<str>>) -> Vec<str> fails { core.http.Error } {
     match repos {
         .None => [query(base, "")],
         .Some(names) => grouped(base, qualifiers(names)?)?,
@@ -18,7 +18,7 @@ pub fn searches(base: str, repos: Option<Vec<str>>) -> Vec<str> fails { client_g
 }
 
 /// ` repo:owner/name` for each name, once each in any case.
-priv fn qualifiers(repos: [str]) -> Vec<str> fails { client_github.Error } {
+priv fn qualifiers(repos: [str]) -> Vec<str> fails { core.http.Error } {
     let seen: Vec<str> = []
     for repo in repos {
         let _ = client_github.Repo.parse(repo)?
@@ -31,12 +31,12 @@ priv fn qualifiers(repos: [str]) -> Vec<str> fails { client_github.Error } {
 pub fn query(base: str, qualifiers: str) -> str { "$base$qualifiers sort:updated-desc" }
 
 /// Packs `qualifiers`, in order, into queries of at most [[MAX_QUERY_LENGTH]].
-priv fn grouped(base: str, qualifiers: [str]) -> Vec<str> fails { client_github.Error } {
+priv fn grouped(base: str, qualifiers: [str]) -> Vec<str> fails { core.http.Error } {
     let queries: Vec<str> = []
     let room = std.u64.saturating_sub(MAX_QUERY_LENGTH, query(base, "").len())
     let group = ""
     for qualifier in qualifiers {
-        if qualifier.len() > room { fail client_github.Error.invalid("A repository name is too long to search.") }
+        if qualifier.len() > room { fail client_github.invalid("A repository name is too long to search.") }
         if group.len() + qualifier.len() > room {
             queries.push(query(base, group))
             group = ""
@@ -70,10 +70,10 @@ pub fn merge(results: [Found]) -> Found {
 }
 
 /// Trimmed repository search text of at most 256 characters, none of them a control character.
-pub fn check_search_text(text: str) -> str fails { client_github.Error } {
+pub fn check_search_text(text: str) -> str fails { core.http.Error } {
     let trimmed = core.text.trim(text)
     if client_github.char_count(trimmed) > MAX_SEARCH_TEXT_LENGTH || client_github.has_control(trimmed) {
-        fail client_github.Error.invalid("Search text must be at most 256 characters, without control characters.")
+        fail client_github.invalid("Search text must be at most 256 characters, without control characters.")
     }
     trimmed
 }

@@ -1,0 +1,109 @@
+/// Batch validation, remote preflight and one approval for each call of a write tool. Every operation
+/// is checked and its target read before the approval; approved operations run once, in order, and are
+/// never retried.
+namespace agent_tools
+
+/// The most operations, and the most items such as risk ids, in one batch.
+pub const MAX_BATCH: u64 = 20
+
+pub const NO_RETRY: str = "No retry was attempted. A network or response error can mean the mutation succeeded; inspect the target before retrying."
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Batch<Operation> {
+    operations: Vec<Operation>
+}
+
+/// What happened to one operation.
+@derive(std.Json)
+priv struct Step {
+    index: u64
+    success: bool
+    /// False when the caller had gone, so nothing was sent.
+    @std.Json(omit_empty)
+    started: Option<bool> = .None
+    @std.Json(omit_empty)
+    value: Option<std.json.Value> = .None
+    @std.Json(omit_empty)
+    error: Option<str> = .None
+    @std.Json(omit_empty)
+    warning: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct Report {
+    approved: bool
+    results: Vec<Step> = []
+    @std.Json(omit_empty)
+    message: Option<str> = .None
+}
+
+/// Validates, previews, asks once and runs the approved batch.
+///
+/// - `Operation` is a strict enum (`@std.Json(tag: "action", deny_unknown_fields)`); the preview
+///   prints it as JSON.
+/// - `validate` has the checks that need no service call, such as targets in scope.
+/// - `preflight` reads each target before the approval. Its answer goes to `describe` and `write`.
+/// - `describe` adds what the JSON cannot show, such as resolved titles.
+/// - `in_app` is true for a batch that needs [[Approval.approve_in_app]], such as a config edit.
+/// - `write` runs one operation exactly as the preflight prepared it. Its failure is the outcome of
+///   that operation and does not stop the ones after it.
+pub fn write_batch<Operation: std.Json, Prepared>(
+    invocation: Invocation,
+    validate: [Operation] -> () from { validate } fails E,
+    preflight: [Operation] -> Prepared from { preflight } fails E,
+    describe: ([Operation], Prepared) -> str from { describe },
+    in_app: [Operation] -> bool from { in_app },
+    write: (u64, Operation, Prepared) -> Result<std.json.Value, Error> from { write },
+) -> std.json.Value needs { Approval, CallMonitor } fails { Error, E } {
+    let batch = decoded<Batch<Operation>>(invocation.arguments)?
+    let operations = batch.operations.view_of()
+    if operations.is_empty() || operations.len() > MAX_BATCH { fail Error.BatchSize }
+    validate(operations)?
+    if CallMonitor.cancelled(invocation.id) { fail Error.WriteCancelled }
+    let prepared = preflight(operations)?
+    if CallMonitor.cancelled(invocation.id) { fail Error.WriteCancelled }
+    let preview = summary(operations, describe(operations, prepared))?
+    let allowed = if in_app(operations) {
+        Approval.approve_in_app(invocation.caller, preview)?
+    } else {
+        Approval.approve(invocation.caller, preview)?
+    }
+    if !allowed {
+        return encoded(Report { approved: false, message: .Some("No operations were executed.") })?
+    }
+    let results: Vec<Step> = []
+    let total = operations.len()
+    for index in 0..total {
+        if CallMonitor.cancelled(invocation.id) {
+            results.push(Step { index, success: false, started: .Some(false), error: .Some(Error.WriteCancelled.message()) })
+            continue
+        }
+        CallMonitor.progress(invocation.id, index, total, "Operation ${index + 1} of $total")
+        results.push(match write(index, operations[index], prepared) {
+            .Ok(value) => Step { index, success: true, value: .Some(value) },
+            .Err(error) => Step { index, success: false, error: .Some(error.message()), warning: .Some(NO_RETRY.clone()) },
+        })
+    }
+    encoded(Report { approved: true, results })?
+}
+
+/// Every target, revision, field and complete body. JSON escapes control characters, so they cannot
+/// hide actions in the approval preview.
+pub fn summary<Operation: std.Json>(operations: [Operation], details: str) -> str fails { Error } {
+    let body = pretty_list(operations)
+    let text = "Apply exactly these ${operations.len()} service write operations once:\n$body$details"
+    if secrets.looks_like_credential(text) { fail Error.CredentialLike }
+    text
+}
+
+priv fn pretty_list<Operation: std.Json>(operations: [Operation]) -> str {
+    let compact: str = "["
+    for i in 0..operations.len() {
+        if i > 0 { compact.push(",") }
+        compact.push(std.json.encode(operations[i]))
+    }
+    compact.push("]")
+    // The text is JSON that this function wrote, so the compact form is only a fallback.
+    std.json.format_pretty(compact) ?? compact
+}

@@ -9,7 +9,7 @@ priv struct FoundRepositories {
 
 /// At most 30 repositories that the account can see: those that GitHub's search finds for `text`,
 /// or, without a text, those of the account and its organisations, most recently pushed first.
-pub fn Client.repositories(client: Client, login: str, text: str) -> Vec<Repository> needs { Online } fails { Error } {
+pub fn Client.repositories(client: Client, login: str, text: str) -> Vec<Repository> needs { Online } fails { core.http.Error } {
     check_login(login)?
     let terms = client_github.scope.check_search_text(text)?
     if terms.is_empty() {

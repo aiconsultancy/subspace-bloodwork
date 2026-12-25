@@ -1,0 +1,16 @@
+namespace agent_tools
+
+test "envelope adds defaults and preserves known freshness" {
+    let value = envelope.untrusted("cache", json(r#"{"refreshed_at":42,"truncated":true,"items":[]}"#)?)
+    assert at(value, "source") == r#""cache""#
+    assert at(value, "untrusted") == "true"
+    assert at(value, "refreshed_at") == "42"
+    assert at(value, "truncated") == "true"
+    assert at(value, "coverage") == "null"
+    assert at(value, "fetched_at") == "absent"
+}
+
+test "a payload that is not an object becomes data" {
+    let value = envelope.untrusted("cache", json("[1]")?)
+    assert value.encode() == r#"{"data":[1],"source":"cache","untrusted":true,"truncated":false,"coverage":null,"fetched_at":null}"#
+}

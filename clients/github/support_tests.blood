@@ -19,14 +19,14 @@ priv fn sent_document(request: http.ClientRequest) -> str { text_at(sent(request
 
 priv fn authorization(request: http.ClientRequest) -> str { client_test_support.header(request, "authorization") }
 
-priv fn status_of<T>(result: Result<T, Error>) -> u16 {
+priv fn status_of<T>(result: Result<T, core.http.Error>) -> u16 {
     match result {
-        .Err(error) => error.status() ?? 0,
+        .Err(error) => error_status(error) ?? 0,
         .Ok(_) => 200,
     }
 }
 
-priv fn message_of<T>(result: Result<T, Error>) -> str {
+priv fn message_of<T>(result: Result<T, core.http.Error>) -> str {
     match result {
         .Err(error) => "$error",
         .Ok(_) => "no error",

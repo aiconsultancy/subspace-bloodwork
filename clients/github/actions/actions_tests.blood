@@ -1,0 +1,179 @@
+namespace client_github.actions
+
+priv fn fixture_job(id: u64, name: str) -> Job { Job { id, name: name.clone() } }
+
+priv fn readable(text: str) -> Option<WorkflowDefinition> {
+    match parse_workflow_definition(text) {
+        .Readable(definition) => .Some(definition.clone()),
+        .Unreadable(_) => .None,
+    }
+}
+
+priv fn reason_of<T>(definition: Definition<T>) -> str {
+    match definition {
+        .Readable(_) => "readable",
+        .Unreadable(reason) => reason.clone(),
+    }
+}
+
+test "workflow yaml reads all dispatch types and needs shapes" {
+    let yaml_text = r#"
+name: CI
+on:
+  workflow_dispatch:
+    inputs:
+      message:
+        description: What to say
+        type: string
+        required: true
+        default: hello
+      force:
+        type: boolean
+        default: false
+      target:
+        type: choice
+        options: [dev, prod]
+      deployment:
+        type: environment
+jobs:
+  build:
+    name: Compile
+  test:
+    needs: build
+  publish:
+    needs: [build, test]
+"#
+    let .Some(definition) = readable(yaml_text) else {
+        assert false
+        return
+    }
+    let .Some(dispatch) = definition.dispatch else {
+        assert false
+        return
+    }
+    assert dispatch.inputs.len() == 4
+    assert dispatch.inputs[0].kind == .String
+    assert dispatch.inputs[0].required
+    assert dispatch.inputs[0].default == .Some("hello")
+    assert dispatch.inputs[1].kind == .Boolean
+    assert dispatch.inputs[1].default == .Some("false")
+    assert dispatch.inputs[2].kind == .Choice
+    assert dispatch.inputs[2].options == ["dev", "prod"]
+    assert dispatch.inputs[3].kind == .Environment
+    assert definition.jobs[1].needs == ["build"]
+    assert definition.jobs[2].needs == ["build", "test"]
+}
+
+test "workflow yaml invalid and oversize are explicitly unreadable" {
+    assert reason_of(parse_workflow_definition("jobs: [not-a-map")).contains("invalid")
+    let oversized = "x".repeat(MAX_WORKFLOW_BYTES + 1)
+    assert reason_of(parse_workflow_definition(oversized)).contains("1 MB")
+    assert reason_of(parse_workflow_definition("on: workflow_dispatch\njobs: []")).contains("jobs")
+}
+
+test "matrix jobs keep one api node each and ambiguity degrades" {
+    let definitions: Vec<WorkflowJob> = [
+        WorkflowJob { key: "build", name: .Some("Build") },
+        WorkflowJob { key: "test", name: .Some("Test"), needs: ["build"] },
+    ]
+    let jobs: Vec<Job> = [fixture_job(1, "Build (ubuntu, 20)"), fixture_job(2, "Build (windows, 20)"), fixture_job(3, "Test")]
+    match match_job_dependencies(jobs, definitions) {
+        .Readable(matched) => {
+            assert matched.len() == 3
+            assert matched[0].job_key == "build"
+            assert matched[1].job_key == "build"
+            assert matched[2].needs == [1, 2]
+        },
+        .Unreadable(_) => { assert false },
+    }
+    let ambiguous: Vec<WorkflowJob> = [
+        WorkflowJob { key: "a", name: .Some("Build") },
+        WorkflowJob { key: "b", name: .Some("Build") },
+    ]
+    assert reason_of(match_job_dependencies([fixture_job(4, "Build (ubuntu)")], ambiguous)).contains("ambiguous")
+}
+
+/// One workflow per page, and always a link to the next page.
+priv layer Endless: client_test_support.Answers {
+    fn reply(_request: http.ClientRequest, earlier: [http.ClientRequest]) -> http.StubReply {
+        let page = earlier.len() + 1
+        let link = "<$BASE/repos/o/r/actions/workflows?page=${page + 1}>; rel=\"next\""
+        client_test_support.json_with(200, [("Link", link)],
+            "{\"workflows\":[{\"id\":$page,\"name\":\"CI\",\"path\":\"ci.yml\",\"state\":\"active\"}]}")
+    }
+}
+
+test "list reads stop at the page cap and report truncation" {
+    provide { http.Client.Stub(.empty()), client_test_support.Mock, Endless, client_github.fixture.Signed(.Environment, "ann", "fixture-token"), std.sys.Clock.Fixed, client_github.Cache.Memory, Actions.Live(test_client()) } {
+        let page = Actions.workflows("ann", "o/r")?
+        assert page.items.len() == 3
+        assert page.truncated
+        assert request_count() == 3
+    }
+}
+
+test "large job logs are bounded and marked" {
+    let body = "x".repeat(1024 * 1024 + 10)
+    provide { http.Client.Stub(.empty()), client_test_support.Mock, Says(200, body), client_github.fixture.Signed(.Environment, "ann", "fixture-token"), std.sys.Clock.Fixed, client_github.Cache.Memory, Actions.Live(test_client()) } {
+        let log = Actions.job_log("ann", "o/r", 30)?
+        assert log.truncated
+        assert log.text.ends_with("[Subspace truncated this log at 1 MB.]\n")
+        assert log.text.len() < 1024 * 1024 + 100
+    }
+}
+
+test "every actions write uses the expected endpoint and body" {
+    provide { http.Client.Stub(.empty()), client_test_support.Mock, Says(204, ""), client_github.fixture.Signed(.Environment, "ann", "fixture-token"), std.sys.Clock.Fixed, client_github.Cache.Memory, Actions.Live(test_client()) } {
+        let inputs: std.BTreeMap<str, str> = std.BTreeMap.new()
+        inputs.insert("target", "prod")
+        Actions.dispatch_workflow("ann", DispatchRequest { repo: "o/r", workflow: "ci.yml", reference: "main", inputs })?
+        Actions.rerun_workflow("ann", "o/r", 20)?
+        Actions.rerun_failed_jobs("ann", "o/r", 20)?
+        Actions.cancel_workflow("ann", "o/r", 20)?
+        Actions.review_pending_deployments("ann", ReviewPendingRequest {
+            repo: "o/r", run_id: 20, environment_ids: [40], state: .Approved, comment: "ship",
+        })?
+        let requests = client_test_support.requests()
+        assert requests.len() == 5
+        assert client_test_support.line(requests[0]) == "POST /repos/o/r/actions/workflows/ci.yml/dispatches"
+        assert sent_body(requests[0]) == json_of(r#"{"ref":"main","inputs":{"target":"prod"}}"#)
+        assert client_test_support.line(requests[1]).ends_with("/actions/runs/20/rerun")
+        assert client_test_support.line(requests[2]).ends_with("/actions/runs/20/rerun-failed-jobs")
+        assert client_test_support.line(requests[3]).ends_with("/actions/runs/20/cancel")
+        assert sent_body(requests[4]) == json_of(r#"{"environment_ids":[40],"state":"approved","comment":"ship"}"#)
+    }
+}
+
+priv layer Limited: client_test_support.Answers {
+    fn reply(_request: http.ClientRequest, _earlier: [http.ClientRequest]) -> http.StubReply {
+        let headers: Vec<(str, str)> = [("X-RateLimit-Remaining", "0"), ("X-RateLimit-Reset", "1790000000")]
+        client_test_support.json_with(403, headers, r#"{"message":"API rate limit exceeded"}"#)
+    }
+}
+
+test "scope denials and rate limits keep actionable error mapping" {
+    provide { http.Client.Stub(.empty()), client_test_support.Mock, Says(403, r#"{"message":"Resource not accessible by personal access token"}"#), client_github.fixture.Signed(.Environment, "ann", "fixture-token"), std.sys.Clock.Fixed, client_github.Cache.Memory, Actions.Live(test_client()) } {
+        let denied = try Actions.cancel_workflow("ann", "o/r", 20)
+        assert status_of(denied) == 403
+        assert message_of(denied).contains("Actions: write")
+    }
+    provide { http.Client.Stub(.empty()), client_test_support.Mock, Limited, client_github.fixture.Signed(.Environment, "ann", "fixture-token"), std.sys.Clock.Fixed, client_github.Cache.Memory, Actions.Live(test_client()) } {
+        let limited = try Actions.workflows("ann", "o/r")
+        assert status_of(limited) == 429
+        assert message_of(limited).contains("resets at")
+    }
+}
+
+test "rejected review requires a comment and environment" {
+    provide { http.Client.Stub(.empty()), client_test_support.Mock, Says(500, "{}"), client_github.fixture.Signed(.Environment, "ann", "fixture-token"), std.sys.Clock.Fixed, client_github.Cache.Memory, Actions.Live(test_client()) } {
+        let none = try Actions.review_pending_deployments("ann", ReviewPendingRequest {
+            repo: "o/r", run_id: 1, environment_ids: [], state: .Approved, comment: "",
+        })
+        assert none is .Err(_)
+        let silent = try Actions.review_pending_deployments("ann", ReviewPendingRequest {
+            repo: "o/r", run_id: 1, environment_ids: [2], state: .Rejected, comment: "",
+        })
+        assert silent is .Err(_)
+        assert request_count() == 0
+    }
+}

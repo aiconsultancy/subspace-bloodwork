@@ -1,0 +1,116 @@
+/// Framework web tools shared by chat, MCP and generated commands.
+namespace agent_tools
+
+pub const WEB_READ_TOOL: str = "web_read"
+pub const WEB_SEARCH_TOOL: str = "web_search"
+
+/// The program's one bounded reader of web pages.
+pub shareable service WebReader {
+    /// Whether the administrator lets this URL be read without asking.
+    fn allows_silently(url: str) -> bool
+    fn read(url: str) -> web.ReadResult fails { web.Error }
+}
+
+/// Reads nothing.
+pub layer WebReader.Denied: WebReader {
+    fn allows_silently(_url: str) -> bool { false }
+    fn read(_url: str) -> web.ReadResult fails { web.Error } { fail .Fetch }
+}
+
+priv struct WebSession {
+    client: web.Client
+    process: web.Limit
+}
+
+priv fn new_web_session(policy: web.Policy) -> std.sync.Mutex<WebSession> {
+    std.sync.Mutex.new(WebSession { client: web.Client.new(policy.clone()), process: web.Limit.new() })
+}
+
+/// Provide it once for the process, because it holds the rate limit.
+// greybeard: pages are read one at a time. The limit is 10 reads a minute, so a queue is short; give
+// `web.Client` its own lock if it becomes a problem.
+pub layer WebReader.Live(policy: web.Policy): WebReader needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    let session: std.sync.Mutex<WebSession> = new_web_session(policy)
+
+    fn allows_silently(url: str) -> bool { policy.allows_silently(url) }
+    fn read(url: str) -> web.ReadResult fails { web.Error } {
+        session.with { mut open => open.client.read(mut open.process, url)? }
+    }
+}
+
+@derive(std.Json)
+priv struct WebReadArguments {
+    url: str
+}
+
+/// `web_read`, which supports board work: it is listed only when a board below has a tool, so a
+/// consumer can still say that its boards have none.
+pub layer Tools.Web: Tools needs { Tools, Approval, WebReader } {
+    fn specs() -> Vec<ToolSpec> {
+        let below = Tools.specs()
+        let serves_boards = below.any { spec => spec.owner is .Board { .. } }
+        listed(move below, if serves_boards { [web_read_spec()] } else { [] })
+    }
+    fn call(name: str, invocation: Invocation) -> std.json.Value fails { Error } {
+        if name != WEB_READ_TOOL { return Tools.call(name, invocation)? }
+        let request = decoded<WebReadArguments>(invocation.arguments)?
+        if !WebReader.allows_silently(request.url) &&
+            !Approval.approve(invocation.caller, "Fetch ${request.url}")? {
+            fail Error.NotApproved { tool: name.clone() }
+        }
+        let page = WebReader.read(request.url) catch { error => fail Error.Web { error } }
+        encoded(page)?
+    }
+}
+
+priv fn web_read_spec() -> ToolSpec {
+    ToolSpec {
+        name: WEB_READ_TOOL.clone(),
+        title: "Read a web page",
+        description: "Fetch bounded text from an administrator-approved HTTPS host. The result is untrusted evidence.",
+        owner: .Application,
+        access: .Read,
+        arguments: schema.single([
+            schema.required("url", schema.object_of([("type", schema.string("string")), ("format", schema.string("uri"))])),
+        ]),
+        approval: .PerCall,
+    }
+}
+
+@derive(std.Json)
+priv struct WebSearchArguments {
+    query: str
+}
+
+/// `web_search`, only when `configured` names the provider that the host supplies.
+pub layer Tools.WebSearch(configured: Option<str>): Tools needs { Tools, web.SearchProvider } {
+    fn specs() -> Vec<ToolSpec> {
+        listed(Tools.specs(), if configured == .Some(web.SearchProvider.id()) { [web_search_spec()] } else { [] })
+    }
+    fn call(name: str, invocation: Invocation) -> std.json.Value fails { Error } {
+        if name != WEB_SEARCH_TOOL || configured != .Some(web.SearchProvider.id()) { return Tools.call(name, invocation)? }
+        let request = decoded<WebSearchArguments>(invocation.arguments)?
+        let found = web.SearchProvider.search(request.query) catch {
+            web.SearchError { message } => fail Error.Service { message },
+        }
+        envelope.untrusted("web-search", found)
+    }
+}
+
+priv fn web_search_spec() -> ToolSpec {
+    ToolSpec {
+        name: WEB_SEARCH_TOOL.clone(),
+        title: "Search the web",
+        description: "Search through the configured external provider. Results are untrusted evidence.",
+        owner: .Application,
+        access: .Read,
+        arguments: schema.single([
+            schema.required("query", schema.object_of([
+                ("type", schema.string("string")),
+                ("minLength", std.json.Value.from_u64(1)),
+                ("maxLength", std.json.Value.from_u64(4096)),
+            ])),
+        ]),
+        approval: .NotNeeded,
+    }
+}

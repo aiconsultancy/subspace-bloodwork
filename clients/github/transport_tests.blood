@@ -106,13 +106,13 @@ test "the next page comes from the link with rel next" {
     assert next_link(headers) == .None
     assert join_url("https://a.test/x?page=1", "?page=2")? == "https://a.test/x?page=2"
 }
-priv fn token() -> client_github.Credential { client_github.Credential { value: core.Secret.new("t"), source: .Environment("GH_TOKEN") } }
+priv fn token() -> core.credentials.Credential { core.credentials.Credential { value: core.Secret.new("t"), source: .Environment("GH_TOKEN") } }
 
 test "a partial read keeps the status when the body is cut or breaks" {
     let call = Call { max_bytes: 4, ..Call.get("https://api.github.test/log") }
     let bodies: Vec<(str, str, BodyEnd)> = [("", "", .Complete), ("four", "four", .Complete), ("fives", "five", .Cut)]
     for (text, kept, end) in bodies {
-        provide { http.Client.Stub(.empty()) } {
+        provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed } {
             http.ClientStubCtrl.on_get("/log", 202, text)
             let got = exchange_partial(token(), call)?
             assert got.status == 202
@@ -121,7 +121,7 @@ test "a partial read keeps the status when the body is cut or breaks" {
             assert http.ClientStubCtrl.open_body_count() == 0
         }
     }
-    provide { http.Client.Stub(.empty()) } {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed } {
         http.ClientStubCtrl.set_default_reply(.Some(.BodyErr { status: 201, prefix: std.bytes.of_str("ab"), kind: .Transport("gone") }))
         let got = exchange_partial(token(), call)?
         assert got.status == 201
@@ -137,4 +137,49 @@ test "a call without redirects gets the redirect itself" {
         assert results[0] is .Ok(received) && received.status == 302
         assert client_test_support.requests().len() == 1
     }
+}
+
+test "a partial read follows a redirect without the credential" {
+    provide { http.Client.Stub(.empty()), client_test_support.Mock, Redirects("https://files.example.test/x"), std.sys.Clock.Fixed } {
+        let got = exchange_partial(token(), Call.get("https://api.github.test/log"))?
+        assert got.status == 200
+        let requests = client_test_support.requests()
+        assert requests.len() == 2
+        assert client_test_support.header(requests[0], "authorization") == "Bearer t"
+        assert !requests[1].headers.contains("authorization")
+    }
+    provide { http.Client.Stub(.empty()), client_test_support.Mock, Redirects("http://api.github.test/x"), std.sys.Clock.Fixed } {
+        assert (try exchange_partial(token(), Call.get("https://api.github.test/log"))) is .Err(_)
+        assert client_test_support.requests().len() == 1
+    }
+    provide { http.Client.Stub(.empty()), client_test_support.Mock, Redirects("/loop"), std.sys.Clock.Fixed } {
+        assert (try exchange_partial(token(), Call.get("https://api.github.test/log"))) is .Err(_)
+        assert client_test_support.requests().len() == MAX_REDIRECTS + 1
+    }
+}
+
+test "the start of an answer is read again once after a 401 and never when it breaks" {
+    let call = Call.get("https://api.github.test/1")
+    provide { http.Client.Stub(.empty()), client_test_support.Mock, RefusesSome, client_github.fixture.Signed(.GhCli, "ann", "old"), std.sys.Clock.Fixed } {
+        let _ = credential(.Some("ann"))?
+        client_github.fixture.Tokens.set("ann", "new")
+        assert std.text.from_utf8_slice(read_start_as("ann", call)?.body.view_of())? == "\"/1\""
+        assert client_test_support.requests().len() == 2
+    }
+    provide { http.Client.Stub(.empty()), client_github.fixture.Signed(.Environment, "ann", "t"), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.set_default_reply(.Some(.BodyErr { status: 200, prefix: std.bytes.of_str("ab"), kind: .Transport("gone") }))
+        assert (try read_start_as("ann", call)) is .Err(error) && error == unreachable()
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+test "a refused write is a rate limit only when its message says so" {
+    let refused = Received { status: 403, headers: http.ClientHeaders.new(), body: .Some(std.bytes.of_str("{}")) }
+    refused.headers.set("x-ratelimit-remaining", "0")?
+    let write = Call.write(.Post, "https://api.github.test/x", "{}")
+    let read = Call.get("https://api.github.test/x")
+    let written = try refused.clone().checked(token(), "ann", write)
+    assert written is .Err(error) && client_github.is_access_refusal(error)
+    let got = try refused.checked(token(), "ann", read)
+    assert got is .Err(error) && client_github.error_status(error) == .Some(429)
 }

@@ -1,0 +1,152 @@
+namespace client_github.actions
+
+priv const JOB_LOG_BYTES: u64 = 1024 * 1024
+priv const LOG_TRUNCATION_MARKER: str = "\n\n[Subspace truncated this log at 1 MB.]\n"
+priv const MAX_LIST_PAGES: u64 = 3
+priv const READ_SCOPE: str = "Actions: read"
+priv const WRITE_SCOPE: str = "Actions: write or workflow"
+
+/// The API address and the account that a request runs as.
+priv struct Acting {
+    api: str
+    login: str
+}
+
+priv fn acting(client: client_github.Client, login: str) -> Acting {
+    Acting { api: client.api_url().to_owned(), login: login.clone() }
+}
+
+priv struct PostRequest {
+    repo: str
+    endpoint: str
+    body: str = "{}"
+    scope: str = WRITE_SCOPE
+}
+
+/// One list to read. An empty `key` says that the answer is the list itself.
+priv struct PageRequest {
+    repo: str
+    endpoint: str
+    key: str = ""
+    query: Vec<(str, str)> = []
+    max_pages: u64 = 1
+}
+
+/// The address of `endpoint` below the repository. Empty, `.` and `..` segments are left out, as
+/// Rust's `url` leaves them out, so no input leads out of the repository.
+priv fn action_url(api: str, repo: str, endpoint: str, query: [(str, str)]) -> str fails { core.http.Error } {
+    let parsed = client_github.Repo.parse(repo)?
+    let segments: Vec<str> = ["repos", parsed.owner.clone(), parsed.name.clone()]
+    for segment in endpoint.split("/") {
+        if !segment.is_empty() && segment != "." && segment != ".." { segments.push(segment.clone()) }
+    }
+    client_github.internal.rest_url(api, segments, query)?
+}
+
+priv fn scope_error(error: core.http.Error, scope: str) -> core.http.Error {
+    match error {
+        .Status { status, message } if status == core.http.status.FORBIDDEN && message.contains("HTTP 403") =>
+            client_github.internal.failed(core.http.status.FORBIDDEN, "GitHub denied this operation. Required permission: $scope."),
+        _ => error.clone(),
+    }
+}
+
+/// The endpoint and query for the jobs of a run: those of `attempt`, or the latest jobs for attempt
+/// 0, which is an attempt that the run did not name.
+priv fn jobs_request(repo: str, run_id: u64, attempt: u64) -> PageRequest {
+    let request = PageRequest { repo: repo.clone(), endpoint: "actions/runs/$run_id/jobs", key: "jobs", max_pages: MAX_LIST_PAGES }
+    if attempt == 0 {
+        request.query.push(("filter", "latest"))
+    } else {
+        // GitHub has no filter for one attempt.
+        request.endpoint = "actions/runs/$run_id/attempts/$attempt/jobs"
+    }
+    request
+}
+
+priv fn first_url(api: str, request: PageRequest) -> str fails { core.http.Error } {
+    let query = request.query.clone()
+    if !query.any({ pair => pair.0 == "per_page" }) { query.push(("per_page", "100")) }
+    action_url(api, request.repo, request.endpoint, query)?
+}
+
+/// The items of one page, and the link to the next.
+priv fn page_items<T: std.Json>(answer: client_github.internal.Answer, key: str) -> (Vec<T>, Option<str>)
+    fails { core.http.Error } {
+    let next = client_github.internal.next_link(answer.headers)
+    if key.is_empty() {
+        let items = std.json.decode_bytes<Vec<T>>(answer.body.view_of()) ?? fail client_github.internal.unexpected("Actions response")
+        return (items, next)
+    }
+    let value = std.json.decode_bytes<std.json.Value>(answer.body.view_of()) ?? fail client_github.internal.unexpected("Actions response")
+    let selected = value.get(key) ?? .Null
+    let items = std.json.decode<Vec<T>>(selected.encode()) ?? fail client_github.internal.unexpected("Actions response")
+    (items, next)
+}
+
+/// One GET as `login`.
+priv fn read(login: str, url: str) -> client_github.internal.Answer needs { client_github.Online } fails { core.http.Error } {
+    client_github.internal.send_one_as(.Some(login.clone()), client_github.internal.Call.get(url))?
+}
+
+priv fn pages<T: std.Json>(by: Acting, request: PageRequest) -> Page<T>
+    needs { client_github.Online }
+    fails { core.http.Error } {
+    client_github.check_login(by.login)?
+    let next: Option<str> = .Some(first_url(by.api, request)?)
+    let items: Vec<T> = []
+    let count: u64 = 0
+    while count < request.max_pages && next is .Some(url) {
+        count += 1
+        client_github.internal.check_page_url(by.api, url)?
+        let answer = read(by.login, url) catch { error => fail scope_error(error, READ_SCOPE) }
+        let (rows, following) = page_items<T>(answer, request.key)?
+        items.append_move(rows)
+        next = following
+    }
+    Page { items, truncated: next.is_some() }
+}
+
+/// One JSON answer below the repository.
+priv fn one<T: std.Json>(by: Acting, repo: str, endpoint: str) -> T
+    needs { client_github.Online }
+    fails { core.http.Error } {
+    client_github.check_login(by.login)?
+    let url = action_url(by.api, repo, endpoint, [])?
+    let answer = read(by.login, url) catch { error => fail scope_error(error, READ_SCOPE) }
+    std.json.decode_bytes<T>(answer.body.view_of()) ?? fail client_github.internal.unexpected("Actions response")
+}
+
+priv fn post(by: Acting, request: PostRequest)
+    needs { client_github.Online }
+    fails { core.http.Error } {
+    client_github.check_login(by.login)?
+    let url = action_url(by.api, request.repo, request.endpoint, [])?
+    let call = client_github.internal.Call.write(.Post, url, request.body)
+    let _ = client_github.internal.send_one_as(.Some(by.login.clone()), call) catch { error => fail scope_error(error, request.scope) }
+}
+
+/// The newest status of one deployment.
+priv fn deployment_status(by: Acting, repo: str, id: u64) -> Option<DeploymentStatus>
+    needs { client_github.Online }
+    fails { core.http.Error } {
+    let request = PageRequest { repo: repo.clone(), endpoint: "deployments/$id/statuses", query: [("per_page", "1")] }
+    let page = pages<DeploymentStatus>(by, request)?
+    page.items.get_cloned(0)
+}
+
+/// The first MB of a job log. GitHub redirects to the text, and the redirect carries no credential.
+priv fn job_log(by: Acting, repo: str, job_id: u64) -> JobLog
+    needs { client_github.Online }
+    fails { core.http.Error } {
+    client_github.check_login(by.login)?
+    let call = client_github.internal.Call {
+        max_bytes: JOB_LOG_BYTES
+        ..client_github.internal.Call.get(action_url(by.api, repo, "actions/jobs/$job_id/logs", [])?, client_github.internal.RAW)
+    }
+    let log = client_github.internal.read_start_as(by.login, call) catch { error => fail scope_error(error, READ_SCOPE) }
+    let truncated = log.end == .Cut
+    let text = std.text.from_utf8_lossy(log.body.view_of())
+    if truncated { text.push(LOG_TRUNCATION_MARKER) }
+    JobLog { text, truncated }
+}

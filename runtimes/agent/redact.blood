@@ -1,0 +1,20 @@
+namespace agent
+
+priv const REDACTED: str = "[redacted]"
+priv const TOKEN_PREFIXES: [str; 6] = ["github_pat_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_"]
+
+/// `text` with each GitHub token replaced.
+pub fn redact(text: str) -> str {
+    let out = text.clone()
+    for prefix in TOKEN_PREFIXES {
+        let from: u64 = 0
+        while (try out.find_from(prefix, from)).ok() is .Some(start) {
+            let bytes: [u8] = out
+            let end = start
+            while end < bytes.len() && (std.text.is_ascii_alnum(bytes[end]) || bytes[end] == '_') { end += 1 }
+            out = "${out[0..start]}$REDACTED${out[end..]}"
+            from = start + REDACTED.len()
+        }
+    }
+    out
+}

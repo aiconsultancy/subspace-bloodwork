@@ -1,0 +1,30 @@
+namespace client_github.actions
+
+priv layer Desktop: client_test_support.Answers {
+    fn reply(request: http.ClientRequest, _earlier: [http.ClientRequest]) -> http.StubReply {
+        let line = client_test_support.line(request)
+        if line == "POST /graphql" && client_test_support.header(request, "authorization") == "Bearer desktop-token" {
+            return client_test_support.json(200, r#"{"data":{"viewer":{"id":"U_desktop","login":"desktop"}}}"#)
+        }
+        if line.starts_with("GET /repos/example/repo/actions/runs?") {
+            return client_test_support.json(200, r#"{"workflow_runs":[]}"#)
+        }
+        client_test_support.json(404, r#"{"message":"Not Found"}"#)
+    }
+}
+
+test "actions page uses the selected regular account and its pinned credential" {
+    provide { http.Client.Stub(.empty()), client_test_support.Mock, Desktop, client_github.fixture.Signed(.SignedIn, "work_emu", "token-a"), std.sys.Clock.Fixed, client_github.Cache.Memory } {
+        client_github.fixture.Tokens.set("desktop", "desktop-token")
+        let work = test_client().pin_work_for(.Some("desktop"))?
+        assert work.login() == "desktop" && work.account_id() == "U_desktop"
+
+        client_github.fixture.Tokens.set("desktop", "replacement-token")
+        assert recent_action_runs(work, "example/repo")?.items.is_empty()
+        let requests = client_test_support.requests()
+        assert requests.len() == 2
+        for i in 0..requests.len() {
+            assert client_test_support.header(requests[i], "authorization") == "Bearer desktop-token"
+        }
+    }
+}

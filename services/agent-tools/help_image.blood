@@ -1,0 +1,105 @@
+/// Bounded help images that a board brings along. Nothing here reads a file or a URL.
+namespace agent_tools
+
+priv const MAX_IMAGES: u64 = 3
+priv const MAX_IMAGE_BYTES: u64 = 524_288
+/// The Base64 length of [[MAX_IMAGE_BYTES]].
+priv const MAX_IMAGE_ENCODED: u64 = 699_052
+priv const MAX_IMAGE_ID_BYTES: u64 = 64
+priv const MAX_CAPTION_BYTES: u64 = 512
+priv const PNG_HEADER: [u8; 8] = b"\x89PNG\r\n\x1a\n"
+
+/// An image that belongs to a board's help.
+@derive(Eq)
+pub struct HelpImage {
+    pub id: str
+    pub caption: str
+    pub media_type: str
+    pub bytes: Vec<u8>
+}
+
+priv fn image_entry(image: HelpImage) -> HelpImageEntry {
+    HelpImageEntry {
+        image_id: image.id.clone(),
+        caption: image.caption.clone(),
+        media_type: image.media_type.clone(),
+        byte_length: image.bytes.len(),
+    }
+}
+
+/// The image as a reply of the help tool, never part of the guide's text.
+pub fn HelpImage.reply(image: HelpImage, board_id: str) -> HelpImageReply fails { Error } {
+    validate_images([image.clone()])?
+    HelpImageReply {
+        kind: .SubspaceBundledHelpImage,
+        board_id: board_id.clone(),
+        image_id: image.id.clone(),
+        caption: image.caption.clone(),
+        media_type: image.media_type.clone(),
+        data: std.enc.base64_str(image.bytes.view_of(), .Standard),
+    }
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum HelpImageReply.Kind {
+    SubspaceBundledHelpImage
+}
+
+/// A checked image reply. A surface that can show images turns it into one.
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct HelpImageReply {
+    pub kind: HelpImageReply.Kind
+    pub board_id: str
+    pub image_id: str
+    pub caption: str
+    pub media_type: str
+    /// Base64.
+    pub data: str
+}
+
+/// Reads the image of a result, only for the help tool and only in its exact form. Every other result
+/// stays text.
+pub fn help_image_reply(tool: str, value: std.json.Value) -> Option<HelpImageReply> {
+    if tool != HELP_TOOL { return .None }
+    let .Some(data) = value.get_view("data") else { return .None }
+    if !data.is_str() || data.len() > MAX_IMAGE_ENCODED { return .None }
+    let reply = (try decoded<HelpImageReply>(value)).ok() ?? return .None
+    let bytes = (try std.enc.base64_decode_vec(reply.data, .Standard)).ok() ?? return .None
+    let valid = is_image_id(reply.board_id) && is_image_id(reply.image_id) && is_caption(reply.caption) &&
+        is_raster(reply.media_type, bytes.view_of())
+    if valid { .Some(reply) } else { .None }
+}
+
+/// Refuses an invalid catalog as a whole, and does not silently show a part of it.
+pub fn validate_images(images: [HelpImage]) fails { Error } {
+    if images.len() > MAX_IMAGES { fail Error.Help { refusal: .TooManyImages } }
+    for i in 0..images.len() {
+        let image = images[i]
+        let repeated = images[0..i].any { earlier => earlier.id == image.id }
+        if repeated || !is_image_id(image.id) || !is_caption(image.caption) ||
+            !is_raster(image.media_type, image.bytes.view_of()) {
+            fail Error.Help { refusal: .InvalidImage { id: image.id.clone() } }
+        }
+    }
+}
+
+priv fn is_image_id(id: str) -> bool {
+    let bytes: [u8] = id
+    !bytes.is_empty() && bytes.len() <= MAX_IMAGE_ID_BYTES &&
+        bytes.all { b => std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) || b == '-' }
+}
+
+priv fn is_caption(caption: str) -> bool {
+    !core.text.trim(caption).is_empty() && caption.len() <= MAX_CAPTION_BYTES
+}
+
+priv fn is_raster(media_type: str, bytes: [u8]) -> bool {
+    if bytes.len() > MAX_IMAGE_BYTES { return false }
+    match media_type {
+        "image/png" => bytes.starts_with(PNG_HEADER),
+        "image/webp" => bytes.len() >= 12 && bytes[0..4] == b"RIFF" && bytes[8..12] == b"WEBP",
+        _ => false,
+    }
+}

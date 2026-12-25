@@ -1,0 +1,104 @@
+/// The two ends of a running chat engine. The panel has an [[Handle]]; the engine has an
+/// [[Link]]. Neither one starts a thread: the host forks the engine in a scope of its own.
+namespace agent
+
+/// The most commands that wait for the engine.
+priv const COMMAND_LIMIT: u64 = 64
+
+/// Why a command was not sent. `"$e"` is the text for the panel.
+@derive(Eq)
+pub enum SendError {
+    /// The runtime stopped. `failure` is what stopped it, when it was not a shutdown.
+    Stopped { engine: str, failure: Option<str> }
+    QueueFull { engine: str }
+}
+
+impl std.Show for SendError {
+    fn show(e: Self, mut out: str) {
+        match e {
+            .Stopped { engine, failure: .Some(failure) } => out.push("$engine is not running. $failure"),
+            .Stopped { engine, failure: .None } => {
+                out.push("$engine is not running. Click Reconnect to start it again.")
+            },
+            .QueueFull { engine } => out.push("$engine's command queue is full or closed. Try again."),
+        }
+    }
+}
+
+/// What every [[Handle]] of one runtime shares.
+priv struct PanelEnd {
+    commands: std.sync.Sink<Command>
+    events: std.sync.Shared<EventQueue>
+}
+
+/// The panel's end. When the last handle closes, the engine sees the end of its commands and stops.
+pub struct Handle {
+    priv end: std.sync.Shared<PanelEnd>
+    priv engine: core.config.ChatEngine
+    priv id: u64
+}
+
+/// The engine's end.
+pub struct Link {
+    priv commands: std.sync.Channel<Command>
+    priv events: std.sync.Shared<EventQueue>
+}
+
+/// Two connected ends for `engine`. Nothing runs yet.
+pub fn connect(engine: core.config.ChatEngine) -> (Handle, Link) {
+    let commands = std.sync.Channel.new<Command>(COMMAND_LIMIT)
+    let events = std.sync.Shared.new(EventQueue.new())
+    let end = std.sync.Shared.new(PanelEnd { commands: commands.sink(), events: events.share() })
+    (Handle { end, engine, id: std.sync.next_unique_id() }, Link { commands, events })
+}
+
+pub fn Handle.share(handle: Handle) -> Handle {
+    Handle { end: handle.end.share(), engine: handle.engine, id: handle.id }
+}
+
+pub fn Handle.close(move handle: Handle) {
+    let Handle { end, .. } = move handle
+    std.sync.Shared.release_with(move end) { move last =>
+        let PanelEnd { commands, events } = move last
+        std.sync.Sink.release(move commands)
+        events.with { queue => queue.abandon() }
+        std.sync.Shared.release_with(move events) { move queue => queue.close() }
+    }
+}
+
+pub fn Handle.send(handle: Handle, move command: Command) fails { SendError } {
+    let engine = handle.engine.label()
+    if handle.is_stopped() {
+        fail .Stopped { engine, failure: handle.with_events { queue => queue.failure() } }
+    }
+    let sent = handle.end.with { end => end.commands.try_send(command.clone()) is .Ok(_) }
+    if !sent { fail .QueueFull { engine } }
+}
+
+pub fn Handle.take_events(handle: Handle) -> Vec<Event> { handle.with_events { queue => queue.take() } }
+
+pub fn Handle.engine(handle: Handle) -> core.config.ChatEngine { handle.engine }
+
+/// Whether the runtime has stopped, after a startup failure or a shutdown.
+pub fn Handle.is_stopped(handle: Handle) -> bool { handle.with_events { queue => queue.is_stopped() } }
+
+pub fn Handle.is_same_runtime(handle: Handle, other: Handle) -> bool { handle.id == other.id }
+
+priv fn Handle.with_events<R>(handle: Handle, body: |EventQueue| -> R from { body }) -> R {
+    handle.end.with { end => end.events.with { queue => body(queue) } }
+}
+
+/// The next command that waits, for an engine that is driven by hand, as in a test of the panel.
+pub fn Link.next_command(link: Link) -> Option<Command> { link.commands.try_recv().ok() }
+
+pub fn Link.with_events<R>(link: Link, body: |EventQueue| -> R from { body }) -> R {
+    link.events.with { queue => body(queue) }
+}
+
+/// Marks the runtime as stopped, so that the panel offers Reconnect.
+pub fn Link.close(move link: Link) {
+    let Link { commands, events } = move link
+    events.with { queue => queue.mark_stopped() }
+    std.sync.Channel.release(move commands)
+    std.sync.Shared.release_with(move events) { move queue => queue.close() }
+}

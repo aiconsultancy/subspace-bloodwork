@@ -1,0 +1,53 @@
+namespace agent
+
+priv fn configured(engine: core.config.ChatEngine) -> core.config.Config {
+    let config = core.config.Config.new()
+    config.chat.engine = engine
+    config
+}
+
+priv fn refusal(config: core.config.Config) -> str {
+    match try check_engine(config) {
+        .Ok(_) => "none",
+        .Err(refusal) => "$refusal",
+    }
+}
+
+test "default chat config cannot start a runtime" {
+    assert refusal(core.config.Config.new()) == "Chat is off. Choose an engine in Settings > Chat."
+}
+
+test "a build without copilot refuses a saved copilot choice before startup" {
+    let config = configured(.Copilot)
+    let text = refusal(config)
+    assert text.contains("Copilot chat is not part of this build of Subspace.")
+    assert text.contains("Your Copilot choice is kept")
+    assert text.contains("choose another engine in Settings > Chat")
+    assert config.chat.engine is .Copilot
+}
+
+test "a build without pi refuses a saved pi choice and keeps it" {
+    let config = configured(.Pi)
+    // The feature being on changes nothing: the engine is not here.
+    config.features.insert("app.pi-chat", true)
+    let text = refusal(config)
+    assert text.contains("Pi chat is not part of this build of Subspace.")
+    assert text.contains("Your Pi choice is kept")
+    assert !text.contains("Enable")
+    assert config.chat.engine is .Pi
+}
+
+test "acp starts only when its feature is on" {
+    let config = configured(.Acp)
+    assert refusal(config).contains("Settings > Experiments")
+    config.features.insert("app.acp-chat", true)
+    assert refusal(config) == "none"
+}
+
+test "acp gate guidance follows the feature lifecycle" {
+    let stable = (EngineRefusal.AcpDisabled { stage: .Stable }).message()
+    let removed = (EngineRefusal.AcpDisabled { stage: .Removed }).message()
+    assert stable.contains("Settings > General")
+    assert !stable.contains("Experiments")
+    assert removed.contains("unavailable") && !removed.contains("Enable")
+}

@@ -1,0 +1,62 @@
+namespace client_github
+
+/// Writes one log record for each request that passes: [[core.http.RequestLine]] with the method,
+/// the host, the path, the status and the time. Provide it over the live layer of `http.Client`.
+///
+/// No record has a header, a query, a body or the text of an error, because that text can hold an
+/// address. A request without a credential is often the target of a redirect, whose address can be
+/// signed, so its record leaves the path out too.
+///
+/// The time of a request in a batch is that of the whole batch.
+pub layer RequestLog: http.Client needs { http.Client, std.Log, std.sys.Clock } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let started = std.sys.Clock.now()
+        let opened = http.Client.open(req) catch {
+            error => {
+                record(req, started, outcome_of(error))
+                fail error
+            },
+        }
+        record(req, started, .Status(opened.status))
+        opened
+    }
+
+    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        let started = std.sys.Clock.now()
+        let results = http.Client.execute_all(reqs, max_in_flight)
+        for i in 0..results.len() {
+            record(reqs[i], started, match results[i] {
+                .Ok(response) => .Status(response.status),
+                .Err(error) => outcome_of(error),
+            })
+        }
+        results
+    }
+
+    ..
+}
+
+priv fn record(request: http.ClientRequest, started: u64, move outcome: core.http.Outcome) needs { std.Log, std.sys.Clock } {
+    let millis = (std.sys.Clock.now() - started) / 1_000_000
+    let line = core.http.RequestLine.new(http.method_name(request.method), request.url, outcome, millis)
+    if !request.headers.contains("authorization") { line.path = "(path not logged)" }
+    line.record()
+}
+
+/// The kind of a failure, in fixed words.
+priv fn outcome_of(error: http.ClientError) -> core.http.Outcome {
+    match error {
+        .Response { status, .. } => .Status(status),
+        .Request { kind, .. } => .Failed(match kind {
+            .InvalidUrl(_) => "invalid address",
+            .InvalidHeader(_) => "invalid header",
+            .Insecure | .Downgrade(_) => "http is not allowed",
+            .BadRedirect(_) | .TooManyRedirects(_) => "bad redirect",
+            .Dns { .. } => "host not found",
+            .Tls { .. } => "TLS failed",
+            .Timeout(_) => "timed out",
+            .Cancelled => "cancelled",
+            .Connect(_) | .Transport(_) | .BodyRead(_) => "connection failed",
+        }),
+    }
+}

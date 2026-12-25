@@ -1,0 +1,42 @@
+namespace client_github.lifecycle
+
+priv const SHA: str = "0123456789abcdef0123456789abcdef01234567"
+
+priv layer Lifecycle: client_test_support.Answers {
+    fn reply(request: http.ClientRequest, _earlier: [http.ClientRequest]) -> http.StubReply {
+        assert client_test_support.header(request, "authorization") == "Bearer test"
+        let line = client_test_support.line(request)
+        assert line.starts_with("GET /repos/owner/repo/")
+        assert line.ends_with("per_page=100")
+        let body = if line.contains("/statuses?") {
+            r#"[{"id":2,"state":"success"},{"id":1,"state":"in_progress"}]"#
+        } else if line.contains("/deployments?") {
+            "[{\"id\":12,\"environment\":\"dev\",\"sha\":\"$SHA\"}]"
+        } else {
+            "[{\"number\":7,\"merge_commit_sha\":\"$SHA\",\"merged_at\":\"2026-11-18T16:00:10Z\",\"base\":{\"repo\":{\"full_name\":\"Owner/Repo\"}},\"body\":\"Closes SUB-7\"}]"
+        }
+        client_test_support.json(200, body)
+    }
+}
+
+test "deployment reads and pull attribution use bounded repository requests" {
+    provide { http.Client.Stub(.empty()), client_test_support.Mock, Lifecycle, client_github.fixture.Signed(.Environment, "ann", "test"), std.sys.Clock.Fixed } {
+        let client = client_github.Client.new().with_api_url("https://api.github.test")
+        let pulls = recent_closed_pulls(client, "ann", "owner/repo")?
+        assert pulls[0].number() == 7
+        assert pulls[0].merged_at().is_some()
+        assert pulls[0].is_merged_into("owner/repo")
+        assert pulls[0].body() == .Some("Closes SUB-7")
+        assert !pulls[0].is_merged_into("owner/other")
+
+        let deployments = recent_deployments(client, "ann", "owner/repo")?
+        let associated = commit_pulls(client, "ann", "owner/repo", deployments[0].sha)?
+        assert associated[0].merge_commit_sha() == .Some(SHA)
+        assert (try commit_pulls(client, "ann", "owner/repo", "main")) is .Err(_)
+        let statuses = deployment_history(client, "ann", "owner/repo", deployments[0].id)?
+        assert statuses.len() == 2
+        assert statuses[0].state == "success"
+        assert statuses[1].state == "in_progress"
+        assert REFRESH_INTERVAL_SECONDS == 600
+    }
+}

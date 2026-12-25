@@ -4,6 +4,7 @@ import { $ } from "bun";
 import { cp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { makeEntries, readAbilities, readCommits, readParity, readPullRequests, root, verifiedExamples } from "./src/data.ts";
+import { readEvaluation } from "./src/evaluation.ts";
 import { renderPages } from "./src/pages.ts";
 
 const dist = join(import.meta.dir, "dist");
@@ -22,6 +23,7 @@ const pages = await renderPages({
   entries,
   examples: await verifiedExamples(entries),
   abilities: await readAbilities(),
+  evaluation: await readEvaluation(commits),
   commit: (await $`git rev-parse ${ref}`.cwd(root).text()).trim(),
   builtAt: new Date(),
   themeScript: (await Bun.file(join(assets, "theme.js")).text()).trim(),

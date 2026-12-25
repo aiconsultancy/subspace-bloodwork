@@ -1,0 +1,115 @@
+namespace client_github.actions
+
+priv fn route(path: str) -> str {
+    match path {
+        "/repos/o/r/actions/workflows" => r#"{"workflows":[{"id":10,"name":"CI","path":".github/workflows/ci.yml","state":"active"}]}"#,
+        "/repos/o/r/actions/runs" => r#"{"workflow_runs":[{"id":20,"name":"CI","workflow_id":10,"run_number":4,"status":"completed","conclusion":"success"}]}"#,
+        "/repos/o/r/actions/runs/20" => r#"{"id":20,"name":"CI","status":"completed","head_commit":{"id":"abc","message":"ship"}}"#,
+        "/repos/o/r/actions/runs/20/jobs" => r#"{"jobs":[{"id":30,"run_id":20,"name":"Build","status":"completed","steps":[{"number":1,"name":"Compile","status":"completed"}]}]}"#,
+        "/repos/o/r/actions/jobs/30/logs" => "line one\nline two\n",
+        "/repos/o/r/contents/.github/workflows/ci.yml" => "on: workflow_dispatch\njobs:\n  build: {}\n",
+        "/repos/o/r/deployments" => r#"[{"id":50,"ref":"main","environment":"prod","payload":{}}]"#,
+        "/repos/o/r/deployments/50/statuses" => r#"[{"id":51,"state":"success"}]"#,
+        "/repos/o/r/releases" => r#"[{"id":60,"tag_name":"v1","draft":false,"prerelease":false}]"#,
+        "/repos/o/r/tags" => r#"[{"name":"v1","commit":{"sha":"abc"}}]"#,
+        _ => "unexpected fixture route",
+    }
+}
+
+priv layer Routes: client_test_support.Answers {
+    fn reply(request: http.ClientRequest, _earlier: [http.ClientRequest]) -> http.StubReply {
+        assert client_test_support.header(request, "authorization") == "Bearer fixture-token"
+        client_test_support.json(200, route(path_of(request)))
+    }
+}
+
+test "workflow run and job reads map offline fixtures" {
+    provide { http.Client.Stub(.empty()), client_test_support.Mock, Routes, client_github.fixture.Signed(.Environment, "ann", "fixture-token"), std.sys.Clock.Fixed, client_github.Cache.Memory, Actions.Live(test_client()) } {
+        assert Actions.workflows("ann", "o/r")?.items[0].id == 10
+        let filters = RunFilters { branch: .Some("main"), status: .Some("success"), actor: .Some("ann") }
+        assert Actions.runs("ann", "o/r", filters)?.items[0].id == 20
+        let run = Actions.run("ann", "o/r", 20)?
+        assert run.head_commit is .Some(commit) && commit.message == "ship"
+        assert Actions.jobs("ann", "o/r", 20)?.items[0].steps.len() == 1
+        assert Actions.job_log("ann", "o/r", 30)?.text.contains("line two")
+        assert Actions.workflow_definition("ann", "o/r", "abc", ".github/workflows/ci.yml")? is .Readable(_)
+    }
+}
+
+test "deployments releases and tags map offline fixtures" {
+    provide { http.Client.Stub(.empty()), client_test_support.Mock, Routes, client_github.fixture.Signed(.Environment, "ann", "fixture-token"), std.sys.Clock.Fixed, client_github.Cache.Memory, Actions.Live(test_client()) } {
+        let deployments = Actions.deployments("ann", "o/r", .Some("prod"))?
+        assert deployments.items[0].latest_status is .Some(status) && status.state == "success"
+        assert Actions.releases("ann", "o/r")?.items[0].tag_name == "v1"
+        assert Actions.tags("ann", "o/r")?.items[0].name == "v1"
+    }
+}
+
+priv layer Pending: client_test_support.Answers {
+    fn reply(request: http.ClientRequest, _earlier: [http.ClientRequest]) -> http.StubReply {
+        assert client_test_support.line(request).contains("/actions/runs/20/pending_deployments")
+        client_test_support.json(200, r#"[{"environment":{"id":40,"name":"prod"},"wait_timer":30,"wait_timer_started_at":"2026-10-24T08:00:00Z","reviewers":[{"type":"Team","reviewer":{"id":7,"name":"Release team","slug":"release-team"}},{"type":"User","reviewer":{"login":"ann"}}],"current_user_can_approve":true}]"#)
+    }
+}
+
+test "pending reviews accept integer timer and user or team reviewers" {
+    provide { http.Client.Stub(.empty()), client_test_support.Mock, Pending, client_github.fixture.Signed(.Environment, "ann", "fixture-token"), std.sys.Clock.Fixed, client_github.Cache.Memory, Actions.Live(test_client()) } {
+        let pending = Actions.pending_deployments("ann", "o/r", 20)?
+        assert pending[0].current_user_can_approve
+        assert pending[0].wait_timer == 30
+        assert pending[0].wait_timer_started_at == .Some("2026-10-24T08:00:00Z")
+        let .Some(team) = pending[0].reviewers[0].reviewer else {
+            assert false
+            return
+        }
+        assert team.slug == .Some("release-team")
+        assert team.login == .None
+        assert pending[0].reviewers[1].reviewer is .Some(user) && user.login == .Some("ann")
+    }
+}
+
+priv layer Policies: client_test_support.Answers {
+    fn reply(request: http.ClientRequest, _earlier: [http.ClientRequest]) -> http.StubReply {
+        assert client_test_support.line(request).contains("/environments?")
+        client_test_support.json(200, r#"{"environments":[{"id":40,"name":"prod","deployment_branch_policy":{"protected_branches":true,"custom_branch_policies":false},"protection_rules":[{"id":1,"type":"wait_timer","wait_timer":30},{"id":2,"type":"required_reviewers","reviewers":[{"type":"Team","reviewer":{"name":"Release team","slug":"release-team"}}]}]},{"id":41,"name":"test","deployment_branch_policy":null,"protection_rules":[]}]}"#)
+    }
+}
+
+test "environment policies are nested and nullable" {
+    provide { http.Client.Stub(.empty()), client_test_support.Mock, Policies, client_github.fixture.Signed(.Environment, "ann", "fixture-token"), std.sys.Clock.Fixed, client_github.Cache.Memory, Actions.Live(test_client()) } {
+        let environments = Actions.environments("ann", "o/r")?
+        let environment = environments.items[0]
+        assert environment.deployment_branch_policy is .Some(policy) && policy.protected_branches
+        assert environment.protection_rules[0].wait_timer == .Some(30)
+        assert environment.protection_rules[1].reviewers[0].reviewer is .Some(reviewer) && reviewer.slug == .Some("release-team")
+        assert environments.items[1].deployment_branch_policy.is_none()
+    }
+}
+
+priv layer Attempts: client_test_support.Answers {
+    fn reply(request: http.ClientRequest, _earlier: [http.ClientRequest]) -> http.StubReply {
+        let (id, attempt): (u64, u64) = match path_of(request) {
+            "/repos/o/r/actions/runs/20/attempts/1/jobs" => (31, 1),
+            "/repos/o/r/actions/runs/20/jobs" => (32, 2),
+            _ => return client_test_support.json(404, r#"{"message":"Not Found"}"#),
+        }
+        client_test_support.json(200, "{\"jobs\":[{\"id\":$id,\"run_id\":20,\"run_attempt\":$attempt,\"name\":\"Build\"}]}")
+    }
+}
+
+test "an attempts jobs come from that attempt and attempt zero reads the latest" {
+    provide { http.Client.Stub(.empty()), client_test_support.Mock, Attempts, client_github.fixture.Signed(.Environment, "ann", "fixture-token"), std.sys.Clock.Fixed, client_github.Cache.Memory, Actions.Live(test_client()) } {
+        let first = Actions.attempt_jobs("ann", "o/r", 20, 1)?
+        std.test.assert_eq("attempt 1's jobs, not the newest", first.items[0].id, 31)
+        let latest = Actions.attempt_jobs("ann", "o/r", 20, 0)?
+        assert latest.items[0].id == 32
+        let unnamed = Actions.jobs("ann", "o/r", 20)?
+        assert unnamed.items[0].id == 32
+        let requests = client_test_support.requests()
+        let attempt_read = client_test_support.line(requests[0])
+        assert attempt_read.contains("/runs/20/attempts/1/jobs?")
+        // GitHub has no filter for one attempt.
+        assert !attempt_read.contains("filter=")
+        assert client_test_support.line(requests[1]).contains("/runs/20/jobs?filter=latest")
+    }
+}

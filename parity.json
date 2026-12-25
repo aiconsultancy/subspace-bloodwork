@@ -42,9 +42,9 @@
       "package": "client-github",
       "rust_lines": 17306,
       "rust_tests": 224,
-      "ported_tests": 78,
+      "ported_tests": 105,
       "status": "partial",
-      "note": "Not ported: Actions, lifecycle, Copilot agents, issue reports and package downloads. clients/github/README.md lists the modules."
+      "note": "Not ported: package downloads. Deferred, and still counted here: the Copilot agent modules (38 tests), which only the Copilot Agents Space and the Copilot engine use. Issue reports (20 tests) serve only the deferred host/report-issue. clients/github/README.md lists the modules."
     },
     {
       "name": "subspace-client-test-support",
@@ -136,9 +136,9 @@
       "package": "agent",
       "rust_lines": 20399,
       "rust_tests": 245,
-      "ported_tests": 0,
-      "status": "todo",
-      "note": "Active for the ACP engine. Deferred, and still counted here: the Copilot engine and its SDK, an off-by-default build feature: 39 whole files (7435 lines, 103 tests), and 11 tests in shared files. Also deferred: the Pi engine, which can come later through an ACP shim: 10 whole files (2602 lines, 28 tests), and 2 tests in runtime.rs. ACP needs library.rs, protocol.rs and fixture_tests.rs from the pi folder."
+      "ported_tests": 9,
+      "status": "partial",
+      "note": "Ported: the interface between the chat panel and the engine. The ACP engine is not. Active for the ACP engine. Deferred, and still counted here: the Copilot engine and its SDK, an off-by-default build feature: 39 whole files (7435 lines, 103 tests), and 11 tests in shared files. Also deferred: the Pi engine, which can come later through an ACP shim: 10 whole files (2602 lines, 28 tests), and 2 tests in runtime.rs. ACP needs library.rs, protocol.rs and fixture_tests.rs from the pi folder. Also deferred: native canvases, which only Copilot can open: canvas.rs and the canvas folder, 6 whole files (780 lines, 9 tests)."
     },
     {
       "name": "subspace-account",
@@ -167,8 +167,8 @@
       "package": "agent-tools",
       "rust_lines": 3411,
       "rust_tests": 46,
-      "ported_tests": 0,
-      "status": "todo"
+      "ported_tests": 46,
+      "status": "ported"
     },
     {
       "name": "subspace-auth-return",

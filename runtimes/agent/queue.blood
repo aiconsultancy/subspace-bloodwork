@@ -1,0 +1,217 @@
+/// The events that wait for the panel.
+namespace agent
+
+/// The most events that wait. Final events then hold the runtime back; streamed text is dropped, as the
+/// complete row follows.
+priv const EVENT_LIMIT: u64 = 256
+/// The most streamed text in one event, and in one unfinished word.
+priv const DELTA_LIMIT: u64 = 65_536
+
+/// The unfinished word of one stream. A chat's reply and its reasoning have one each.
+priv struct OpenWord {
+    chat: ChatId
+    thinking: bool
+    text: str
+}
+
+priv struct Waiting {
+    items: Vec<Event> = []
+    words: Vec<OpenWord> = []
+    secrets: Vec<core.Secret> = []
+    stopped: bool = false
+    /// No panel takes events any more.
+    abandoned: bool = false
+    /// Why the runtime stopped, redacted.
+    failure: Option<str> = .None
+}
+
+/// Bounded, and redacted on the way in: no text reaches the panel with a credential that the runtime
+/// knows.
+pub struct EventQueue {
+    priv waiting: std.sync.Mutex<Waiting>
+    /// Holds one item when the panel took events since a full queue was last seen.
+    priv space: std.sync.Channel<()>
+}
+
+pub fn EventQueue.new() -> EventQueue {
+    EventQueue { waiting: std.sync.Mutex.new(Waiting {}), space: std.sync.Channel.new<()>(1) }
+}
+
+pub fn EventQueue.close(move queue: EventQueue) {
+    let EventQueue { waiting, space } = move queue
+    let _ = std.sync.Mutex.into_inner(move waiting)
+    std.sync.Channel.release(move space)
+}
+
+/// Adds an event. It waits while the queue is full of events that cannot be dropped. The event is lost
+/// when no panel is left to take it, or when the runtime is cancelled.
+pub fn EventQueue.push(queue: EventQueue, event: Event) {
+    let clean = queue.waiting.with { mut w =>
+        if ends_stream(event) is .Some(chat) { w.words.retain { word => word.chat != chat } }
+        w.sanitized(event)
+    }
+    loop {
+        let added = queue.waiting.with { mut w =>
+            if w.items.len() >= EVENT_LIMIT { w.drop_oldest_delta() }
+            let room = w.items.len() < EVENT_LIMIT
+            if room && !w.abandoned { w.items.push(clean.clone()) }
+            room || w.abandoned
+        }
+        if added { return }
+        try { queue.space.recv()? } catch { std.sync.ChannelClosed => return }
+    }
+}
+
+/// Adds streamed text, up to its last complete word. The rest waits, so a credential that arrives in
+/// pieces is never shown a piece at a time.
+pub fn EventQueue.push_delta(queue: EventQueue, chat: ChatId, kind: EntryKind, text: str) {
+    queue.waiting.with { mut w =>
+        let .Some(words) = w.completed_words(chat, kind is .Thinking, text) else { return }
+        if w.items.len() > 0 {
+            let last = w.items.len() - 1
+            if w.items[last] is .Chat { chat: open, event: .Delta { kind: before, text: shown } } &&
+                open == chat && before == kind && shown.len() + words.len() <= DELTA_LIMIT {
+                w.items[last] = Event.in_chat(chat, .Delta { kind, text: "$shown$words" })
+                return
+            }
+        }
+        if w.items.len() < EVENT_LIMIT && words.len() <= DELTA_LIMIT {
+            w.items.push(Event.in_chat(chat, .Delta { kind, text: words }))
+        }
+    }
+}
+
+/// Every event that waits, in order.
+pub fn EventQueue.take(queue: EventQueue) -> Vec<Event> {
+    let taken = queue.waiting.with { mut w => std.mem.take(mut w.items) }
+    let _ = queue.space.try_send(())
+    taken
+}
+
+/// Tells the runtime that no panel takes events any more, so that it does not wait for one.
+pub fn EventQueue.abandon(queue: EventQueue) {
+    queue.waiting.with { mut w => w.abandoned = true }
+    queue.space.close()
+}
+
+/// Reports the failure that stops the runtime, and keeps it for a command sent afterwards.
+pub fn EventQueue.fail_with(queue: EventQueue, message: str) {
+    queue.waiting.with { mut w => w.failure = .Some(w.redacted(message)) }
+    queue.push(.Error { message: message.clone() })
+}
+
+pub fn EventQueue.failure(queue: EventQueue) -> Option<str> { queue.waiting.with { mut w => w.failure.clone() } }
+
+pub fn EventQueue.mark_stopped(queue: EventQueue) { queue.waiting.with { mut w => w.stopped = true } }
+
+pub fn EventQueue.is_stopped(queue: EventQueue) -> bool { queue.waiting.with { mut w => w.stopped } }
+
+/// Masks `secret` in every later event.
+pub fn EventQueue.remember_secret(queue: EventQueue, secret: core.Secret) {
+    if secret.expose().is_empty() { return }
+    queue.waiting.with { mut w => w.secrets.push(secret.clone()) }
+}
+
+/// Whether `text` holds a credential: one that the runtime knows, or text that looks like one.
+pub fn EventQueue.has_secret(queue: EventQueue, text: str) -> bool {
+    agent_tools.secrets.looks_like_credential(text) ||
+        queue.waiting.with { mut w => w.secrets.any { secret => text.contains(secret.expose()) } }
+}
+
+/// The chat whose stream `event` ends, when it is a final row.
+priv fn ends_stream(event: Event) -> Option<ChatId> {
+    match event {
+        .Chat { chat, event: .Entry { .. } | .History { .. } | .TurnDone } => .Some(chat),
+        _ => .None,
+    }
+}
+
+priv fn is_delta(event: Event) -> bool { event is .Chat { event: .Delta { .. }, .. } }
+
+priv fn Waiting.drop_oldest_delta(mut w: Waiting) {
+    let dropped = false
+    w.items.retain { item =>
+        let keep = dropped || !is_delta(item)
+        if !keep { dropped = true }
+        keep
+    }
+}
+
+priv fn Waiting.redacted(w: Waiting, text: str) -> str {
+    let out = redact(text)
+    for secret in w.secrets { out = out.replace(secret.expose(), REDACTED) }
+    out
+}
+
+/// The complete words of a stream after `text`, redacted, or `.None` while a word still arrives.
+priv fn Waiting.completed_words(mut w: Waiting, chat: ChatId, thinking: bool, text: str) -> Option<str> {
+    let at = w.words.find_index({ word => word.chat == chat && word.thinking == thinking }) ?? {
+        w.words.push(OpenWord { chat, thinking, text: "" })
+        w.words.len() - 1
+    }
+    w.words[at].text.push(text)
+    let pending = w.words[at].text.clone()
+    if pending.len() > DELTA_LIMIT {
+        w.words[at].text = ""
+        return .None
+    }
+    let end: u64 = 0
+    for (i, c) in pending.char_indices() {
+        if std.text.is_whitespace(c) { end = i + pending.decode_char(i).len }
+    }
+    if end == 0 { return .None }
+    w.words[at].text = pending[end..].clone()
+    let complete = pending[0..end].clone()
+    .Some(w.redacted(complete))
+}
+
+priv fn Waiting.sanitized(w: Waiting, event: Event) -> Event {
+    match event {
+        .Chat { chat, event: said } => .Chat { chat, event: w.sanitized_chat(said) },
+        .Error { message } => .Error { message: w.redacted(message) },
+        .Notice { message } => .Notice { message: w.redacted(message) },
+        .Models { models } => .Models {
+            models: [ModelChoice { label: w.redacted(model.label), ..model.clone() } for model in models],
+        },
+        .Sessions { sessions } => .Sessions {
+            sessions: [agent_model.SessionSummary { title: w.redacted(s.title), ..s.clone() } for s in sessions],
+        },
+        .Commands { commands } => .Commands {
+            commands: [SlashCommand { description: w.redacted(c.description), ..c.clone() } for c in commands],
+        },
+        .Restore { .. } => event.clone(),
+    }
+}
+
+priv fn Waiting.sanitized_chat(w: Waiting, event: ChatEvent) -> ChatEvent {
+    match event {
+        .Error { message } => .Error { message: w.redacted(message) },
+        .SelectedModel { model, effort } => .SelectedModel { model: w.redacted(model), effort: effort.clone() },
+        .Title { title } => .Title { title: w.redacted(title) },
+        .Delta { kind, text } => .Delta { kind, text: w.redacted(text) },
+        .Entry { entry } => .Entry { entry: w.sanitized_row(entry) },
+        .History { entries } => .History { entries: [w.sanitized_row(entry) for entry in entries] },
+        .Approval { request_id, summary } => .Approval { request_id: request_id.clone(), summary: w.redacted(summary) },
+        .Ready { .. } | .TurnDone | .AttachmentsAccepted { .. } | .ModelConfirmed { .. } | .Usage { .. } => event.clone(),
+    }
+}
+
+/// Every text that a row shows, also the title, the arguments and the result of a tool call.
+priv fn Waiting.sanitized_row(w: Waiting, row: TranscriptEntry) -> TranscriptEntry {
+    let entry: Entry = match row.entry {
+        .User { text } => .User { text: w.redacted(text) },
+        .Assistant { text } => .Assistant { text: w.redacted(text) },
+        .Info { text } => .Info { text: w.redacted(text) },
+        .Thinking { text } => .Thinking { text: w.redacted(text) },
+        .Tool { call } => .Tool {
+            call: ToolCall {
+                call_id: call.call_id.clone(),
+                title: w.redacted(call.title),
+                detail: w.redacted(call.detail),
+                status: call.status,
+                result: w.redacted(call.result),
+            },
+        },
+    }
+    TranscriptEntry { id: row.id.clone(), entry }
+}

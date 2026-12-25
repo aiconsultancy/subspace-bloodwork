@@ -1,4 +1,4 @@
-/// Checks of input. A check that fails gives an [[Error.Status]] with status 400.
+/// Checks of input. A check that fails gives an [[core.http.Error.Status]] with status 400.
 namespace client_github
 
 /// One more than the largest issue number.
@@ -37,9 +37,9 @@ priv fn is_repo_part(part: str) -> bool {
     !part.is_empty() && part != "." && part != ".." && all_bytes(part, { b => std.text.is_ascii_alnum(b) || b == '.' || b == '_' || b == '-' })
 }
 
-pub fn Repo.parse(value: str) -> Repo fails { Error } {
-    let parts = value.split_once("/") ?? fail Error.invalid("repo must be owner/name.")
-    if !is_repo_part(parts.before) || !is_repo_part(parts.after) { fail Error.invalid("repo must be owner/name.") }
+pub fn Repo.parse(value: str) -> Repo fails { core.http.Error } {
+    let parts = value.split_once("/") ?? fail invalid("repo must be owner/name.")
+    if !is_repo_part(parts.before) || !is_repo_part(parts.after) { fail invalid("repo must be owner/name.") }
     Repo { owner: parts.before.clone(), name: parts.after.clone() }
 }
 
@@ -51,41 +51,41 @@ pub struct ItemRef {
 }
 
 /// Reads the key of an [[Item]].
-pub fn ItemRef.parse(key: str) -> ItemRef fails { Error } {
-    let parts = key.rsplit_once("#") ?? fail Error.invalid("key must be owner/name#number.")
+pub fn ItemRef.parse(key: str) -> ItemRef fails { core.http.Error } {
+    let parts = key.rsplit_once("#") ?? fail invalid("key must be owner/name#number.")
     let repo = Repo.parse(parts.before)?
     let digits = parts.after.len() <= MAX_KEY_NUMBER_LENGTH && all_bytes(parts.after, { b => std.text.is_ascii_digit(b) })
     let number = if digits { std.num.parse_u64(parts.after) ?? 0 } else { 0 }
-    if number == 0 || number >= MAX_NUMBER.to_u64() { fail Error.invalid("number must be a positive integer.") }
+    if number == 0 || number >= MAX_NUMBER.to_u64() { fail invalid("number must be a positive integer.") }
     ItemRef { repo, number: number.to_u32() }
 }
 
 /// A gh login: letters, digits and hyphens, and `_` for an EMU login, at most 39 characters.
-pub fn check_login(value: str) fails { Error } {
+pub fn check_login(value: str) fails { core.http.Error } {
     let valid = value.len() <= MAX_LOGIN_LENGTH
         && !value.is_empty()
         && std.text.is_ascii_alnum(value.byte(0))
         && all_bytes(value, { b => std.text.is_ascii_alnum(b) || b == '_' || b == '-' })
-    if !valid { fail Error.invalid("account must be a GitHub login.") }
+    if !valid { fail invalid("account must be a GitHub login.") }
 }
 
 /// A review or comment body: at most 64 KB, and not blank when it is required.
-pub fn check_body(body: str, required: bool) fails { Error } {
-    if body.len() > MAX_BODY_BYTES { fail Error.invalid("body must be at most 64 KB.") }
-    if required && core.text.trim(body).is_empty() { fail Error.invalid("body must not be empty.") }
+pub fn check_body(body: str, required: bool) fails { core.http.Error } {
+    if body.len() > MAX_BODY_BYTES { fail invalid("body must be at most 64 KB.") }
+    if required && core.text.trim(body).is_empty() { fail invalid("body must not be empty.") }
 }
 
 /// Only an approval can have an empty body.
-pub fn check_review_body(event: ReviewEvent, body: str) fails { Error } { check_body(body, event != .Approve)? }
+pub fn check_review_body(event: ReviewEvent, body: str) fails { core.http.Error } { check_body(body, event != .Approve)? }
 
 /// Each login once, in order. `field` names the list in a message.
-pub fn check_logins(field: str, logins: [str]) -> Vec<str> fails { Error } {
+pub fn check_logins(field: str, logins: [str]) -> Vec<str> fails { core.http.Error } {
     if logins.len() > MAX_ASSIGNEE_CHANGES {
-        fail Error.invalid("$field must be a list of at most $MAX_ASSIGNEE_CHANGES logins.")
+        fail invalid("$field must be a list of at most $MAX_ASSIGNEE_CHANGES logins.")
     }
     let unique: Vec<str> = []
     for login in logins {
-        check_login(login) catch { _ => fail Error.invalid("$field contains an invalid login.") }
+        check_login(login) catch { _ => fail invalid("$field contains an invalid login.") }
         if !unique.contains(login) { unique.push(login.clone()) }
     }
     unique
@@ -96,8 +96,8 @@ pub fn is_sha(value: str) -> bool {
     value.len() == SHA_LENGTH && all_bytes(value, { b => std.text.is_ascii_digit(b) || (b >= 'a' && b <= 'f') })
 }
 
-pub fn check_sha(value: str) fails { Error } {
-    if !is_sha(value) { fail Error.invalid("ref must be a 40-character commit SHA.") }
+pub fn check_sha(value: str) fails { core.http.Error } {
+    if !is_sha(value) { fail invalid("ref must be a 40-character commit SHA.") }
 }
 
 /// Whether `text` has a Unicode control character.
@@ -117,14 +117,14 @@ pub fn char_count(text: str) -> u64 {
 
 /// A relative repository path: no leading slash, no backslash, no control characters and no empty,
 /// `.` or `..` segment.
-pub fn check_path(value: str) fails { Error } {
+pub fn check_path(value: str) fails { core.http.Error } {
     if value.is_empty() || char_count(value) > MAX_PATH_LENGTH {
-        fail Error.invalid("path must be 1 to $MAX_PATH_LENGTH characters.")
+        fail invalid("path must be 1 to $MAX_PATH_LENGTH characters.")
     }
     if value.starts_with("/") || value.contains("\\") || has_control(value) {
-        fail Error.invalid("path must be a relative repository path.")
+        fail invalid("path must be a relative repository path.")
     }
     if value.split("/").any({ part => part.is_empty() || part == "." || part == ".." }) {
-        fail Error.invalid("path must not contain empty, . or .. segments.")
+        fail invalid("path must not contain empty, . or .. segments.")
     }
 }

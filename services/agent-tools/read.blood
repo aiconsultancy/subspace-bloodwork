@@ -1,0 +1,14 @@
+/// A read tool: one typed request, one service call, no approval.
+namespace agent_tools
+
+/// Decodes the request and answers it, unless the call is cancelled. `Request` is a strict enum
+/// (`@std.Json(tag: "action", deny_unknown_fields)`), so an unknown action or field is refused before
+/// `read` runs. A `read` that can stop part of the way asks [[CallMonitor.cancelled]] itself.
+pub fn read_call<Request: std.Json>(
+    invocation: Invocation,
+    read: Request -> std.json.Value from { read } fails E,
+) -> std.json.Value needs { CallMonitor } fails { Error, E } {
+    let request = decoded<Request>(invocation.arguments)?
+    if CallMonitor.cancelled(invocation.id) { fail Error.ReadCancelled }
+    read(request)?
+}

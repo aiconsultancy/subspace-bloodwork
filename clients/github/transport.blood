@@ -8,13 +8,7 @@ pub const JSON: str = "application/vnd.github+json"
 pub const RAW: str = "application/vnd.github.raw+json"
 pub const API_VERSION: str = "2022-11-28"
 
-/// The most bytes of a JSON answer. The pulls files API reaches a few megabytes with patches.
-pub const MAX_BODY_BYTES: u64 = 64 * 1024 * 1024
 priv const MAX_GRAPHQL_BYTES: u64 = 10 * 1024 * 1024
-/// GitHub's message is read from a failed answer of at most this size.
-priv const MAX_ERROR_BYTES: u64 = 64 * 1024
-/// For one call with all its redirects.
-pub const TIMEOUT_MS: u64 = 30_000
 priv const MAX_REDIRECTS: u64 = 10
 /// How much [[exchange_partial]] reads at once.
 priv const CHUNK_BYTES: u64 = 16 * 1024
@@ -29,12 +23,12 @@ pub struct Call {
     pub headers: Vec<(str, str)>
     /// JSON text.
     pub body: Option<str> = .None
-    pub max_bytes: u64 = MAX_BODY_BYTES
+    pub max_bytes: u64 = core.http.MAX_BODY_BYTES
     pub api: Api = .Rest
     /// How many redirects a GET follows. With 0 the caller gets the redirect itself.
     pub redirects: u64 = MAX_REDIRECTS
     /// For the call with all its redirects.
-    pub timeout_ms: u64 = TIMEOUT_MS
+    pub timeout_ms: u64 = core.http.TIMEOUT_MS
 }
 
 pub fn Call.get(url: str, accept: str = JSON, version: str = API_VERSION) -> Call {
@@ -82,7 +76,7 @@ pub struct Answer {
 }
 
 /// GitHub did not answer. The cause stays out of the message, because it can hold a URL.
-pub fn unreachable() -> client_github.Error { .Network("GitHub could not be reached.") }
+pub fn unreachable() -> core.http.Error { .Network("GitHub could not be reached.") }
 
 priv fn request(call: Call, url: str, authorization: Option<core.Secret>, timeout_ms: u64) -> http.ClientRequest
     fails { http.InvalidHeader } {
@@ -96,7 +90,7 @@ priv fn request(call: Call, url: str, authorization: Option<core.Secret>, timeou
     request.with_timeout(timeout).with_max_response_bytes(call.max_bytes)
 }
 
-priv fn received(move result: Result<http.ClientResponse, http.ClientError>) -> Received fails { client_github.Error } {
+priv fn received(move result: Result<http.ClientResponse, http.ClientError>) -> Received fails { core.http.Error } {
     match move result {
         .Ok(response) => {
             let http.ClientResponse { status, headers, body, .. } = move response
@@ -108,7 +102,7 @@ priv fn received(move result: Result<http.ClientResponse, http.ClientError>) -> 
 }
 
 /// The address that `from` redirects to.
-priv fn redirect_target(from: str, headers: http.ClientHeaders) -> str fails { client_github.Error } {
+priv fn redirect_target(from: str, headers: http.ClientHeaders) -> str fails { core.http.Error } {
     let .Some(location) = headers.get("location") else { fail unreachable() }
     let base = std.url.parse(from) ?? fail unreachable()
     let next = base.resolve(location) ?? fail unreachable()
@@ -118,8 +112,15 @@ priv fn redirect_target(from: str, headers: http.ClientHeaders) -> str fails { c
     href[0..(href.find("#") ?? href.len())].clone()
 }
 
+/// What is left of the time of `call`, in milliseconds.
+priv fn time_left(call: Call, started: u64) -> u64 needs { std.sys.Clock } fails { core.http.Error } {
+    let spent = (std.sys.Clock.now() - started) / 1_000_000
+    if spent >= call.timeout_ms { fail unreachable() }
+    call.timeout_ms - spent
+}
+
 /// Follows the redirects of a GET, without the credential.
-priv fn follow(call: Call, move first: Received, started: u64) -> Received needs { http.Client, std.sys.Clock } fails { client_github.Error } {
+priv fn follow(call: Call, move first: Received, started: u64) -> Received needs { http.Client, std.sys.Clock } fails { core.http.Error } {
     let current = move first
     if call.redirects == 0 { return current }
     let url = call.url.clone()
@@ -128,10 +129,7 @@ priv fn follow(call: Call, move first: Received, started: u64) -> Received needs
         if hops == call.redirects { fail unreachable() }
         hops += 1
         url = redirect_target(url, current.headers)?
-        let spent = (std.sys.Clock.now() - started) / 1_000_000
-        if spent >= call.timeout_ms { fail unreachable() }
-        let left = call.timeout_ms - spent
-        let next = request(call, url, .None, left) ?? fail unreachable()
+        let next = request(call, url, .None, time_left(call, started)?) ?? fail unreachable()
         current = received(try http.Client.execute(next))?
     }
     current
@@ -143,22 +141,24 @@ priv struct Message {
 }
 
 /// Passes a success on and maps anything else to an error.
-pub fn Received.checked(move received: Received, credential: client_github.Credential, account: str, call: Call) -> Answer
-    fails { client_github.Error } {
+pub fn Received.checked(move received: Received, credential: core.credentials.Credential, account: str, call: Call) -> Answer
+    fails { core.http.Error } {
     let Received { status, headers, body } = move received
-    if status >= 200 && status < 300 {
+    if core.http.status.is_success(status) {
         let .Some(bytes) = move body else {
             if call.api == .GraphQl { fail unexpected("response") }
-            fail failed(413, "The file is larger than ${call.max_bytes / 1024 / 1024} MB.")
+            fail failed(core.http.status.PAYLOAD_TOO_LARGE, "The file is larger than ${call.max_bytes / 1024 / 1024} MB.")
         }
         return Answer { status, headers, body: bytes, account: account.clone() }
     }
-    if status == 401 { fail rejected(credential, account) }
+    if status == core.http.status.UNAUTHORIZED { fail rejected(credential, account) }
     let text = body ?? []
-    let message = if text.len() > MAX_ERROR_BYTES { "" } else {
+    let message = if text.len() > core.http.ERROR_BODY_BYTES { "" } else {
         (std.json.decode_bytes<Message>(text) ?? Message {}).message ?? ""
     }
-    if status == 400 { fail failed(400, message) }
+    if status == core.http.status.BAD_REQUEST { fail failed(core.http.status.BAD_REQUEST, message) }
+    // As in Rust, only the message of a refused REST write can say that it was a rate limit.
+    if call.api == .Rest && call.method != .Get { fail http_failure(account, .Rest, Failure { status, message }) }
     fail http_failure(account, call.api, Failure {
         status
         remaining: headers.get("x-ratelimit-remaining")
@@ -170,7 +170,7 @@ pub fn Received.checked(move received: Received, credential: client_github.Crede
 
 /// Sends each call once with `credential`, as one batch, and gives what came back in the order of
 /// `calls`.
-pub fn exchange(credential: client_github.Credential, calls: [Call]) -> Vec<Result<Received, client_github.Error>>
+pub fn exchange(credential: core.credentials.Credential, calls: [Call]) -> Vec<Result<Received, core.http.Error>>
     needs { http.Client, std.sys.Clock } {
     let started = std.sys.Clock.now()
     let requests: Vec<http.ClientRequest> = []
@@ -179,7 +179,7 @@ pub fn exchange(credential: client_github.Credential, calls: [Call]) -> Vec<Resu
         let ready = request(call, call.url, .Some(credential.authorization()), call.timeout_ms) ?? return [.Err(unreachable()) for _ in calls]
         requests.push(ready)
     }
-    let answers: Vec<Result<Received, client_github.Error>> = []
+    let answers: Vec<Result<Received, core.http.Error>> = []
     let at: u64 = 0
     for result in move http.Client.execute_all(requests, 0) {
         answers.push(try { follow(calls[at], received(move result)?, started)? })
@@ -207,15 +207,30 @@ pub struct Partial {
     pub end: BodyEnd
 }
 
-/// Sends `call` once with `credential` and keeps what came of the body. No redirect is followed. It
-/// fails only when no status came.
-pub fn exchange_partial(credential: client_github.Credential, call: Call) -> Partial
-    needs { http.Client }
-    fails { client_github.Error } {
-    let ready = request(call, call.url, .Some(credential.authorization()), call.timeout_ms) ?? fail unreachable()
+/// Sends `call` once with `credential` and keeps what came of the body. A GET follows redirects as
+/// [[exchange]] does, without the credential. It fails only when no status came.
+pub fn exchange_partial(credential: core.credentials.Credential, call: Call) -> Partial
+    needs { http.Client, std.sys.Clock }
+    fails { core.http.Error } {
+    let started = std.sys.Clock.now()
+    let first = request(call, call.url, .Some(credential.authorization()), call.timeout_ms) ?? fail unreachable()
+    let current = read_partial(first, call.max_bytes)?
+    let url = call.url.clone()
+    let hops: u64 = 0
+    while call.method == .Get && call.redirects > 0 && http.is_redirect(current.status) {
+        if hops == call.redirects { fail unreachable() }
+        hops += 1
+        url = redirect_target(url, current.headers)?
+        let next = request(call, url, .None, time_left(call, started)?) ?? fail unreachable()
+        current = read_partial(next, call.max_bytes)?
+    }
+    current
+}
+
+priv fn read_partial(move request: http.ClientRequest, max_bytes: u64) -> Partial needs { http.Client } fails { core.http.Error } {
     // One byte more shows that there is more.
-    let limit = call.max_bytes + 1
-    let opened = http.Client.open(ready.with_max_response_bytes(limit)) ?? fail unreachable()
+    let limit = max_bytes + 1
+    let opened = http.Client.open(request.with_max_response_bytes(limit)) ?? fail unreachable()
     let (status, headers, handle) = http.OpenedResponse.into_parts(move opened)
     defer http.Client.close_body_quiet(move handle)
     let body: Vec<u8> = []
@@ -228,7 +243,7 @@ pub fn exchange_partial(credential: client_github.Credential, call: Call) -> Par
         }
         body.push_bytes(chunk.data.view_of())
         if body.len() == limit {
-            body.truncate(call.max_bytes)
+            body.truncate(max_bytes)
             end = .Cut
             break
         }
@@ -237,24 +252,61 @@ pub fn exchange_partial(credential: client_github.Credential, call: Call) -> Par
     Partial { status, headers, body, end }
 }
 
+/// Passes a success on, also when its body was cut. Anything else is an error, and so is a body that
+/// broke off.
+pub fn Partial.checked(move partial: Partial, credential: core.credentials.Credential, account: str, call: Call) -> Partial
+    fails { core.http.Error } {
+    if core.http.status.is_success(partial.status) {
+        if partial.end == .Broken { fail unreachable() }
+        return partial
+    }
+    let Partial { status, headers, body, .. } = move partial
+    let _ = Received { status, headers, body: .Some(body) }.checked(credential, account, call)?
+    fail unreachable()
+}
+
+/// Runs `send` with the credential of `login`. After a 401 it drops the credential, gets one again
+/// and runs `send` once more. A second 401 drops that one too.
+///
+/// This is the rule of `core.http.send_with_retry`, which cannot run behind a service.
+pub fn retrying<T>(login: str, send: (core.credentials.Credential) -> Result<T, core.http.Error>) -> T
+    needs { client_github.Credentials }
+    fails { core.http.Error } {
+    let first = credential(.Some(login.clone()))?
+    let result = send(first)
+    if !is_rejected(result) { return (move result)? }
+    client_github.Credentials.invalidate(first)
+    let second = credential(.Some(login.clone()))?
+    let again = send(second)
+    if is_rejected(again) { client_github.Credentials.invalidate(second) }
+    (move again)?
+}
+
+/// Reads the start of an answer with the credential of `login`, and once more after a 401.
+pub fn read_start_as(login: str, call: Call) -> Partial needs { Online } fails { core.http.Error } {
+    retrying(login, { owner =>
+        try { exchange_partial(owner, call)?.checked(owner, account_label(owner, .Some(login.clone())), call)? }
+    })?
+}
+
 /// Sends `call` once with `credential`. Nothing is retried.
-pub fn send(credential: client_github.Credential, login: Option<str>, move call: Call) -> Answer
+pub fn send(credential: core.credentials.Credential, login: Option<str>, move call: Call) -> Answer
     needs { http.Client, std.sys.Clock }
-    fails { client_github.Error } {
+    fails { core.http.Error } {
     only(send_batch(credential, login, [call]))?
 }
 
 /// The result of a batch of one.
-priv fn only(move results: Vec<Result<Answer, client_github.Error>>) -> Answer fails { client_github.Error } {
+priv fn only(move results: Vec<Result<Answer, core.http.Error>>) -> Answer fails { core.http.Error } {
     let result = results.pop() ?? .Err(unreachable())
     (move result)?
 }
 
 /// Sends each call once with `credential`.
-priv fn send_batch(credential: client_github.Credential, login: Option<str>, calls: [Call]) -> Vec<Result<Answer, client_github.Error>>
+priv fn send_batch(credential: core.credentials.Credential, login: Option<str>, calls: [Call]) -> Vec<Result<Answer, core.http.Error>>
     needs { http.Client, std.sys.Clock } {
-    let account = credential.account(login)
-    let answers: Vec<Result<Answer, client_github.Error>> = []
+    let account = account_label(credential, login)
+    let answers: Vec<Result<Answer, core.http.Error>> = []
     let at: u64 = 0
     for result in move exchange(credential, calls) {
         answers.push(try { (move result)?.checked(credential, account, calls[at])? })
@@ -264,17 +316,17 @@ priv fn send_batch(credential: client_github.Credential, login: Option<str>, cal
 }
 
 /// The credential of `login`.
-pub fn credential(login: Option<str>) -> client_github.Credential
+pub fn credential(login: Option<str>) -> core.credentials.Credential
     needs { client_github.Credentials }
-    fails { client_github.Error } {
-    client_github.Credentials.github(login) catch { error => fail client_github.Error.Credential(error.message) }
+    fails { core.http.Error } {
+    client_github.Credentials.github(login) catch { error => fail .Credential(error) }
 }
 
-pub fn is_rejected<T>(result: Result<T, client_github.Error>) -> bool { result is .Err(.Status { status: 401, .. }) }
+pub fn is_rejected<T>(result: Result<T, core.http.Error>) -> bool { result is .Err(.Status { status: 401, .. }) }
 
 /// Sends the calls as one batch with the credential of `login`. For the calls that GitHub answers
 /// with 401, it drops the credential, gets one again and sends them once more.
-pub fn send_as(login: Option<str>, calls: [Call]) -> Vec<Result<Answer, client_github.Error>> needs { Online } {
+pub fn send_as(login: Option<str>, calls: [Call]) -> Vec<Result<Answer, core.http.Error>> needs { Online } {
     let first = try credential(login)
     let .Ok(owner) = first else { return [.Err(error_of(first)) for _ in calls] }
     let answers = send_batch(owner, login, calls)
@@ -296,7 +348,7 @@ pub fn send_as(login: Option<str>, calls: [Call]) -> Vec<Result<Answer, client_g
     answers
 }
 
-priv fn error_of<T>(result: Result<T, client_github.Error>) -> client_github.Error {
+priv fn error_of<T>(result: Result<T, core.http.Error>) -> core.http.Error {
     match result {
         .Err(error) => error.clone(),
         .Ok(_) => unreachable(),
@@ -304,32 +356,32 @@ priv fn error_of<T>(result: Result<T, client_github.Error>) -> client_github.Err
 }
 
 /// Sends one call with the credential of `login`, and once more after a 401.
-pub fn send_one_as(login: Option<str>, move call: Call) -> Answer needs { Online } fails { client_github.Error } {
+pub fn send_one_as(login: Option<str>, move call: Call) -> Answer needs { Online } fails { core.http.Error } {
     only(send_as(login, [call]))?
 }
 
-pub fn decode<T: std.Json>(body: [u8]) -> T fails { client_github.Error } {
+pub fn decode<T: std.Json>(body: [u8]) -> T fails { core.http.Error } {
     std.json.decode_bytes<T>(body) catch { _ => fail unexpected("response") }
 }
 
 /// The `data` of a GraphQL answer, as JSON text.
-pub fn Answer.data(answer: Answer, partial: bool) -> str fails { client_github.Error } {
+pub fn Answer.data(answer: Answer, partial: bool) -> str fails { core.http.Error } {
     graphql_data(answer.account, decode<GraphQlResponse>(answer.body.view_of())?, partial)?
 }
 
 /// A REST read of JSON.
-pub fn rest_json<T: std.Json>(login: str, url: str) -> T needs { Online } fails { client_github.Error } {
+pub fn rest_json<T: std.Json>(login: str, url: str) -> T needs { Online } fails { core.http.Error } {
     decode<T>(send_one_as(.Some(login.clone()), Call.get(url))?.body.view_of())?
 }
 
 /// A GraphQL call. With `partial`, data that came with errors is kept.
-pub fn graphql<T: std.Json>(login: Option<str>, move call: Call, partial: bool) -> T needs { Online } fails { client_github.Error } {
+pub fn graphql<T: std.Json>(login: Option<str>, move call: Call, partial: bool) -> T needs { Online } fails { core.http.Error } {
     decode<T>(send_one_as(login, call)?.data(partial)?)?
 }
 
 /// `base`, then each segment, percent-encoded, then `query`, form-encoded.
-pub fn rest_url(base: str, segments: [str], query: [(str, str)]) -> str fails { client_github.Error } {
-    let _ = std.url.parse(base) ?? fail client_github.Error.invalid("The GitHub API URL is not valid.")
+pub fn rest_url(base: str, segments: [str], query: [(str, str)]) -> str fails { core.http.Error } {
+    let _ = std.url.parse(base) ?? fail client_github.invalid("The GitHub API URL is not valid.")
     let url = base.clone()
     for segment in segments {
         url.push("/")

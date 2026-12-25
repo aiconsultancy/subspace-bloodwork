@@ -1,0 +1,48 @@
+/// The text of a workflow file. The text at a commit never changes, so the client's file cache
+/// keeps it.
+namespace client_github.actions
+
+priv fn workflow_definition(by: Acting, repo: str, sha: str, path: str) -> Definition<WorkflowDefinition>
+    needs { client_github.Online, client_github.Cache }
+    fails { core.http.Error } {
+    client_github.check_login(by.login)?
+    let parsed = client_github.Repo.parse(repo)?
+    let segments: Vec<str> = ["repos", parsed.owner.clone(), parsed.name.clone(), "contents"]
+    for segment in path.split("/") {
+        if segment != "." && segment != ".." { segments.push(segment.clone()) }
+    }
+    let url = client_github.internal.rest_url(by.api, segments, [("ref", sha.clone())])?
+    let text = try workflow_text(by.login, url, client_github.is_sha(sha.lower()))
+    match text {
+        .Ok(text) => parse_workflow_definition(text),
+        .Err(.Status { status: 413, .. }) => .Unreadable(TOO_LARGE),
+        .Err(error) => fail scope_error(error, "Contents: read"),
+    }
+}
+
+/// The cache key names the token of each attempt, so no token reads what another token downloaded.
+priv fn workflow_text(login: str, url: str, immutable: bool) -> str
+    needs { client_github.Online, client_github.Cache }
+    fails { core.http.Error } {
+    client_github.internal.retrying(login, { credential => try workflow_attempt(credential, login, url, immutable) })?
+}
+
+priv fn workflow_attempt(credential: core.credentials.Credential, login: str, url: str, immutable: bool) -> str
+    needs { client_github.Online, client_github.Cache }
+    fails { core.http.Error } {
+    let key: Option<str> = .None
+    if immutable {
+        let token: str = credential.value.expose().to_owned()
+        let fingerprint = std.crypto.sha256(token)
+        let text = "workflow\n$login\n$url\n"
+        for byte in fingerprint { text.push_u64_pad_start(byte.to_u64(), 3, std.text.Char('0')) }
+        key = .Some(text)
+    }
+    if key is .Some(known) && client_github.Cache.file(known) is .Some(hit) { return hit }
+    let call = client_github.internal.Call { max_bytes: MAX_WORKFLOW_BYTES, ..client_github.internal.Call.get(url, client_github.internal.RAW) }
+    let answer = client_github.internal.send(credential, .Some(login.clone()), call)?
+    let text = std.text.from_utf8_lossy(answer.body.view_of())
+    // An empty text weighs nothing in the cache, which is limited by size.
+    if key is .Some(known) && !text.is_empty() { client_github.Cache.keep_file(known, text) }
+    text
+}

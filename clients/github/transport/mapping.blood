@@ -21,11 +21,24 @@ pub struct Failure {
     pub message: str = ""
 }
 
-pub fn failed(status: u16, message: str) -> client_github.Error { .Status { status, message: message.clone() } }
+pub fn failed(status: u16, message: str) -> core.http.Error { .Status { status, message: message.clone() } }
 
-pub fn not_found() -> client_github.Error { failed(404, "Not found on GitHub.") }
+pub fn not_found() -> core.http.Error { failed(core.http.status.NOT_FOUND, "Not found on GitHub.") }
 
-pub fn unexpected(what: str) -> client_github.Error { failed(502, "GitHub returned an unexpected $what.") }
+pub fn unexpected(what: str) -> core.http.Error { failed(core.http.status.BAD_GATEWAY, "GitHub returned an unexpected $what.") }
+
+/// The message of a plain 403: GitHub refuses this account one resource.
+priv const ACCESS_REFUSED: str = "GitHub refused access (HTTP 403)."
+
+pub fn access_refused() -> core.http.Error { failed(core.http.status.FORBIDDEN, ACCESS_REFUSED) }
+
+/// The account that a message names: the login of the credential, else the one asked for.
+pub fn account_label(credential: core.credentials.Credential, login: Option<str>) -> str {
+    match credential.source {
+        .GhCli(owner) | .SignedIn(owner) => owner.clone(),
+        .Environment(_) | .ConfigFile(_) => login.clone() ?? "the GitHub token",
+    }
+}
 
 priv fn is_rate_limit(message: str) -> bool { message.lower().contains("rate limit") }
 
@@ -59,8 +72,8 @@ pub fn reset_hint(reset: Option<str>) -> str {
 }
 
 /// The 401 that names where the rejected token came from.
-pub fn rejected(credential: client_github.Credential, account: str) -> client_github.Error {
-    failed(401, match credential.source {
+pub fn rejected(credential: core.credentials.Credential, account: str) -> core.http.Error {
+    failed(core.http.status.UNAUTHORIZED, match credential.source {
         .Environment(name) => "GitHub rejected the token in $name.",
         .ConfigFile(key) => "GitHub rejected $key from the config file.",
         .SignedIn(login) => "GitHub no longer accepts the sign-in for $login. Sign in with GitHub again in Settings › Account.",
@@ -69,21 +82,21 @@ pub fn rejected(credential: client_github.Credential, account: str) -> client_gi
 }
 
 /// The error of a failed answer, except a 401.
-pub fn http_failure(account: str, api: Api, failure: Failure) -> client_github.Error {
+pub fn http_failure(account: str, api: Api, failure: Failure) -> core.http.Error {
     let status = failure.status
     let limited = failure.remaining == .Some("0") || failure.retry_after.is_some() || is_rate_limit(failure.message)
-    if (status == 403 || status == 429) && limited {
-        return failed(429, "GitHub rate limit reached for $account${reset_hint(failure.reset)}.")
+    if (status == core.http.status.FORBIDDEN || status == core.http.status.TOO_MANY_REQUESTS) && limited {
+        return failed(core.http.status.TOO_MANY_REQUESTS, "GitHub rate limit reached for $account${reset_hint(failure.reset)}.")
     }
-    if status == 403 && is_sso(failure.message) { return failed(403, failure.message) }
+    if status == core.http.status.FORBIDDEN && is_sso(failure.message) { return failed(core.http.status.FORBIDDEN, failure.message) }
     // Lost or missing access stays a 403, so that a caller can tell it from a passing failure.
-    if status == 403 { return client_github.Error.access_refused() }
+    if status == core.http.status.FORBIDDEN { return access_refused() }
     match api {
-        .GraphQl if status == 502 || status == 504 =>
-            failed(504, "GitHub took too long to answer (its 10-second query limit); try again."),
-        .Rest if status == 404 => not_found(),
-        .Rest if status == 409 => failed(409, "GitHub reported a conflict."),
-        _ => failed(502, "GitHub request failed (HTTP $status)."),
+        .GraphQl if status == core.http.status.BAD_GATEWAY || status == core.http.status.GATEWAY_TIMEOUT =>
+            failed(core.http.status.GATEWAY_TIMEOUT, "GitHub took too long to answer (its 10-second query limit); try again."),
+        .Rest if status == core.http.status.NOT_FOUND => not_found(),
+        .Rest if status == core.http.status.CONFLICT => failed(core.http.status.CONFLICT, "GitHub reported a conflict."),
+        _ => failed(core.http.status.BAD_GATEWAY, "GitHub request failed (HTTP $status)."),
     }
 }
 
@@ -110,29 +123,29 @@ pub struct GraphQlResponse {
 }
 
 /// GraphQL `errors` as one error.
-pub fn graphql_failure(account: str, errors: [GraphQlError]) -> client_github.Error {
+pub fn graphql_failure(account: str, errors: [GraphQlError]) -> core.http.Error {
     for error in errors {
-        if is_sso(error.message.clone() ?? "") { return failed(403, error.message.clone() ?? "") }
+        if is_sso(error.message.clone() ?? "") { return failed(core.http.status.FORBIDDEN, error.message.clone() ?? "") }
     }
     if errors.any({ error => error.kind == .Some("RATE_LIMITED") || is_rate_limit(error.message.clone() ?? "") }) {
-        return failed(429, "GitHub rate limit reached for $account; try again in a few minutes.")
+        return failed(core.http.status.TOO_MANY_REQUESTS, "GitHub rate limit reached for $account; try again in a few minutes.")
     }
-    if errors.is_empty() { return failed(502, "GitHub returned an error.") }
+    if errors.is_empty() { return failed(core.http.status.BAD_GATEWAY, "GitHub returned an error.") }
     let first = errors[0]
     let text = first.message.clone() ?? "GitHub returned an error."
     let has_code = first.extensions is .Some(extensions) && extensions.code.is_some()
     match first.kind.clone() ?? "" {
-        "FORBIDDEN" => failed(403, text),
-        "NOT_FOUND" | "UNPROCESSABLE" | "INVALID" => failed(400, text),
+        "FORBIDDEN" => failed(core.http.status.FORBIDDEN, text),
+        "NOT_FOUND" | "UNPROCESSABLE" | "INVALID" => failed(core.http.status.BAD_REQUEST, text),
         _ => failed(if has_code { 400 } else { 502 }, text),
     }
 }
 
 /// The `data` of a GraphQL answer, as JSON text. With `partial`, data that came with errors is
 /// kept, such as null nodes of organisations that ask for single sign-on.
-pub fn graphql_data(account: str, move response: GraphQlResponse, partial: bool) -> str fails { client_github.Error } {
+pub fn graphql_data(account: str, move response: GraphQlResponse, partial: bool) -> str fails { core.http.Error } {
     let has_data = response.data != "null"
     if !response.errors.is_empty() && !(partial && has_data) { fail graphql_failure(account, response.errors) }
-    if !has_data { fail failed(502, "GitHub returned no data.") }
+    if !has_data { fail failed(core.http.status.BAD_GATEWAY, "GitHub returned no data.") }
     response.data
 }
