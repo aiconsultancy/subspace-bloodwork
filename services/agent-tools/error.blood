@@ -1,0 +1,48 @@
+namespace agent_tools
+
+/// Why a call gave no result. `"$e"` is the text that the caller reads and acts on.
+@derive(Eq)
+pub enum Error {
+    UnknownTool { name: str }
+    /// The arguments do not match the tool. `detail` says where.
+    Arguments { detail: str }
+    BatchSize
+    /// The preview of a write has text that looks like a credential.
+    CredentialLike
+    NotApproved { tool: str }
+    ReadCancelled
+    WriteCancelled
+    RefreshCancelled
+    RepositoryNotConfigured { repo: str }
+    Help { refusal: HelpRefusal }
+    Search { refusal: SearchRefusal }
+    Index { error: search.Error }
+    Web { error: web.Error }
+    Unencodable
+    /// The message of a board's service.
+    Service { message: str }
+}
+
+impl std.Show for Error {
+    fn show(e: Self, mut out: str) { out.push(e.message()) }
+}
+
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .UnknownTool { name } => "Unknown tool: $name",
+        .Arguments { detail } => "Invalid arguments: $detail",
+        .BatchSize => "Batch requires 1..20 operations.",
+        .CredentialLike => "The proposed operation includes credential-like data and cannot be approved.",
+        .NotApproved { tool } => "$tool was not approved",
+        .ReadCancelled => "The read was cancelled before it started.",
+        .WriteCancelled => "The call was cancelled before this operation started.",
+        .RefreshCancelled => "The refresh was cancelled.",
+        .RepositoryNotConfigured { repo } => "Repository is not configured: $repo",
+        .Help { refusal } => refusal.message(),
+        .Search { refusal } => refusal.message(),
+        .Index { error } => error.message(),
+        .Web { error } => error.message(),
+        .Unencodable => "The result cannot be written as JSON.",
+        .Service { message } => message.clone(),
+    }
+}

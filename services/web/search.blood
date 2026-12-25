@@ -5,7 +5,7 @@ pub struct SearchError {
 }
 
 /// One optional search implementation supplied by a host outside this repository.
-pub service SearchProvider {
+pub shareable service SearchProvider {
     fn id() -> str;
     fn search(query: str) -> std.json.Value fails { SearchError };
 }

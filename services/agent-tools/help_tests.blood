@@ -1,0 +1,133 @@
+namespace agent_tools
+
+priv const IRC: str = "# IRC\n\nWhat the board shows."
+
+priv fn docs() -> Vec<BoardDoc> {
+    [
+        BoardDoc { id: "irc", title: "Board", markdown: IRC.clone() },
+        BoardDoc { id: "github", title: "GitHub", markdown: "# GitHub" },
+    ]
+}
+
+test "the tool lists active boards and returns their exact markdown" {
+    provide { CallMonitor.None } {
+        provide { Tools.None, Tools.Help(docs()) } {
+            let spec = Catalog.current()?.get(HELP_TOOL) ?? fixture.read_tool("none", "none")
+            assert spec.name == HELP_TOOL
+            assert spec.access is .Read
+            let boards = run_tool(HELP_TOOL, json(r#"{"action":"list"}"#)?)?
+            assert at(boards, "boards") == r#"[{"board_id":"irc","title":"Board"},{"board_id":"github","title":"GitHub"}]"#
+            let found = run_tool(HELP_TOOL, json(r#"{"action":"get","board_id":" irc "}"#)?)?
+            assert at(found, "markdown") == std.json.encode(IRC.clone())
+            assert at(found, "title") == r#""Board""#
+        }
+    }
+}
+
+test "a board outside the active documents is refused" {
+    provide { CallMonitor.None } {
+        provide { Tools.None, Tools.Help(docs()) } {
+            let error = refusal(HELP_TOOL, json(r#"{"action":"get","board_id":"missing"}"#)?)
+            assert error.contains("No active board missing")
+            assert error.contains("irc, github")
+        }
+    }
+}
+
+test "unknown actions and fields are refused before any lookup" {
+    provide { CallMonitor.None } {
+        provide { Tools.None, Tools.Help(docs()) } {
+            let refused: Vec<str> = [
+                r#"{"action":"write","board_id":"irc"}"#,
+                r#"{"action":"get"}"#,
+                r#"{"action":"get","board_id":"irc","token":"x"}"#,
+            ]
+            for arguments in refused {
+                assert refusal(HELP_TOOL, json(arguments)?).starts_with("Invalid arguments")
+            }
+        }
+    }
+}
+
+test "boards without a document publish no help tool" {
+    provide { CallMonitor.None } {
+        provide { Tools.None, Tools.Help([]) } { assert Catalog.current()?.is_empty() }
+        let blank: Vec<BoardDoc> = [BoardDoc { id: "terminal", title: "Terminal", markdown: "  \n" }]
+        provide { Tools.None, Tools.Help(blank) } {
+            assert Catalog.current()?.is_empty()
+            assert (try Tools.call(HELP_TOOL, Invocation.new(.External, json(r#"{"action":"list"}"#)?))) is .Err(Error.UnknownTool { .. })
+        }
+    }
+}
+
+priv fn png() -> Vec<u8> { b"\x89PNG\r\n\x1a\nsynthetic-test-image" }
+
+priv fn picture(id: str, media_type: str, move bytes: Vec<u8>) -> HelpImage {
+    HelpImage { id: id.clone(), caption: "Synthetic image", media_type: media_type.clone(), bytes }
+}
+
+test "guides list image metadata and only the selected image returns binary" {
+    let lab: Vec<BoardDoc> = [BoardDoc {
+        id: "lab",
+        title: "Lab",
+        markdown: "# Lab\n\n![Dashboard](subspace-help-image:dashboard)",
+        images: [picture("dashboard", "image/png", png())],
+    }]
+    provide { CallMonitor.None } {
+        provide { Tools.None, Tools.Help(lab) } {
+            let guide = run_tool(HELP_TOOL, json(r#"{"action":"get","board_id":"lab"}"#)?)?
+            assert at(guide, "images/0/image_id") == r#""dashboard""#
+            assert at(guide, "images/0/media_type") == r#""image/png""#
+            assert !guide.encode().contains("base64")
+            assert at(guide, "images/0/data") == "absent"
+            let image = run_tool(HELP_TOOL, json(r#"{"action":"image","board_id":"lab","image_id":"dashboard"}"#)?)?
+            assert help_image_reply("board_help", image) is .Some(_)
+            let refused: Vec<(str, str)> = [("disabled", "dashboard"), ("lab", "../dashboard"), ("lab", "Dashboard")]
+            for (board, id) in refused {
+                let arguments = schema.object_of([
+                    ("action", schema.string("image")), ("board_id", schema.string(board)), ("image_id", schema.string(id)),
+                ])
+                assert refusal(HELP_TOOL, arguments).starts_with("No ")
+            }
+        }
+    }
+}
+
+test "static image catalogs reject invalid ids mime size and duplicates" {
+    let oversized = png()
+    oversized.append_move(Vec.filled<u8>(512 * 1024, 0))
+    let invalid: Vec<HelpImage> = [
+        picture("../image", "image/png", png()),
+        picture("image", "image/svg+xml", png()),
+        picture("image", "image/webp", png()),
+        picture("image", "image/png", []),
+        picture("image", "image/png", oversized),
+    ]
+    for image in invalid { assert (try validate_images([image.clone()])) is .Err(_) }
+    let names: Vec<str> = ["one", "two", "three", "four"]
+    let four: Vec<HelpImage> = [picture(id, "image/png", png()) for id in names]
+    assert (try validate_images(four.view_of())) is .Err(_)
+    assert (try validate_images(four.view_of()[0..3])) is .Ok(_)
+    assert (try validate_images([four[0].clone(), four[0].clone()])) is .Err(_)
+}
+
+/// `value` with the text member `key` replaced.
+priv fn replaced(value: std.json.Value, key: str, text: str) -> std.json.Value {
+    let .Object { keys, values } = value else { return value.clone() }
+    let out = std.json.object()
+    for i in 0..keys.len() {
+        if keys.get(i) == key { out.push(key, schema.string(text)) } else { out.push(keys.get(i), values.get(i)) }
+    }
+    out.finish()
+}
+
+test "image replies require the reserved tool exact tag and valid bounded raster" {
+    let image = HelpImage { id: "dashboard", caption: "Test", media_type: "image/png", bytes: b"\x89PNG\r\n\x1a\ntest" }
+    let value = encoded(image.reply("lab")?)?
+    assert at(value, "kind") == r#""subspace_bundled_help_image""#
+    assert help_image_reply("board_help", value) is .Some(_)
+    assert help_image_reply("ordinary_read", value) is .None
+    assert help_image_reply("board_help", replaced(value, "kind", "arbitrary_image")) is .None
+    assert help_image_reply("board_help", replaced(value, "media_type", "image/svg+xml")) is .None
+    assert help_image_reply("board_help", replaced(value, "data", "x".repeat(700_000))) is .None
+}

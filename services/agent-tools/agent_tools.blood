@@ -1,0 +1,245 @@
+/// The agent tools a board advertises. Chat and the MCP server list and call the same tools, so a
+/// board's operations behave the same through either one.
+///
+/// [[Tools]] is the registry. Blood has no trait objects, so a board adds its tools with a layer over
+/// the layers below it, and the program that has the boards stacks them:
+///
+///     provide { Tools.None, github.AgentTools, Tools.Only(active), Tools.Help(docs), Tools.Web } { .. }
+namespace agent_tools
+
+/// Whether a tool only reads its service or can change it.
+@derive(Copy, Eq, Show)
+pub enum Access {
+    Read
+    Write
+}
+
+/// Whether a surface must obtain one explicit decision before a call.
+@derive(Copy, Eq, Show)
+pub enum ApprovalPolicy {
+    NotNeeded
+    PerCall
+}
+
+/// Who provides a tool: one board, or the application, which shares its tools with every board. A
+/// board may have any valid id, `application` included, so tell them apart by this and not by an id.
+@derive(Eq, Show)
+pub enum Owner {
+    Board { id: str }
+    Application
+}
+
+/// The declarative arguments shared by chat, MCP and generated commands.
+@derive(Eq)
+pub enum Arguments {
+    Actions { actions: Vec<schema.Action>, batched: bool }
+    Single { fields: Vec<schema.Field> }
+}
+
+/// The JSON Schema for surfaces that a model reads.
+pub fn Arguments.input_schema(arguments: Arguments) -> std.json.Value {
+    match arguments {
+        .Actions { actions, batched } => schema.actions_schema(actions.view_of(), batched),
+        .Single { fields } => schema.single_schema(fields.view_of()),
+    }
+}
+
+/// Stable action names for documentation and generated command inventories.
+pub fn Arguments.action_names(arguments: Arguments) -> Vec<str> {
+    match arguments {
+        .Actions { actions, .. } => [action.name.clone() for action in actions],
+        .Single { .. } => [],
+    }
+}
+
+/// How a consumer lists a tool.
+@derive(Eq)
+pub struct ToolSpec {
+    /// Unique within a product, such as `github_read`.
+    pub name: str
+    pub title: str
+    pub description: str
+    pub owner: Owner
+    pub access: Access
+    pub arguments: Arguments
+    pub approval: ApprovalPolicy
+}
+
+pub fn ToolSpec.input_schema(spec: ToolSpec) -> std.json.Value { spec.arguments.input_schema() }
+
+/// Who makes a call. An [[Approval]] layer sends the question to the right place with it.
+@derive(Copy, Eq, Show)
+pub enum Caller {
+    /// A client outside the app, such as an MCP client, which asks its own user.
+    External
+    /// One open chat of the app.
+    Chat { chat: u64 }
+}
+
+/// Names one call for a [[CallMonitor]]. Unique in the process.
+@derive(Copy, Eq, Ord, Show)
+pub struct CallId {
+    priv raw: u64
+}
+
+pub fn CallId.next() -> CallId { CallId { raw: std.sync.next_unique_id() } }
+
+/// One call of a tool.
+@derive(Eq)
+pub struct Invocation {
+    pub id: CallId
+    pub caller: Caller
+    pub arguments: std.json.Value
+}
+
+pub fn Invocation.new(caller: Caller, move arguments: std.json.Value) -> Invocation {
+    Invocation { id: CallId.next(), caller, arguments }
+}
+
+/// Asks for one decision about one call. Chat shows an approval card; the MCP server leaves the
+/// decision to its client. An answer is for that call only.
+pub shareable service Approval {
+    fn approve(caller: Caller, summary: str) -> bool fails { Error }
+    /// Requires a fresh decision in the app. A consumer outside the app, or an unattended one, cannot
+    /// grant it with its usual answer.
+    fn approve_in_app(_caller: Caller, _summary: str) -> bool fails { Error } { false }
+}
+
+/// Approves each call of an external client, which asks its user itself. It refuses a chat: a chat
+/// always has a card to ask with, so a call that reaches this layer came the wrong way.
+pub layer Approval.Unattended: Approval {
+    fn approve(caller: Caller, _summary: str) -> bool { caller is .External }
+}
+
+/// Watches calls: progress reports out, cancellation in.
+pub shareable service CallMonitor default CallMonitor.None {
+    /// `done` operations of `total` have finished; the next one starts.
+    fn progress(call: CallId, done: u64, total: u64, message: str)
+    /// True once the caller no longer wants the result.
+    fn cancelled(call: CallId) -> bool
+}
+
+/// Reports nowhere and never cancels.
+pub layer CallMonitor.None: CallMonitor {
+    fn progress(_call: CallId, _done: u64, _total: u64, _message: str) {}
+    fn cancelled(_call: CallId) -> bool { false }
+}
+
+/// The tools of the layers in scope. A layer lists its tools after those below it, and passes on each
+/// name that is not its own.
+pub shareable service Tools {
+    fn specs() -> Vec<ToolSpec>
+    /// The result, or an error that the caller can read and act on. Consumers use [[Catalog.call]],
+    /// which refuses a tool that they do not list.
+    fn call(name: str, invocation: Invocation) -> std.json.Value fails { Error }
+}
+
+/// No tools: the layer below all others.
+pub layer Tools.None: Tools {
+    fn specs() -> Vec<ToolSpec> { [] }
+    fn call(name: str, _invocation: Invocation) -> std.json.Value fails { Error } {
+        fail Error.UnknownTool { name: name.clone() }
+    }
+}
+
+/// Hides the tools of the boards that are not in `boards`. A hidden tool cannot be called either.
+pub layer Tools.Only(boards: Vec<str>): Tools needs { Tools } {
+    fn specs() -> Vec<ToolSpec> { Tools.specs().filter { spec => allows(boards.view_of(), spec) } }
+    fn call(name: str, invocation: Invocation) -> std.json.Value fails { Error } {
+        if !Tools.specs().any({ spec => spec.name == name && allows(boards.view_of(), spec) }) {
+            fail Error.UnknownTool { name: name.clone() }
+        }
+        Tools.call(name, invocation)?
+    }
+}
+
+priv fn allows(boards: [str], spec: ToolSpec) -> bool {
+    match spec.owner {
+        .Board { id } => boards.any { board => board == id },
+        .Application => true,
+    }
+}
+
+/// `below` followed by `own`, for the `specs` of a layer.
+pub fn listed(move below: Vec<ToolSpec>, move own: Vec<ToolSpec>) -> Vec<ToolSpec> {
+    below.append_move(move own)
+    below
+}
+
+/// The tools a consumer lists: a checked snapshot of [[Tools.specs]].
+@derive(Eq)
+pub struct Catalog {
+    priv tools: Vec<ToolSpec>
+}
+
+/// Why tools cannot be listed together.
+@derive(Eq)
+pub enum Catalog.Error {
+    WithoutApproval { tool: str }
+    /// A consumer could not tell the two tools apart.
+    Duplicate { tool: str }
+}
+
+impl std.Show for Catalog.Error {
+    fn show(e: Self, mut out: str) {
+        match e {
+            .WithoutApproval { tool } => out.push("Write tool $tool must require per-call approval."),
+            .Duplicate { tool } => out.push("Two boards advertise the agent tool $tool."),
+        }
+    }
+}
+
+pub fn Catalog.empty() -> Catalog { Catalog { tools: [] } }
+
+pub fn Catalog.new(move tools: Vec<ToolSpec>) -> Catalog fails { Catalog.Error } {
+    for tool in tools {
+        if tool.access is .Write && !(tool.approval is .PerCall) {
+            fail Catalog.Error.WithoutApproval { tool: tool.name.clone() }
+        }
+    }
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    for tool in tools {
+        if !seen.insert(tool.name.clone()) { fail Catalog.Error.Duplicate { tool: tool.name.clone() } }
+    }
+    Catalog { tools }
+}
+
+/// The tools of the layers in scope.
+pub fn Catalog.current() -> Catalog needs { Tools } fails { Catalog.Error } { Catalog.new(Tools.specs())? }
+
+pub fn Catalog.tools(catalog: Catalog) -> [ToolSpec] from { catalog } { catalog.tools.view_of() }
+
+pub fn Catalog.names(catalog: Catalog) -> Vec<str> { [tool.name.clone() for tool in catalog.tools] }
+
+pub fn Catalog.get(catalog: Catalog, name: str) -> Option<ToolSpec> { catalog.tools.find { tool => tool.name == name } }
+
+pub fn Catalog.contains(catalog: Catalog, name: str) -> bool { catalog.tools.any { tool => tool.name == name } }
+
+pub fn Catalog.is_empty(catalog: Catalog) -> bool { catalog.tools.is_empty() }
+
+/// Runs a tool of the catalog. Another name is refused, also when a layer has a tool with it.
+pub fn Catalog.call(catalog: Catalog, name: str, invocation: Invocation) -> std.json.Value needs { Tools } fails { Error } {
+    if !catalog.contains(name) { fail Error.UnknownTool { name: name.clone() } }
+    Tools.call(name, invocation)?
+}
+
+/// `value` as a JSON tree.
+pub fn encoded<T: std.Json>(value: T) -> std.json.Value fails { Error } {
+    try { std.json.Value.parse(std.json.encode(value))? } catch {
+        std.json.Bad { .. } => fail Error.Unencodable,
+    }
+}
+
+/// Reads `value` as a `T`. The error says where it does not match, without the content.
+pub fn decoded<T: std.Json>(value: std.json.Value) -> T fails { Error } {
+    try { std.json.decode<T>(value.encode())? } catch {
+        bad => fail Error.Arguments { detail: bad.format() },
+    }
+}
+
+/// Only the configured repositories, compared without case and never by prefix.
+pub fn configured_repo(config: core.config.Config, repo: str) fails { Error } {
+    if !config.repos.any({ known => std.text.eq_ignore_ascii_case(known, repo) }) {
+        fail Error.RepositoryNotConfigured { repo: repo.clone() }
+    }
+}

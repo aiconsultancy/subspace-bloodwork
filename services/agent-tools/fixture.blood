@@ -1,0 +1,138 @@
+/// Test doubles for tool tests, here and in the packages above: approvals and monitors that record what
+/// they saw, tools that only answer, and the check of a product's tool table.
+namespace agent_tools.fixture
+
+/// What the recording layers saw.
+pub shareable service Recorder {
+    fn asked(summary: str)
+    /// The preview of each approval, in order.
+    fn summaries() -> Vec<str>
+    fn reported(done: u64, total: u64)
+    /// Each progress report as `(done, total)`, in order.
+    fn reports() -> Vec<(u64, u64)>
+}
+
+priv struct Seen {
+    summaries: Vec<str> = []
+    reports: Vec<(u64, u64)> = []
+}
+
+priv fn nothing_seen() -> std.sync.Mutex<Seen> { std.sync.Mutex.new(Seen {}) }
+
+pub layer Recorder.Memory: Recorder {
+    let seen: std.sync.Mutex<Seen> = nothing_seen()
+
+    fn asked(summary: str) { seen.with { mut s => s.summaries.push(summary.clone()) } }
+    fn summaries() -> Vec<str> { seen.with { mut s => s.summaries.clone() } }
+    fn reported(done: u64, total: u64) { seen.with { mut s => s.reports.push((done, total)) } }
+    fn reports() -> Vec<(u64, u64)> { seen.with { mut s => s.reports.clone() } }
+}
+
+/// Answers every approval with `allow`, also one that must be made in the app, and keeps its preview.
+pub layer RecordingApproval(allow: bool): agent_tools.Approval needs { Recorder } {
+    fn approve(_caller: agent_tools.Caller, summary: str) -> bool {
+        Recorder.asked(summary)
+        allow
+    }
+    fn approve_in_app(_caller: agent_tools.Caller, summary: str) -> bool {
+        Recorder.asked(summary)
+        allow
+    }
+}
+
+/// Keeps each progress report, and cancels once it has seen `limit` of them.
+pub layer RecordingMonitor(limit: u64): agent_tools.CallMonitor needs { Recorder } {
+    fn progress(_call: agent_tools.CallId, done: u64, total: u64, _message: str) { Recorder.reported(done, total) }
+    fn cancelled(_call: agent_tools.CallId) -> bool { Recorder.reports().len() >= limit }
+}
+
+/// A read tool of the board `board` without arguments.
+pub fn read_tool(board: str, name: str) -> agent_tools.ToolSpec {
+    agent_tools.ToolSpec {
+        name: name.clone(),
+        title: name.clone(),
+        description: name.clone(),
+        owner: .Board { id: board.clone() },
+        access: .Read,
+        arguments: agent_tools.schema.single([]),
+        approval: .NotNeeded,
+    }
+}
+
+/// Adds `tools`. Each one answers with its arguments.
+pub layer EchoTools(tools: Vec<agent_tools.ToolSpec>): agent_tools.Tools needs { agent_tools.Tools } {
+    fn specs() -> Vec<agent_tools.ToolSpec> { agent_tools.listed(agent_tools.Tools.specs(), tools.clone()) }
+    fn call(name: str, invocation: agent_tools.Invocation) -> std.json.Value fails { agent_tools.Error } {
+        if !tools.any({ tool => tool.name == name }) { return agent_tools.Tools.call(name, invocation)? }
+        invocation.arguments.clone()
+    }
+}
+
+/// How a documented tool table differs from the catalog.
+@derive(Eq)
+pub enum DocumentationError {
+    NotDocumented { tool: str, heading: str }
+    Drifted { heading: str, documented: str, compiled: str }
+}
+
+impl std.Show for DocumentationError {
+    fn show(e: Self, mut out: str) {
+        match e {
+            .NotDocumented { tool, heading } => out.push("$tool is not documented under $heading"),
+            .Drifted { heading, documented, compiled } => {
+                out.push("the $heading table drifted from the catalog:\n documented $documented\n compiled $compiled")
+            },
+        }
+    }
+}
+
+/// Fails unless the tool table under `heading` in `markdown` names exactly the tools and actions of
+/// `catalog`. `absent` names documented tools that a test cannot build, such as the search tools, which
+/// need an index.
+pub fn check_documented_catalog(catalog: agent_tools.Catalog, markdown: str, heading: str, absent: [str]) fails { DocumentationError } {
+    let documented = documented_tools(markdown, heading)
+    for tool in absent {
+        if documented.remove(tool.clone()) is .None {
+            fail .NotDocumented { tool: tool.clone(), heading: heading.clone() }
+        }
+    }
+    let compiled: std.BTreeMap<str, Vec<str>> = std.BTreeMap.new()
+    for tool in catalog.tools() { compiled.insert(tool.name.clone(), tool.arguments.action_names()) }
+    if documented != compiled {
+        fail .Drifted { heading: heading.clone(), documented: inventory(documented), compiled: inventory(compiled) }
+    }
+}
+
+priv fn inventory(tools: std.BTreeMap<str, Vec<str>>) -> str {
+    let rows: Vec<str> = []
+    for (name, actions) in tools.entries_cloned() { rows.push("$name (${std.text.join(actions, ", ")})") }
+    std.text.join(rows, "; ")
+}
+
+/// The rows `| Board | \`tool\` | \`a\`, \`b\` |` under `heading`, until the next heading. A tool without
+/// actions documents `—`.
+pub fn documented_tools(markdown: str, heading: str) -> std.BTreeMap<str, Vec<str>> {
+    let tools: std.BTreeMap<str, Vec<str>> = std.BTreeMap.new()
+    for section in markdown.split("\n## ") {
+        if !section.starts_with(heading) { continue }
+        for line in section.lines() {
+            if !line.starts_with("| ") || line.starts_with("| ---") { continue }
+            let cells = line.split("|")
+            // The row starts with a bar, so the first cell is empty.
+            if cells.len() < 4 { continue }
+            let names = backticked(cells[2])
+            if !names.is_empty() { tools.insert(names[0].clone(), backticked(cells[3])) }
+        }
+        break
+    }
+    tools
+}
+
+priv fn backticked(cell: str) -> Vec<str> {
+    let parts = cell.split("`")
+    let out: Vec<str> = []
+    for i in 0..parts.len() {
+        if i % 2 == 1 { out.push(parts[i].clone()) }
+    }
+    out
+}

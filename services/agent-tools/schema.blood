@@ -1,0 +1,167 @@
+/// JSON schemas for `action`-tagged tools.
+///
+/// Model APIs accept a flat object schema for function parameters; a top-level `oneOf` is dropped or
+/// collapsed to one variant, which hid every action but the last from the model. So each schema is one
+/// object: an `action` enum, every field as an optional property, and the required fields of each
+/// action in the descriptions. The enums that decode the call stay strict.
+namespace agent_tools.schema
+
+/// One field of an action, or of a tool without actions.
+@derive(Eq)
+pub struct Field {
+    pub name: str
+    pub schema: std.json.Value
+    pub required: bool
+}
+
+/// One action: its name, what it does, and its fields.
+@derive(Eq)
+pub struct Action {
+    pub name: str
+    pub purpose: str
+    pub fields: Vec<Field> = []
+}
+
+pub fn required(move name: str, move schema: std.json.Value) -> Field { Field { name, schema, required: true } }
+
+pub fn optional(move name: str, move schema: std.json.Value) -> Field { Field { name, schema, required: false } }
+
+/// The arguments of a read tool: one flat object schema over `actions`.
+pub fn flat(move actions: Vec<Action>) -> agent_tools.Arguments { .Actions { actions, batched: false } }
+
+/// The arguments of a write tool: 1 to 20 operations over `actions`.
+pub fn batch(move actions: Vec<Action>) -> agent_tools.Arguments { .Actions { actions, batched: true } }
+
+pub fn single(move fields: Vec<Field>) -> agent_tools.Arguments { .Single { fields } }
+
+/// `item (id; optional page): One item.` for the action description.
+priv fn usage(action: Action) -> str {
+    let needed: Vec<str> = [field.name.clone() for field in action.fields if field.required]
+    let extra: Vec<str> = [field.name.clone() for field in action.fields if !field.required]
+    let parts: Vec<str> = []
+    if !needed.is_empty() { parts.push(std.text.join(needed, ", ")) }
+    if !extra.is_empty() { parts.push("optional ${std.text.join(extra, ", ")}") }
+    let fields = if parts.is_empty() { "" } else { " (${std.text.join(parts, "; ")})" }
+    "${action.name}$fields: ${action.purpose}"
+}
+
+pub fn actions_schema(actions: [Action], batched: bool) -> std.json.Value {
+    if !batched { return flat_schema(actions) }
+    let operations = object_of([
+        ("type", string("array")),
+        ("maxItems", std.json.Value.from_u64(agent_tools.MAX_BATCH)),
+        ("items", flat_schema(actions)),
+        ("minItems", std.json.Value.from_u64(1)),
+    ])
+    closed_object(object_of([("operations", operations)]), ["operations"])
+}
+
+priv fn flat_schema(actions: [Action]) -> std.json.Value {
+    let names: Vec<str> = [action.name.clone() for action in actions]
+    let guide: Vec<str> = [usage(action) for action in actions]
+    let fields: Vec<Field> = []
+    for action in actions {
+        for field in action.fields { merge(mut fields, field) }
+    }
+    let properties = std.json.object()
+    properties.push("action", object_of([
+        ("type", string("string")),
+        ("enum", strings(names.view_of())),
+        ("description", string(std.text.join(guide, "\n"))),
+    ]))
+    for field in fields { properties.push(field.name, field.schema) }
+    closed_object(properties.finish(), ["action"])
+}
+
+pub fn single_schema(fields: [Field]) -> std.json.Value {
+    let properties = std.json.object()
+    for field in fields { properties.push(field.name, field.schema) }
+    let needed: Vec<str> = [field.name.clone() for field in fields if field.required]
+    closed_object(properties.finish(), needed.view_of())
+}
+
+priv fn closed_object(properties: std.json.Value, needed: [str]) -> std.json.Value {
+    let out = std.json.object()
+    out.push("type", string("object"))
+    out.push("additionalProperties", .Bool { value: false })
+    if !needed.is_empty() { out.push("required", strings(needed)) }
+    out.push("properties", properties)
+    out.finish()
+}
+
+/// The same field name can mean different things in two actions, such as a numeric `id` and a text
+/// `id`; the property then accepts either.
+priv fn merge(mut fields: Vec<Field>, field: Field) {
+    let .Some(at) = fields.find_index({ known => known.name == field.name }) else {
+        fields.push(field.clone())
+        return
+    }
+    let known = fields[at].schema.clone()
+    if known == field.schema { return }
+    let options: Vec<std.json.Value> = []
+    match known.get_view("anyOf") {
+        .Some(list) => {
+            for i in 0..list.len() {
+                if list.at_view(i) is .Some(option) { options.push(option.to_owned()) }
+            }
+        },
+        .None => options.push(known.clone()),
+    }
+    if !options.contains(field.schema) { options.push(field.schema.clone()) }
+    fields[at].schema = object_of([("anyOf", std.json.Value.List { items: options.items })])
+}
+
+/// An object with these members.
+pub fn object_of(members: [(str, std.json.Value)]) -> std.json.Value {
+    let out = std.json.object()
+    for member in members { out.push(member.0, member.1) }
+    out.finish()
+}
+
+/// A JSON string.
+pub fn string(value: str) -> std.json.Value { .Str { value: value.clone() } }
+
+/// A JSON list of strings.
+pub fn strings(values: [str]) -> std.json.Value {
+    let items: Vec<std.json.Value> = [string(value) for value in values]
+    std.json.Value.List { items: items.items }
+}
+
+pub fn text() -> std.json.Value { object_of([("type", string("string"))]) }
+
+/// Text of at most `max` characters.
+pub fn text_up_to(max: u64) -> std.json.Value {
+    object_of([("type", string("string")), ("maxLength", std.json.Value.from_u64(max))])
+}
+
+/// At most `max_items` texts of at most `max_length` characters.
+pub fn texts_up_to(max_items: u64, max_length: u64) -> std.json.Value {
+    object_of([
+        ("type", string("array")),
+        ("maxItems", std.json.Value.from_u64(max_items)),
+        ("items", text_up_to(max_length)),
+    ])
+}
+
+/// A whole number from `min` to `max`.
+pub fn count(min: u64, max: u64, default: u64) -> std.json.Value {
+    object_of([
+        ("type", string("integer")),
+        ("minimum", std.json.Value.from_u64(min)),
+        ("maximum", std.json.Value.from_u64(max)),
+        ("default", std.json.Value.from_u64(default)),
+    ])
+}
+
+pub fn integer() -> std.json.Value { object_of([("type", string("integer"))]) }
+
+pub fn flag(default: bool) -> std.json.Value {
+    object_of([("type", string("boolean")), ("default", .Bool { value: default })])
+}
+
+pub fn id() -> std.json.Value {
+    object_of([("type", string("integer")), ("minimum", std.json.Value.from_u64(1))])
+}
+
+/// A comment or description body.
+pub fn body() -> std.json.Value { text_up_to(65536) }

@@ -1,0 +1,180 @@
+namespace agent_tools
+
+@derive(std.Json, Eq)
+@std.Json(tag: "action", rename_all: "snake_case", deny_unknown_fields)
+priv enum NoteOperation {
+    Note { body: str }
+}
+
+/// The remote service of the tests.
+priv shareable service Notes {
+    fn write(body: str)
+    fn written() -> Vec<str>
+    fn preflight()
+    fn preflights() -> u64
+}
+
+priv struct NoteLog {
+    written: Vec<str> = []
+    preflights: u64 = 0
+}
+
+priv fn no_notes() -> std.sync.Mutex<NoteLog> { std.sync.Mutex.new(NoteLog {}) }
+
+priv layer Notes.Memory: Notes {
+    let log: std.sync.Mutex<NoteLog> = no_notes()
+
+    fn write(body: str) { log.with { mut l => l.written.push(body.clone()) } }
+    fn written() -> Vec<str> { log.with { mut l => l.written.clone() } }
+    fn preflight() { log.with { mut l => l.preflights += 1 } }
+    fn preflights() -> u64 { log.with { mut l => l.preflights } }
+}
+
+priv fn body_of(operation: NoteOperation) -> str {
+    match operation { .Note { body } => body.clone() }
+}
+
+/// Fails the operation whose body is `fail`; refuses `invalid` before the preflight.
+priv layer NoteTools: Tools needs { Tools, Approval, CallMonitor, Notes } {
+    fn specs() -> Vec<ToolSpec> {
+        listed(Tools.specs(), [ToolSpec { access: .Write, approval: .PerCall, ..fixture.read_tool("notes", "notes_write") }])
+    }
+    fn call(name: str, invocation: Invocation) -> std.json.Value fails { Error } {
+        if name != "notes_write" { return Tools.call(name, invocation)? }
+        write_batch<NoteOperation, u64>(
+            invocation,
+            { operations =>
+                if operations.any({ o => body_of(o) == "invalid" }) { fail Error.Service { message: "Invalid note." } }
+            },
+            { operations =>
+                Notes.preflight()
+                operations.len()
+            },
+            { _operations, prepared => "\n\nprepared $prepared" },
+            { operations => operations.any { o => body_of(o) == "sensitive" } },
+            { _index, operation, _prepared =>
+                let body = body_of(operation)
+                Notes.write(body)
+                if body == "fail" {
+                    .Err(Error.Service { message: "Ambiguous network failure." })
+                } else {
+                    .Ok(schema.object_of([("body", schema.string(body))]))
+                }
+            },
+        )?
+    }
+}
+
+priv fn notes(bodies: [str]) -> std.json.Value {
+    let operations: Vec<std.json.Value> = [
+        schema.object_of([("action", schema.string("note")), ("body", schema.string(body))]) for body in bodies
+    ]
+    schema.object_of([("operations", std.json.Value.List { items: operations.items })])
+}
+
+test "a denied batch writes nothing and asks once with every body" {
+    provide { CallMonitor.None, Notes.Memory, fixture.Recorder.Memory, fixture.RecordingApproval(false) } {
+        provide { Tools.None, NoteTools } {
+            let value = run_tool("notes_write", notes(["first", "second"]))?
+            assert value.encode() == r#"{"approved":false,"results":[],"message":"No operations were executed."}"#
+            assert Notes.written().is_empty()
+            let summaries = fixture.Recorder.summaries()
+            assert summaries.len() == 1
+            assert summaries[0].contains("first") && summaries[0].contains("second")
+            assert summaries[0].ends_with("prepared 2")
+        }
+    }
+}
+
+test "sensitive writes refuse unattended approval but accept manual decisions" {
+    provide { CallMonitor.None, Notes.Memory, fixture.Recorder.Memory } {
+        provide { Approval.Unattended } {
+            provide { Tools.None, NoteTools } {
+                assert at(run_tool("notes_write", notes(["sensitive"]))?, "approved") == "false"
+                assert Notes.written().is_empty()
+            }
+        }
+        provide { fixture.RecordingApproval(false) } {
+            provide { Tools.None, NoteTools } {
+                assert at(run_tool("notes_write", notes(["sensitive"]))?, "approved") == "false"
+                assert Notes.written().is_empty()
+            }
+        }
+        provide { fixture.RecordingApproval(true) } {
+            provide { Tools.None, NoteTools } {
+                assert at(run_tool("notes_write", notes(["sensitive"]))?, "approved") == "true"
+                assert Notes.written() == ["sensitive"]
+            }
+        }
+        assert fixture.Recorder.summaries().len() == 2
+    }
+}
+
+test "an invalid or oversized batch is refused before preflight and approval" {
+    provide { CallMonitor.None, Notes.Memory, fixture.Recorder.Memory, fixture.RecordingApproval(true) } {
+        provide { Tools.None, NoteTools } {
+            let many: Vec<str> = Vec.filled<str>(21, "x")
+            assert refusal("notes_write", notes(["first", "invalid"])) == "Invalid note."
+            assert refusal("notes_write", notes([])) == Error.BatchSize.message()
+            assert refusal("notes_write", notes(many.view_of())) == Error.BatchSize.message()
+            assert refusal("notes_write", json(r#"{"operations":[],"extra":true}"#)?).starts_with("Invalid arguments")
+            assert fixture.Recorder.summaries().is_empty()
+            assert Notes.preflights() == 0
+            assert Notes.written().is_empty()
+        }
+    }
+}
+
+test "a partial failure is visible never retried and approval does not carry over" {
+    provide { CallMonitor.None, Notes.Memory, fixture.Recorder.Memory, fixture.RecordingApproval(true) } {
+        provide { Tools.None, NoteTools } {
+            let value = run_tool("notes_write", notes(["fail", "second"]))?
+            assert at(value, "results/0/success") == "false"
+            assert at(value, "results/0/error") == r#""Ambiguous network failure.""#
+            assert at(value, "results/0/warning").contains("No retry")
+            assert at(value, "results/1/success") == "true"
+            assert at(value, "results/1/value/body") == r#""second""#
+            assert Notes.written() == ["fail", "second"]
+            assert fixture.Recorder.summaries().len() == 1
+            let _ = run_tool("notes_write", notes(["third"]))?
+            // Each call asks for its own approval.
+            assert fixture.Recorder.summaries().len() == 2
+            assert Notes.written().len() == 3
+        }
+    }
+}
+
+test "progress precedes each operation and cancellation starts no more" {
+    provide { Approval.Unattended, Notes.Memory, fixture.Recorder.Memory, fixture.RecordingMonitor(1) } {
+        provide { Tools.None, NoteTools } {
+            let value = run_tool("notes_write", notes(["a", "b", "c"]))?
+            assert fixture.Recorder.reports() == [(0, 3)]
+            assert Notes.written() == ["a"]
+            assert at(value, "results/1/started") == "false"
+            assert at(value, "results/2/started") == "false"
+            assert at(value, "results/2/error") == "\"${Error.WriteCancelled.message()}\""
+        }
+    }
+}
+
+test "a call that is cancelled before the preflight asks nothing" {
+    provide { Notes.Memory, fixture.Recorder.Memory, fixture.RecordingApproval(true), fixture.RecordingMonitor(0) } {
+        provide { Tools.None, NoteTools } {
+            assert refusal("notes_write", notes(["a"])) == Error.WriteCancelled.message()
+            assert Notes.preflights() == 0
+            assert fixture.Recorder.summaries().is_empty()
+        }
+    }
+}
+
+test "the preview escapes control characters and counts operations" {
+    let text = summary([NoteOperation.Note { body: "exact\ncomment" }], "")?
+    assert text.starts_with("Apply exactly these 1 service write operations once:")
+    assert text.contains("exact\\ncomment")
+    assert text == "Apply exactly these 1 service write operations once:\n[\n  {\n    \"action\": \"note\",\n    \"body\": \"exact\\ncomment\"\n  }\n]"
+}
+
+test "a credential like preview is refused before any surface sees it" {
+    let result = try summary([NoteOperation.Note { body: "github_pat_not-a-real-token" }], "")
+    assert result is .Err(error) && error.message().contains("credential-like data")
+}

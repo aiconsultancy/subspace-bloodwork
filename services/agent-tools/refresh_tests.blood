@@ -1,0 +1,100 @@
+namespace agent_tools
+
+priv fn documents() -> Result<std.json.Value, Error> { .Ok(schema.object_of([("documents", std.json.Value.from_u64(1))])) }
+
+test "cooldown blocks until the interval has elapsed" {
+    assert refresh.cooldown_remaining(.None, 100, 5) is .None
+    assert refresh.cooldown_remaining(.Some(100), 104, 5) == .Some(1)
+    assert refresh.cooldown_remaining(.Some(100), 105, 5) is .None
+    assert refresh.cooldown_remaining(.Some(100), 200, 5) is .None
+}
+
+test "refreshed at never goes backward or stalls within the same second" {
+    assert refresh.monotonic(.None, 100) == 100
+    assert refresh.monotonic(.Some(100), 105) == 105
+    assert refresh.monotonic(.Some(100), 100) == 101
+    assert refresh.monotonic(.Some(100), 50) == 101
+}
+
+test "a sequential refresh within the cooldown is reported not silently served" {
+    let refresher = refresh.Refresher.new()
+    defer refresh.Refresher.close(move refresher)
+    let calls: u64 = 0
+    let first = refresher.run("item:1", 1000) {
+        calls += 1
+        documents()
+    }?
+    assert at(first, "coalesced") == "false"
+    assert at(first, "rateLimited") == "false"
+    assert at(first, "refreshedAt") == "1000"
+    let second = refresher.run("item:1", 1001) {
+        calls += 1
+        documents()
+    }?
+    assert at(second, "rateLimited") == "true"
+    assert at(second, "retryAfterSeconds") == "4"
+    assert calls == 1
+    let other = refresher.run("item:2", 1001) { documents() }?
+    assert at(other, "rateLimited") == "false"
+}
+
+/// Starts a refresh whose fetch runs until a second caller has had time to join it.
+priv fn lead(refresher: refresh.Refresher, key: str, now: i64, started: std.sync.Latch, joined: std.sync.Latch, fails_upstream: bool) -> Result<std.json.Value, Error> {
+    try refresher.run(key, now) {
+        started.count_down()
+        joined.wait()
+        // The follower is on its way into `run`.
+        let _ = std.sync.WaitFlag.new().wait_timeout(100_000_000)
+        if fails_upstream { .Err(Error.Service { message: "upstream failed" }) } else { documents() }
+    }
+}
+
+priv fn follow(refresher: refresh.Refresher, key: str, now: i64, joined: std.sync.Latch, calls: std.sync.Atomic<u64>) -> Result<std.json.Value, Error> {
+    joined.count_down()
+    try refresher.run(key, now) {
+        let _ = calls.fetch_add(1, .SeqCst)
+        documents()
+    }
+}
+
+test "two concurrent refreshes of the same target share one fetch" {
+    let refresher = refresh.Refresher.new()
+    defer refresh.Refresher.close(move refresher)
+    let started = std.sync.Latch.new(1)
+    let joined = std.sync.Latch.new(1)
+    let calls = std.sync.Atomic.new<u64>(0)
+    let (leader, follower) = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let first = fork { lead(refresher, "item:1", 1000, started, joined, false) }
+            started.wait()
+            let second = fork { follow(refresher, "item:1", 1000, joined, calls) }
+            (first.join_ok(), second.join_ok())
+        }
+    }
+    let leader = leader?
+    let follower = follower?
+    // Only the leader's fetch ran.
+    assert calls.load(.SeqCst) == 0
+    assert at(leader, "coalesced") == "false"
+    assert at(follower, "coalesced") == "true"
+    assert at(follower, "refreshedAt") == at(leader, "refreshedAt")
+}
+
+test "a failed leader run is shared with its followers" {
+    let refresher = refresh.Refresher.new()
+    defer refresh.Refresher.close(move refresher)
+    let started = std.sync.Latch.new(1)
+    let joined = std.sync.Latch.new(1)
+    let calls = std.sync.Atomic.new<u64>(0)
+    let (leader, follower) = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let first = fork { lead(refresher, "item:9", 2000, started, joined, true) }
+            started.wait()
+            let second = fork { follow(refresher, "item:9", 2000, joined, calls) }
+            (first.join_ok(), second.join_ok())
+        }
+    }
+    assert leader is .Err(_)
+    assert follower is .Err(error) && error.message() == "upstream failed"
+    assert calls.load(.SeqCst) == 0
+}

@@ -1,0 +1,146 @@
+/// The board help tool: the same Markdown the shell shows, read only, for the active boards alone. One
+/// generic tool, so no board or product code is needed to publish a document to chat and MCP.
+namespace agent_tools
+
+/// One active board's help document.
+@derive(Eq)
+pub struct BoardDoc {
+    pub id: str
+    pub title: str
+    /// The board's help, exactly as the shell renders it.
+    pub markdown: str
+    /// Bundled images, only for this active board.
+    pub images: Vec<HelpImage> = []
+}
+
+/// The tool name, unique in a product.
+pub const HELP_TOOL: str = "board_help"
+
+/// Why the help tool refused a request.
+@derive(Eq)
+pub enum HelpRefusal {
+    UnknownBoard { id: str, known: Vec<str> }
+    UnknownImage { id: str, board: str }
+    TooManyImages
+    InvalidImage { id: str }
+}
+
+pub fn HelpRefusal.message(refusal: HelpRefusal) -> str {
+    match refusal {
+        .UnknownBoard { id, known } => "No active board $id documents itself. Choose from: ${std.text.join(known, ", ")}.",
+        .UnknownImage { id, board } => "No bundled help image $id in active board $board.",
+        .TooManyImages => "A board may bundle at most 3 help images.",
+        .InvalidImage { id } => "Invalid bundled help image: $id.",
+    }
+}
+
+@derive(std.Json)
+@std.Json(tag: "action", rename_all: "snake_case", deny_unknown_fields)
+priv enum HelpRequest {
+    List
+    Get { board_id: str }
+    Image { board_id: str, image_id: str }
+}
+
+@derive(std.Json)
+priv struct HelpList {
+    boards: Vec<HelpTitle>
+}
+
+@derive(std.Json)
+priv struct HelpTitle {
+    board_id: str
+    title: str
+}
+
+@derive(std.Json)
+priv struct HelpGuide {
+    board_id: str
+    title: str
+    markdown: str
+    images: Vec<HelpImageEntry>
+}
+
+/// What a guide says about an image: never its bytes.
+@derive(std.Json)
+priv struct HelpImageEntry {
+    image_id: str
+    caption: str
+    media_type: str
+    byte_length: u64
+}
+
+/// The help tool for the boards that wrote a document. It lists no tool when none did.
+pub layer Tools.Help(docs: Vec<BoardDoc>): Tools needs { Tools, CallMonitor } {
+    fn specs() -> Vec<ToolSpec> {
+        listed(Tools.specs(), if docs.any({ doc => is_documented(doc) }) { [help_spec()] } else { [] })
+    }
+    fn call(name: str, invocation: Invocation) -> std.json.Value fails { Error } {
+        if name != HELP_TOOL || !docs.any({ doc => is_documented(doc) }) { return Tools.call(name, invocation)? }
+        read_call<HelpRequest>(invocation, { request => answer_help(docs.view_of(), request)? })?
+    }
+}
+
+priv fn is_documented(doc: BoardDoc) -> bool { !core.text.trim(doc.markdown).is_empty() }
+
+priv fn help_spec() -> ToolSpec {
+    let board = schema.required("board_id", schema.text())
+    ToolSpec {
+        name: HELP_TOOL.clone(),
+        title: "Board help",
+        description: "Read the bundled help of an active board: what it shows, how to set it up, which actions it supports and where its limits are. Call it when a question is about a board rather than about a service item.",
+        owner: .Application,
+        access: .Read,
+        arguments: schema.flat([
+            schema.Action { name: "list", purpose: "The active boards that have help." },
+            schema.Action {
+                name: "get",
+                purpose: "The board's help as Markdown and an image metadata catalog, without image bytes.",
+                fields: [board.clone()],
+            },
+            schema.Action {
+                name: "image",
+                purpose: "Read one bundled help illustration from the active board. Use an image_id from get.",
+                fields: [board, schema.required("image_id", schema.text())],
+            },
+        ]),
+        approval: .NotNeeded,
+    }
+}
+
+priv fn answer_help(docs: [BoardDoc], request: HelpRequest) -> std.json.Value fails { Error } {
+    match request {
+        .List => encoded(HelpList {
+            boards: [HelpTitle { board_id: doc.id.clone(), title: doc.title.clone() } for doc in docs if is_documented(doc)],
+        })?,
+        .Get { board_id } => {
+            let doc = docs[find_doc(docs, core.text.trim(board_id))?]
+            validate_images(doc.images.view_of())?
+            encoded(HelpGuide {
+                board_id: doc.id.clone(),
+                title: doc.title.clone(),
+                markdown: doc.markdown.clone(),
+                images: [image_entry(image) for image in doc.images],
+            })?
+        },
+        .Image { board_id, image_id } => {
+            let id = core.text.trim(board_id)
+            let doc = docs[find_doc(docs, id)?]
+            validate_images(doc.images.view_of())?
+            for image in doc.images {
+                if image.id == image_id { return encoded(image.reply(doc.id)?)? }
+            }
+            fail Error.Help { refusal: .UnknownImage { id: image_id.clone(), board: id } }
+        },
+    }
+}
+
+/// The place of the documented board `id`.
+priv fn find_doc(docs: [BoardDoc], id: str) -> u64 fails { Error } {
+    for i in 0..docs.len() {
+        if docs[i].id == id && is_documented(docs[i]) { return i }
+    }
+    fail Error.Help {
+        refusal: .UnknownBoard { id: id.clone(), known: [doc.id.clone() for doc in docs if is_documented(doc)] },
+    }
+}

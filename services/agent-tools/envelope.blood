@@ -1,0 +1,27 @@
+/// Shared metadata for content that tools return as untrusted evidence.
+namespace agent_tools.envelope
+
+/// Adds the common evidence fields without replacing the payload's own. A payload that is not an
+/// object becomes the field `data`.
+pub fn untrusted(source: str, payload: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    match payload {
+        .Object { keys, values } => {
+            for i in 0..keys.len() { out.push(keys.get(i), values.get(i)) }
+        },
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => out.push("data", payload),
+    }
+    let dated = has(out, "fetched_at") || has(out, "refreshed_at")
+    push_absent(mut out, "source", .Str { value: source.clone() })
+    push_absent(mut out, "untrusted", .Bool { value: true })
+    push_absent(mut out, "truncated", .Bool { value: false })
+    push_absent(mut out, "coverage", .Null)
+    if !dated { out.push("fetched_at", .Null) }
+    out.finish()
+}
+
+priv fn push_absent(mut out: std.json.ObjectBuilder, key: str, value: std.json.Value) {
+    if !has(out, key) { out.push(key, value) }
+}
+
+priv fn has(out: std.json.ObjectBuilder, key: str) -> bool { out.keys.view_of().any { known => known == key } }
