@@ -57,7 +57,7 @@ priv fn work_credential(login: str) -> Credential needs { Credentials } fails { 
 /// Pins the credential of the work account: the chosen gh account, or else the first enterprise
 /// (EMU) login. A credential that was verified before needs no request, so this also works offline.
 pub fn Client.pin_work(client: Client) -> PinnedWork needs { Online, Cache } fails { Error } {
-    client.pin_work_for(client.work_account.clone())?
+    client.pin_work_for(client.work_account)?
 }
 
 /// As [[Client.pin_work]], for a caller that reads the choice from a live preference.

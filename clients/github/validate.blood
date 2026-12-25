@@ -32,8 +32,9 @@ priv fn all_bytes(text: str, holds: u8 -> bool) -> bool {
     bytes.all(holds)
 }
 
+/// `.` and `..` are not names: they would change the path of a URL.
 priv fn is_repo_part(part: str) -> bool {
-    !part.is_empty() && all_bytes(part, { b => std.text.is_ascii_alnum(b) || b == '.' || b == '_' || b == '-' })
+    !part.is_empty() && part != "." && part != ".." && all_bytes(part, { b => std.text.is_ascii_alnum(b) || b == '.' || b == '_' || b == '-' })
 }
 
 pub fn Repo.parse(value: str) -> Repo fails { Error } {

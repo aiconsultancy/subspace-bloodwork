@@ -41,7 +41,7 @@ priv struct ViewerData {
 }
 
 /// The variables of a document that has none.
-@derive(std.Json)
+@derive(Copy, std.Json)
 priv struct NoVars {}
 
 /// The login of the token for `login`, or of the default token.

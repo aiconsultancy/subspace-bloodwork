@@ -74,7 +74,7 @@ priv struct MergeBody {
     merge_method: str
 }
 
-@derive(std.Json)
+@derive(Copy, std.Json)
 priv struct MergeResult {
     merged: bool = false
 }

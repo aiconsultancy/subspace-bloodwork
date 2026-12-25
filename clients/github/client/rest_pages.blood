@@ -34,6 +34,14 @@ pub fn Client.organisation_repositories(client: Client, login: str) -> Vec<Repos
     repositories
 }
 
+/// Whether `text` has Unicode white space.
+priv fn has_white_space(text: str) -> bool {
+    for c in text.chars() {
+        if std.text.is_whitespace(c) { return true }
+    }
+    false
+}
+
 /// Whether `path` stays below the address of the API.
 priv fn is_api_path(path: str) -> bool {
     let pathname = path[0..(path.find("?") ?? path.len())].clone()
@@ -42,7 +50,7 @@ priv fn is_api_path(path: str) -> bool {
         && !path.contains("#")
         && !path.contains("\\")
         && !has_control(path)
-        && path.split_whitespace() == [path.clone()]
+        && !has_white_space(path)
         && !pathname.split("/").any({ part => part == "." || part == ".." })
 }
 

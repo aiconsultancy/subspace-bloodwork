@@ -103,37 +103,47 @@ priv fn merge_base_from(move answer: Result<client_github.internal.Answer, Error
     if sha.is_empty() { base.clone() } else { sha }
 }
 
-/// The bytes of a file at a commit, at most `max_bytes`.
-priv fn contents(client: Client, login: str, repo: Repo, sha: str, path: str, max_bytes: u64) -> Vec<u8> needs { Online } fails { Error } {
-    let segments: Vec<str> = ["repos", repo.owner.clone(), repo.name.clone(), "contents"]
-    segments.append_move(path.split("/"))
-    let url = client_github.internal.rest_url(client.api_url, segments, [("ref", sha.clone())])?
+/// A file at a commit.
+pub struct FileAt {
+    /// `owner/name`.
+    pub repo: str
+    /// 40 lower-case hex digits.
+    pub sha: str
+    /// Relative to the root of the repository.
+    pub path: str
+}
+
+/// The bytes of a file, at most `max_bytes`.
+priv fn contents(client: Client, login: str, file: FileAt, max_bytes: u64) -> Vec<u8> needs { Online } fails { Error } {
+    let Repo { owner, name } = Repo.parse(file.repo)?
+    check_sha(file.sha)?
+    check_path(file.path)?
+    let segments: Vec<str> = ["repos", owner, name, "contents"]
+    segments.append_move(file.path.split("/"))
+    let url = client_github.internal.rest_url(client.api_url, segments, [("ref", file.sha.clone())])?
     let call = client_github.internal.Call { max_bytes, ..client_github.internal.Call.get(url, client_github.internal.RAW) }
     client_github.internal.send_one_as(.Some(login.clone()), call)?.body
 }
 
-/// The text of a file at a commit: a 413 above 1 MB and a 415 for a binary file. It is kept for each
-/// account, so that it cannot reach an account without access to it.
-pub fn Client.file(client: Client, login: str, repo: str, sha: str, path: str) -> FileResponse needs { Online, Cache } fails { Error } {
+/// The text of a file: a 413 above 1 MB and a 415 for a binary file. It is kept for each account, so
+/// that it cannot reach an account without access to it.
+pub fn Client.file(client: Client, login: str, file: FileAt) -> FileResponse needs { Online, Cache } fails { Error } {
     check_login(login)?
-    let at = Repo.parse(repo)?
-    check_sha(sha)?
-    check_path(path)?
-    let key = "$login\n$at@$sha:$path"
+    let key = "$login\n${file.repo}@${file.sha}:${file.path}"
     if Cache.file(key) is .Some(text) { return FileResponse { text } }
-    let bytes = contents(client, login, at, sha, path, MAX_FILE_BYTES)?
+    let bytes = contents(client, login, file, MAX_FILE_BYTES)?
     if bytes.contains(0) { fail client_github.internal.failed(415, "The file is binary.") }
     let text = std.text.from_utf8_lossy(bytes.view_of())
     Cache.keep_file(key, text)
     FileResponse { text }
 }
 
-/// An image at a commit, at most 10 MB, of a type that [[image_type]] knows. It is not kept.
-pub fn Client.image(client: Client, login: str, repo: str, sha: str, path: str) -> Image needs { Online } fails { Error } {
+/// An image of at most 10 MB, of a type that [[image_type]] knows. It is not kept.
+pub fn Client.image(client: Client, login: str, file: FileAt) -> Image needs { Online } fails { Error } {
     check_login(login)?
-    let at = Repo.parse(repo)?
-    check_sha(sha)?
-    check_path(path)?
-    let .Some(content_type) = image_type(path) else { fail client_github.internal.failed(415, "The file is not a supported image.") }
-    Image { content_type, bytes: contents(client, login, at, sha, path, MAX_IMAGE_BYTES)? }
+    check_path(file.path)?
+    let .Some(content_type) = image_type(file.path) else {
+        fail client_github.internal.failed(415, "The file is not a supported image.")
+    }
+    Image { content_type, bytes: contents(client, login, file, MAX_IMAGE_BYTES)? }
 }
