@@ -51,6 +51,20 @@ These come from the Rust `AGENTS.md`. They cover `deps` and `test_deps`, and
 - `agent` stays in `runtimes/agent`, and `search-ui` in `host/search-ui`.
 - No path dependency leaves this repository.
 
+## Interface rules
+
+`port-check architecture` enforces these too. Test files are exempt from the first
+three.
+
+- Only `board-kit/dashboard` builds a switch. Others use `dashboard.toggle_row`, not
+  `ui.kit.switch`, `v.toggle` or `v.describe_switch`.
+- Only `board-kit/dashboard` builds a button that shows just an icon. Others use
+  `dashboard.icon_button`, which needs a label. A character such as `×` in a button
+  label is an icon too.
+- `host` does not test for a Space by its id. The Space declares what differs.
+- `host` holds no copy of a Space's artwork, as a file or as SVG text in source.
+- The search view stays in `host/search-ui`; the board kit does not define one.
+
 ## Commands
 
 ```sh

@@ -1,0 +1,130 @@
+namespace port_check
+
+/// The problems when the package in `folder` has the file `name` with `text`.
+priv fn interface_problems_of(folder: str, name: str, text: str) -> Vec<str> {
+    let packages = every_place()
+    for package in mut packages {
+        if package.folder == folder { package.files = [File { path: "$folder/$name", text: text.clone() }] }
+    }
+    interface_problems(packages)
+}
+
+/// Whether line 2 of a view in a Space, which is `line`, breaks the rule that names `control`.
+priv fn is_refused(line: str, control: str) -> bool {
+    let problems = interface_problems_of("spaces/notes", "view.blood", "namespace notes\n$line\n")
+    problems.len() == 1 && problems[0].starts_with("spaces/notes/view.blood:2: ") && problems[0].ends_with("use dashboard.$control")
+}
+
+priv fn is_accepted(line: str) -> bool { interface_problems_of("spaces/notes", "view.blood", line) == [] }
+
+test "a switch made without the shared control is refused" {
+    assert is_refused("ui.kit.switch(mut v, \"wrap\", \"Wrap\", on, .Wrap, theme)", "toggle_row")
+    assert is_refused("ui.kit.switch_compact(mut v, \"wrap\", \"Wrap\", on, .Wrap, theme)", "toggle_row")
+    assert is_refused("v.toggle(\"wrap\", \"Wrap\", on, wrap_msg)", "toggle_row")
+    assert is_refused("v.toggle_on_styled(\"wrap\", \"Wrap\", on, st) { b => .Wrap(b) }", "toggle_row")
+    assert is_refused("v.describe_switch(on)", "toggle_row")
+}
+
+test "the shared switch, and other things named toggle, are accepted" {
+    assert is_accepted("dashboard.toggle_row(mut v, \"wrap\", \"Wrap\", .new(on, false), t, .Wrap)")
+    assert is_accepted("state.toggle(2)\n// v.toggle(\"x\")\nlet example = \"ui.kit.switch(mut v)\"")
+    let raw = "v.button_box(\"action\", label, .Fill, .Fill, st, move msg)\nv.describe_switch(on)"
+    assert interface_problems_of("board-kit/dashboard", "controls.blood", raw) == []
+    assert interface_problems_of("host/shell", "view_tests.blood", raw) == []
+}
+
+test "an icon button made without the shared control is refused" {
+    assert is_refused("ui.kit.icon_button(mut v, \"close\", \"Close\", \"xmark\", .Small, .Quiet, theme, .Close)", "icon_button")
+    assert is_refused("dashboard.button(mut v, \"close\", \"× Close\", .Quiet, t, .Close)", "icon_button")
+    assert is_refused("v.button(\"close\", \"\\u{d7}\", .Close)", "icon_button")
+    assert is_refused("v.button(\"more\", \"…\", .More)", "icon_button")
+    assert is_refused("dashboard.press(mut v, \"x\", \"Close\", b, look, 0, .Close) { mut v => dashboard.draw_icon(mut v, \"i\", .Cross, 16.0, ink) }", "icon_button")
+    assert is_refused("v.icon(\"x\", \"xmark\", size, spec) v.on_click(.Close)", "icon_button")
+    assert is_refused("v.row(\"x\", b) { mut v => v.system_symbol(\"i\", \"xmark\", 16.0, 12.0, 4, tint) } v.on_click(.Close)", "icon_button")
+}
+
+test "the shared icon button, and an icon beside text, are accepted" {
+    assert is_accepted("dashboard.icon_button(mut v, \"close\", \"Close\", .Cross, t.fg, t, .Close)")
+    assert is_accepted("dashboard.button(mut v, \"open\", \"Open…\", .Quiet, t, .Open)")
+    assert is_accepted("dashboard.draw_icon(mut v, \"mark\", .Dot, 12.0, ink)\nv.space()")
+    assert is_accepted("""
+        dashboard.press(mut v, "tab", label, b, look, 0, .Show) { mut v =>
+            dashboard.draw_icon(mut v, "icon", icon, 14.0, ink)
+            if !narrow { v.text("title", title, st) }
+        }
+        v.rect("scrim", b)
+        v.on_click(.CloseOverlay)
+        """)
+    let raw = "ui.kit.icon_button(mut v, \"x\", \"Close\", \"xmark\", .Small, .Quiet, theme, .Close)"
+    assert interface_problems_of("board-kit/dashboard", "controls.blood", raw) == []
+}
+
+test "host code that tests for a Space by id is refused" {
+    let lines: [str; 5] = [
+        "if info.id == \"github\" { a() }",
+        "if \"actions\" != info.id { a() }",
+        "match id { \"github-copilot-agents\" => a(), _ => b() }",
+        "match id { \"irc\" | \"other\" => a(), _ => b() }",
+        "if id is \"notes\" { a() }",
+    ]
+    for line in lines {
+        let problems = interface_problems_of("host/shell", "settings.blood", "namespace shell\n$line\n")
+        assert problems.len() == 1 && problems[0].contains("host/shell/settings.blood:2: tests for the Space ")
+    }
+}
+
+test "a Space id that host code does not compare is accepted" {
+    let text = "file.token_present(\"github\")\nv.row(\"actions\", b)\nif id == \"terminal\" { a() }\nlet name = \"notes\""
+    assert interface_problems_of("host/shell", "settings.blood", text) == []
+    let compared = "if id == \"github\" { a() }"
+    assert interface_problems_of("host/shell", "settings_tests.blood", compared) == []
+    assert interface_problems_of("spaces/notes", "view.blood", compared) == []
+}
+
+test "a search view in the board kit is refused" {
+    let named = interface_problems_of("board-kit/dashboard", "find.blood", "namespace dashboard\npub struct SearchView {}\n")
+    assert named == ["board-kit/dashboard/find.blood:2: SearchView belongs in host/search-ui"]
+    let in_tests = interface_problems_of("board-kit/dashboard", "find_tests.blood", "namespace dashboard.search_view\n")
+    assert in_tests == ["board-kit/dashboard/find_tests.blood:1: search_view belongs in host/search-ui"]
+    let filed = interface_problems_of("board-kit/dashboard", "search_view.blood", "namespace dashboard\n")
+    assert filed == ["board-kit/dashboard/search_view.blood: the search view belongs in host/search-ui"]
+}
+
+test "search in the board kit, and a search view in the host, are accepted" {
+    let service = "// pub struct SearchView {}\nlet example = \"SearchView\"\nsearch.Service.new()"
+    assert interface_problems_of("board-kit/dashboard", "find.blood", service) == []
+    assert interface_problems_of("host/shell", "search_view.blood", "pub struct SearchView {}") == []
+}
+
+const DRAWING: str = "<svg viewBox=\"0 0 16 16\"><path d=\"M1 1h2\"/></svg>"
+
+/// The problems when the Space `notes` owns `mark.svg` and the host package has `host_image` and
+/// `host_text`.
+priv fn artwork_problems_of(host_image: Image, host_text: str) -> Vec<str> {
+    let packages = every_place()
+    for package in mut packages {
+        if package.folder == "spaces/notes" {
+            package.images = [Image { path: "spaces/notes/assets/mark.svg", bytes: std.bytes.of_str(DRAWING) }]
+        }
+        if package.folder == "host/shell" {
+            package.images = [host_image.clone()]
+            package.files = [File { path: "host/shell/logo.blood", text: host_text.clone() }]
+        }
+    }
+    interface_problems(packages)
+}
+
+test "a copy of a Space's artwork in the host is refused" {
+    let own = Image { path: "host/shell/assets/own.png", bytes: [1, 2, 3] }
+    let same_name = Image { path: "host/shell/art/mark.svg", bytes: std.bytes.of_str("<svg/>") }
+    assert artwork_problems_of(same_name, "") == ["host/shell/art/mark.svg: copies artwork of a Space, spaces/notes/assets/mark.svg"]
+    let renamed = Image { path: "host/shell/assets/logo.svg", bytes: std.bytes.of_str(DRAWING) }
+    assert artwork_problems_of(renamed, "") == ["host/shell/assets/logo.svg: copies artwork of a Space, spaces/notes/assets/mark.svg"]
+    let raw = "namespace shell\nconst LOGO: str = r#\"<svg viewBox=\"0 0 16 16\">\n  <path d=\"M1 1h2\"/>\n</svg>\"#\n"
+    assert artwork_problems_of(own, raw) == ["host/shell/logo.blood:2: copies artwork of a Space, spaces/notes/assets/mark.svg"]
+}
+
+test "the host's own artwork is accepted" {
+    let own = Image { path: "host/shell/assets/own.svg", bytes: std.bytes.of_str("<svg viewBox=\"0 0 9 9\"/>") }
+    assert artwork_problems_of(own, "const LOGO: str = r#\"<svg viewBox=\"0 0 8 8\"/>\"#") == []
+}
