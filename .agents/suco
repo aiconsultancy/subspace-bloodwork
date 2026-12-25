@@ -17,10 +17,13 @@ if [ -x "$main" ]; then
   PATH=$HOME/.blood/bin:$PATH
   # What suco itself keeps: runs, and which abilities of a project you trust.
   SUCO_DATA=${SUCO_DATA:-$port/data}
+  # The copy has the abilities of main, so that each worktree can use them. Without this,
+  # suco warns at each start that it leaves out those of the worktree.
+  LOG_LEVEL=${LOG_LEVEL:-Error}
   XDG_STATE_HOME=$port/home/.local/state
   HOME=$port/home
   export XDG_CACHE_HOME XDG_CONFIG_HOME XDG_DATA_HOME CARGO_HOME RUSTUP_HOME PATH
-  export SUCO_DATA XDG_STATE_HOME HOME
+  export SUCO_DATA LOG_LEVEL XDG_STATE_HOME HOME
   exec "$main" "$@"
 fi
 if ! command -v suco >/dev/null; then

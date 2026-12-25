@@ -35,6 +35,8 @@ export const setUp = () => {
         ...process.env,
         HOME: join(root, "home"),
         SUCO_DATA: join(root, "data"),
+        // If it is set, it has the abilities that the user trusts.
+        XDG_STATE_HOME: join(root, "state"),
         ...env,
       },
     });
@@ -81,6 +83,8 @@ export const setUp = () => {
 
   beforeAll(() => {
     expect(SUCO, "Set SUCO to the main.ts of a checkout of suco").not.toBe("");
+    // A project of its own. In another one, Suco would look for the abilities there.
+    sh(root, "git", "init", "--quiet");
     // Suco adds only what is in a commit.
     const repository = join(root, "repository");
     const identity = ["-c", "user.name=t", "-c", "user.email=t@localhost"];
