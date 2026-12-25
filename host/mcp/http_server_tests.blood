@@ -109,3 +109,20 @@ test "a stopped server ends a call that runs" {
         assert Gate.arrived() == 1
     } }
 }
+
+test "many clients can connect before the server takes the first" {
+    provide { std.sys.Host } {
+        let listening = HttpServer.bind(HttpOptions { bind: std.sys.SocketAddr.localhost(0) })?
+        defer listening.close()
+        let connected: u64 = 0
+        let open = Vec.new_linear<std.os.Fd>()
+        // The first that does not fit waits for its time to run out, so stop there.
+        while connected < 500 {
+            let next: Option<std.os.Fd> = try std.sys.Net.connect(listening.address(), .Some(std.os.Timespec { sec: 0, nsec: 500_000_000 }))
+            match move next { .Some(fd) => open.push_linear(move fd), .None => break }
+            connected += 1
+        }
+        Vec.drain_with(move open) { move fd => std.sys.Net.close_quiet(move fd) }
+        assert connected == 500
+    }
+}
