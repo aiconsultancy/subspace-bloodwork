@@ -45,7 +45,6 @@ priv fn open_settings<S: dashboard.SpaceSet<M>, M: std.Clone + std.Storable>(mut
 priv fn leave_settings<S: dashboard.SpaceSet<M>, M: std.Clone + std.Storable>(mut a: App<S, M>, mut cmds: ui.Cmds<Msg<M>>) {
     let .Settings { edit } = a.overlay else { return }
     if !edit.asking && !a.unsaved() {
-        a.requests.push(.Close)
         close(mut a, mut cmds)
         return
     }
@@ -60,8 +59,12 @@ priv fn discard_settings<S: dashboard.SpaceSet<M>, M: std.Clone + std.Storable>(
     let .Settings { edit } = a.overlay else { return }
     a.theme = edit.theme_before
     a.density = edit.density_before
-    a.requests.push(.Close)
     close(mut a, mut cmds)
+}
+
+/// Saves a theme that the palette chose. In Settings, Save does it.
+priv fn save_appearance_now<S, M>(mut a: App<S, M>) {
+    if !(a.overlay is .Settings { .. }) { a.requests.push(.Appearance { theme: a.theme, density: a.density }) }
 }
 
 /// Turns a Space on or off in the dialog. The last Space that is on stays on.
@@ -192,7 +195,7 @@ priv fn appearance_page<S, M: std.Clone + std.Storable>(a: App<S, M>, t: dashboa
             .SetDensity { density: if i == 0 { .Compact } else { .Regular } }
         }
     }
-    dashboard.caption(mut v, "note", "A change shows at once. Save keeps it; Cancel brings back the previous appearance.", t.muted, t)
+    dashboard.caption(mut v, "note", if a.saves { "A change shows at once. Save keeps it; Cancel brings back the previous appearance." } else { "These choices last until you close the app." }, t.muted, t)
 }
 
 priv fn spaces_page<S, M: std.Clone + std.Storable>(a: App<S, M>, edit: Edit, t: dashboard.Tokens, mut v: ui.View<Msg<M>>) {
@@ -202,7 +205,7 @@ priv fn spaces_page<S, M: std.Clone + std.Storable>(a: App<S, M>, edit: Edit, t:
             let info = a.infos[i]
             let last = edit.on[i] && count == 1
             dashboard.toggle_row(mut v, info.id, info.title, .new(edit.on[i], last), t, .SwitchSpace { ix: i })
-            v.col("about-$i", ui.Box { pad: ui.Insets { left: 8.0, top: 0.0, right: 60.0, bottom: 6.0 } }) { mut v =>
+            v.col("about-$i", ui.Box { pad: ui.Insets { left: 8.0, top: 4.0, right: 60.0, bottom: 6.0 } }) { mut v =>
                 dashboard.caption(mut v, "text", info.description, t.muted, t)
             }
         }

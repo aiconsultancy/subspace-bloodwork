@@ -40,14 +40,19 @@ pub enum Reply {
     AppearanceRefused { error: str }
 }
 
+///
+/// With empty paths, nothing is read or written: the choices last for the run.
 pub struct Store {
-    config: str
-    state: str
+    priv config: str = ""
+    priv state: str = ""
     /// The config file as Settings opened it.
     priv editing: Option<core.settings.File> = .None
 }
 
 pub fn Store.new(config: str, state: str) -> Store { Store { config: config.clone(), state: state.clone() } }
+
+/// A store with no files.
+pub fn Store.memory() -> Store { Store {} }
 
 /// The files of this product, or `.None` when the platform gives no directory for them.
 pub fn Store.system() -> Option<Store> needs { product.Naming, std.sys.Env } {
@@ -55,6 +60,9 @@ pub fn Store.system() -> Option<Store> needs { product.Naming, std.sys.Env } {
     let .Some(state) = core.state.path() else { return .None }
     .Some(Store.new(config, state))
 }
+
+/// The answer when there are no files.
+priv fn unsaved_reply(request: Request) -> Option<Reply> { if request is .Save { .. } { .Some(.Saved) } else { .None } }
 
 /// What the files hold at the start.
 pub struct Saved {
@@ -89,6 +97,7 @@ priv fn saved_theme_or_default(saved: Option<str>, themes: [dashboard.Theme], de
 /// Does `request`. A request that needs no answer gives `.None`.
 pub fn Store.serve(mut store: Store, move request: Request) -> Option<Reply>
     needs { std.sys.Fs, std.sys.Env, std.sys.Clock, core.former_ids.Installed, core.config.ChatDefault } {
+    if store.config == "" { return unsaved_reply(request) }
     match move request {
         .Open => match try core.settings.File.open(store.config) {
             .Ok(file) => {
@@ -151,5 +160,5 @@ priv fn save_appearance(file: str, theme: dashboard.Theme, density: dashboard.De
 }
 
 priv fn partial_save_message(error: str, spaces_saved: bool) -> str {
-    if spaces_saved { "The choice of Spaces was saved. Appearance was not saved: $error" } else { error.clone() }
+    if spaces_saved { "Service settings were saved. Appearance was not saved: $error" } else { error.clone() }
 }

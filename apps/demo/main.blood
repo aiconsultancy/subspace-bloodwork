@@ -62,9 +62,20 @@ pub fn descriptor() -> product.Descriptor {
     }
 }
 
-pub fn new_app() -> shell.App<Spaces, SpaceMsg> fails { Refused } {
+pub fn new_app(choices: shell.Choices = shell.Choices {}) -> shell.App<Spaces, SpaceMsg> fails { Refused } {
     let valid = try { descriptor().validate()? } catch { e => fail Refused { text: "$e" } }
-    try { shell.App.new(valid, Spaces {}, shell.Choices {})? } catch { e => fail Refused { text: "$e" } }
+    try { shell.App.new(valid, Spaces {}, choices)? } catch { e => fail Refused { text: "$e" } }
+}
+
+/// The app as its files leave it, and the store that saves later choices.
+priv fn saved_app() -> (shell.App<Spaces, SpaceMsg>, shell.Store)
+    needs { product.Naming, std.sys.Env, std.sys.Fs, core.former_ids.Installed, core.config.ChatDefault } fails { Refused } {
+    try { product.Naming.configure_data_name(descriptor().id)? } catch { e => fail Refused { text: "$e" } }
+    let .Some(store) = shell.Store.system() else { return (new_app()?, shell.Store.memory()) }
+    let saved = store.load()
+    let app = new_app(saved.choices)?
+    app.restore(saved)
+    (move app, store)
 }
 
 priv const HELP: str = """
@@ -72,7 +83,8 @@ priv const HELP: str = """
            demo [--space ID] [--item ID] [--theme serum|plasma] [--open palette|settings]
                 [--headless-render FILE --frames N]
 
-    Shows the Subspace Bloodwork shell with test data.
+    Shows the Subspace Bloodwork shell with test data. Settings are saved in the
+    bloodwork-demo folder of the user's configuration and state directories.
     """
 
 /// Applies the command line to `app`.
@@ -119,7 +131,7 @@ pub fn apply_args(mut app: shell.App<Spaces, SpaceMsg>, args: Vec<str>) fails { 
 pub struct Refused { pub text: str }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, ui.WindowHost } {
+    provide { std.sys.Host, ui.WindowHost, product.Naming.Live(.Stable), core.former_ids.Installed.Live, core.config.ChatDefault.Live } {
         let args = std.os.args()
         if args.contains("--help") || args.contains("-h") {
             std.sys.Stdio.write_out(HELP) ?? ()
@@ -130,9 +142,9 @@ pub fn main() -> u8 {
                 capture_command(args[1..].to_vec())?
                 return 0
             }
-            let app = new_app()?
+            let (app, store) = saved_app()?
             apply_args(mut app, args)?
-            let code = shell.run(move app)
+            let code = shell.run(move app, move store)
             if code == 2 { std.sys.Stdio.eprintln("demo: could not open a window. See docs/ui-setup.md.") }
             code
         } catch {

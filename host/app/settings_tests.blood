@@ -1,0 +1,233 @@
+namespace shell
+
+priv const CONFIG: str = "/home/config/app/config.json"
+priv const STATE: str = "/home/state/app/state.json"
+
+priv fn put(file: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all((try std.path.parent(file)).ok() ?? "/")?
+    std.sys.write_text(file, text)?
+}
+
+priv fn text_of(file: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(file) ?? "" }
+
+/// Answers what the shell asked for, as [[run]] does.
+pub fn Rig.serve(mut r: Rig, mut store: Store) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, core.former_ids.Installed, core.config.ChatDefault } {
+    for request in std.mem.take(mut r.app.requests) {
+        if store.serve(request.clone()) is .Some(reply) { r.send(.Stored { reply: reply.clone() }) }
+    }
+}
+
+pub fn Rig.press(mut r: Rig, mut store: Store, id: ui.Id) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, core.former_ids.Installed, core.config.ChatDefault } {
+    r.play([.Activate { id }])
+    r.serve(mut store)
+}
+
+pub fn Rig.escape(mut r: Rig, mut store: Store) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, core.former_ids.Installed, core.config.ChatDefault } {
+    r.play([plain(.Escape)])
+    r.serve(mut store)
+}
+
+/// A shell with its files, and Settings open at the list of Spaces.
+priv fn open_rig(mut store: Store) -> Rig
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, core.former_ids.Installed, core.config.ChatDefault } fails { product.Error, RegistrationError } {
+    let r = rig()?
+    r.app.restore(store.load())
+    r.send(.OpenSettings { page: .Spaces })
+    r.serve(mut store)
+    r
+}
+
+pub fn Rig.edit(r: Rig) -> Edit fails { std.NotFound } {
+    let .Settings { edit } = r.app.overlay else { fail std.NotFound {} }
+    edit.clone()
+}
+
+priv fn space_switch(id: str) -> ui.Id { settings_panel().child("page").child("list").child(id).child("action") }
+priv fn theme_choice(n: u64) -> ui.Id { settings_panel().child("page").child("theme").child("choice").child("choice-$n").child("action") }
+
+test "Settings turns Spaces off when it saves, and keeps one on" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, core.former_ids.Installed.Live, core.config.ChatDefault.Live } {
+        let store = Store.new(CONFIG, STATE)
+        let r = open_rig(mut store)?
+        r.press(mut store, space_switch("left"))
+        assert r.edit()?.on == [false, true]
+        assert r.app.on == [true, true] && r.app.active == 0
+        r.press(mut store, space_switch("right"))
+        assert r.edit()?.on == [false, true]
+        r.press(mut store, settings_button("save"))
+        assert r.app.overlay is .None
+        assert r.app.on == [false, true] && r.app.active == 1
+        assert !r.shows(tab_id(0))
+        assert r.app.toasts[0].toast.text == "Settings saved."
+        assert store.load().choices.enabled == [("left", false)]
+    }
+}
+
+test "clean and reverted settings escape without a confirmation" {
+    for reverted in [false, true] {
+        provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, core.former_ids.Installed.Live, core.config.ChatDefault.Live } {
+            let store = Store.new(CONFIG, STATE)
+            let r = open_rig(mut store)?
+            if reverted {
+                r.press(mut store, space_switch("left"))
+                r.press(mut store, space_switch("left"))
+            }
+            assert !r.app.unsaved()
+            r.escape(mut store)
+            assert r.app.overlay is .None
+        }
+    }
+}
+
+test "every dirty close route preserves the editor and escape returns to it" {
+    for route in ["escape", "cancel", "close"] {
+        provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, core.former_ids.Installed.Live, core.config.ChatDefault.Live } {
+            let store = Store.new(CONFIG, STATE)
+            let r = open_rig(mut store)?
+            r.press(mut store, space_switch("left"))
+            match route {
+                "escape" => r.escape(mut store)
+                "cancel" => r.press(mut store, settings_button("cancel"))
+                _ => r.press(mut store, settings_panel().child("head").child("close").child("action"))
+            }
+            assert r.edit()?.asking
+            assert r.shows(settings_button("discard"))
+            r.escape(mut store)
+            assert !r.edit()?.asking
+            assert !r.shows(settings_button("discard"))
+            assert r.edit()?.on == [false, true]
+            r.escape(mut store)
+            assert r.edit()?.asking
+            r.press(mut store, settings_button("discard"))
+            assert r.app.overlay is .None
+            assert r.app.on == [true, true]
+        }
+    }
+}
+
+test "discard restores the opening preview without writing either file" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, core.former_ids.Installed.Live, core.config.ChatDefault.Live } {
+        put(CONFIG, "{}")?
+        put(STATE, r#"{"appearance.theme":"serum"}"#)?
+        let store = Store.new(CONFIG, STATE)
+        let r = open_rig(mut store)?
+        r.send(.OpenSettings { page: .Appearance })
+        r.press(mut store, theme_choice(1))
+        assert r.app.theme is .Plasma
+        r.escape(mut store)
+        assert r.app.theme is .Plasma
+        r.press(mut store, settings_button("discard"))
+        assert r.app.overlay is .None
+        assert r.app.theme is .Serum
+        assert text_of(CONFIG) == "{}"
+        assert text_of(STATE) == r#"{"appearance.theme":"serum"}"#
+    }
+}
+
+test "save and exit persists config and preferences through pointer and enter" {
+    for keyboard in [false, true] {
+        provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, core.former_ids.Installed.Live, core.config.ChatDefault.Live } {
+            let store = Store.new(CONFIG, STATE)
+            let r = open_rig(mut store)?
+            r.press(mut store, space_switch("left"))
+            r.send(.OpenSettings { page: .Appearance })
+            r.press(mut store, theme_choice(1))
+            r.escape(mut store)
+            if keyboard {
+                assert r.scene.focused() == settings_button("save")
+                r.play([plain(.Enter)])
+            } else {
+                let steps = click(r, settings_button("save"))?
+                r.play(move steps)
+            }
+            r.serve(mut store)
+            assert r.app.overlay is .None
+            let saved = store.load()
+            assert saved.choices.enabled == [("left", false)]
+            assert saved.theme is .Plasma && saved.density is .Regular
+            assert saved.notices.is_empty()
+        }
+    }
+}
+
+test "config changed externally still rejects save and keeps draft dirty" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, core.former_ids.Installed.Live, core.config.ChatDefault.Live } {
+        let store = Store.new(CONFIG, STATE)
+        let r = open_rig(mut store)?
+        put(CONFIG, r#"{"autoRefresh":false}"#)?
+        r.press(mut store, space_switch("left"))
+        r.press(mut store, settings_button("save"))
+        assert r.edit()?.error.contains("changed externally")
+        assert r.app.unsaved()
+        assert text_of(CONFIG) == r#"{"autoRefresh":false}"#
+        assert text_of(STATE) == ""
+    }
+}
+
+test "failed save and exit keeps the draft shows the error and allows retry" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, core.former_ids.Installed.Live, core.config.ChatDefault.Live } {
+        put(CONFIG, "{}")?
+        let store = Store.new(CONFIG, STATE)
+        let r = open_rig(mut store)?
+        r.press(mut store, space_switch("left"))
+        put(CONFIG, r#"{"external-edit":true}"#)?
+        r.escape(mut store)
+        r.press(mut store, settings_button("save"))
+        assert !r.edit()?.asking
+        assert r.app.unsaved()
+        let error = settings_panel().child("error").child("text")
+        assert r.shows(error)
+        assert r.scene.a11y.speak(error).contains("changed externally")
+        assert r.edit()?.on == [false, true]
+        put(CONFIG, "{}")?
+        r.press(mut store, settings_button("save"))
+        assert r.app.overlay is .None
+        assert store.load().choices.enabled == [("left", false)]
+    }
+}
+
+test "a config file that Settings cannot read closes the dialog and says why" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, core.former_ids.Installed.Live, core.config.ChatDefault.Live } {
+        put(CONFIG, "{")?
+        let store = Store.new(CONFIG, STATE)
+        let r = open_rig(mut store)?
+        assert r.app.overlay is .None
+        assert r.app.toasts[0].toast.text == "Cannot open settings: settings file contains invalid JSON"
+        assert text_of(CONFIG) == "{"
+    }
+}
+
+test "the palette saves a theme at once, and a refusal shows" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, core.former_ids.Installed.Live, core.config.ChatDefault.Live } {
+        let store = Store.new(CONFIG, STATE)
+        let r = rig()?
+        r.send(.SetTheme { theme: .Plasma })
+        r.serve(mut store)
+        assert store.load().theme is .Plasma
+        std.sys.Fs.make_dir_all("/home/blocked/state.json")?
+        let blocked = Store.new(CONFIG, "/home/blocked/state.json")
+        r.send(.SetTheme { theme: .Serum })
+        r.serve(mut blocked)
+        assert r.app.toasts[0].toast.text.starts_with("Could not save appearance: ")
+    }
+}
+
+test "without files the choices last for the run" {
+    let r = rig()?
+    r.send(.OpenSettings { page: .Appearance })
+    r.play([.Activate { id: theme_choice(1) }, .Activate { id: settings_button("save") }])
+    let requests = std.mem.take(mut r.app.requests)
+    assert requests.len() == 2 && requests[0] is .Open
+    let .Some(reply) = unsaved_reply(requests[1]) else { fail std.NotFound {} }
+    r.send(.Stored { reply: reply.clone() })
+    assert r.app.overlay is .None && r.app.theme is .Plasma
+}
+
+test "a Space cannot take the person out of settings that are not saved" {
+    let r = rig()?
+    r.send(.OpenSettings { page: .Spaces })
+    r.play([.Activate { id: space_switch("left") }])
+    r.send(.Show { ix: 1, item: "" })
+    r.send(.OpenPalette { mode: .Items })
+    assert r.app.active == 0 && r.edit()?.on == [false, true]
+}
