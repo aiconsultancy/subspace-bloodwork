@@ -1,0 +1,110 @@
+/// Canonical service identities recorded by board adapters.
+namespace search
+
+priv const MAX_REFERENCE_PART_BYTES: u64 = 512
+priv const MAX_REFERENCE_BYTES: u64 = 1024
+priv const MAX_KIND_CHARS: u64 = 64
+priv const BUILT_IN: [str; 5] = [
+    "repository", "branch", "commit", "github", "github-copilot-agents",
+]
+
+/// The reference kinds an app registered, beside the built-in ones.
+pub shareable service ReferenceKinds default ReferenceKinds.Live {
+    /// Registers an app-owned kind before indexing starts. A name is 1 to 64 ASCII characters,
+    /// starts with a lower-case letter and holds only lower-case letters, digits and hyphens.
+    /// Registration is idempotent and lasts as long as the layer.
+    fn register(kind: str) fails { Error }
+    fn is_known(kind: str) -> bool
+}
+
+pub layer ReferenceKinds.Live: ReferenceKinds {
+    let kinds: Shared<Mutex<std.BTreeSet<str>>> = no_kinds()
+    defer release_kinds(move kinds)
+
+    fn register(kind: str) fails { Error } {
+        if !is_kind_name(kind) { fail .InvalidReferenceKind }
+        kinds.with_mutex { mut set =>
+            let _ = set.insert(kind.clone())
+        }
+    }
+    fn is_known(kind: str) -> bool {
+        is_built_in(kind) || kinds.with_mutex { mut set => set.contains(kind) }
+    }
+}
+
+priv fn no_kinds() -> Shared<Mutex<std.BTreeSet<str>>> { Shared.new_mutex(std.BTreeSet.new()) }
+
+priv fn release_kinds(move kinds: Shared<Mutex<std.BTreeSet<str>>>) { Shared.release_mutex(move kinds) }
+
+priv fn is_kind_name(kind: str) -> bool {
+    let bytes: [u8] = kind
+    bytes.len() >= 1 && bytes.len() <= MAX_KIND_CHARS && is_lower(bytes[0]) &&
+        bytes.all { b => is_lower(b) || std.text.is_ascii_digit(b) || b == '-' }
+}
+
+priv fn is_built_in(kind: str) -> bool {
+    for known in BUILT_IN {
+        if known == kind { return true }
+    }
+    false
+}
+
+priv fn is_lower(b: u8) -> bool { b >= 'a' && b <= 'z' }
+
+/// A canonical service identity, `kind:value`, of a known kind.
+@derive(Eq, std.Json)
+pub struct ReferenceIdentity {
+    priv value: str
+}
+
+pub fn ReferenceIdentity.repository(repository: str) -> ReferenceIdentity needs { ReferenceKinds } fails { Error } {
+    canonical("repository", [repository.clone()])?
+}
+
+pub fn ReferenceIdentity.branch(repository: str, branch: str) -> ReferenceIdentity needs { ReferenceKinds } fails { Error } {
+    canonical("branch", [repository.clone(), branch.clone()])?
+}
+
+pub fn ReferenceIdentity.commit(repository: str, commit: str) -> ReferenceIdentity needs { ReferenceKinds } fails { Error } {
+    canonical("commit", [repository.clone(), commit.clone()])?
+}
+
+pub fn ReferenceIdentity.github(repository: str, number: u64) -> ReferenceIdentity needs { ReferenceKinds } fails { Error } {
+    canonical("github", [repository.clone(), "$number"])?
+}
+
+pub fn ReferenceIdentity.github_copilot_agents(task: str) -> ReferenceIdentity needs { ReferenceKinds } fails { Error } {
+    canonical("github-copilot-agents", [task.clone()])?
+}
+
+/// An identity of an app-registered kind; see [[ReferenceKinds.register]].
+pub fn ReferenceIdentity.from_kind(kind: str, parts: [str]) -> ReferenceIdentity needs { ReferenceKinds } fails { Error } {
+    // The exact kind: the parts are joined with `:`, so a kind that held one would pass as its
+    // prefix.
+    if !ReferenceKinds.is_known(kind) { fail .InvalidReference }
+    canonical(kind, parts)?
+}
+
+pub fn ReferenceIdentity.parse(value: str) -> ReferenceIdentity needs { ReferenceKinds } fails { Error } {
+    let at = value.find(":") ?? fail .InvalidReference
+    let kind = value[0..at].clone()
+    if !ReferenceKinds.is_known(kind) || at + 1 == value.len() || value.len() > MAX_REFERENCE_BYTES {
+        fail .InvalidReference
+    }
+    ReferenceIdentity { value: value.clone() }
+}
+
+pub fn ReferenceIdentity.as_str(identity: ReferenceIdentity) -> str { identity.value.clone() }
+
+priv fn canonical(kind: str, parts: [str]) -> ReferenceIdentity needs { ReferenceKinds } fails { Error } {
+    let value = kind.clone()
+    for part in parts {
+        let trimmed = core.text.trim(part)
+        if trimmed.is_empty() || part.len() > MAX_REFERENCE_PART_BYTES { fail .IncompleteReference }
+        value.push(":")
+        for c in trimmed.chars() {
+            std.text.push_char(mut value, std.text.lower_char(c))
+        }
+    }
+    ReferenceIdentity.parse(value)?
+}

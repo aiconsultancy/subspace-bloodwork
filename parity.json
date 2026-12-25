@@ -246,8 +246,9 @@
       "package": "search",
       "rust_lines": 5562,
       "rust_tests": 60,
-      "ported_tests": 0,
-      "status": "todo"
+      "ported_tests": 58,
+      "status": "ported",
+      "note": "The two schema migration tests are dropped: the port has a new file format. services/search/README.md gives the reason."
     },
     {
       "name": "subspace-search-onnx",

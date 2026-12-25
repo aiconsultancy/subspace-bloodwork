@@ -1,0 +1,16 @@
+namespace search
+
+priv const MAX_BOARDS: u64 = 32
+priv const MAX_QUERY: u64 = 2048
+priv const MAX_RESULTS: u64 = 100
+priv const MAX_TERMS: u64 = 64
+priv const MAX_IDENTIFIER: u64 = 2048
+priv const MAX_NAME: u64 = 100
+priv const MAX_RETENTION: u32 = 3650
+priv const MAX_QUOTA: u64 = 100_000_000_000
+priv const EXCERPT_BYTES: u64 = 2048
+priv const BODY_BYTES: u64 = 8192
+priv const RESPONSE_RESERVE: u64 = 65_536
+priv const STORAGE_FACTOR: u64 = 3
+priv const MAX_RECORDS: u64 = 1000
+priv const SECONDS_PER_DAY: i64 = 86_400

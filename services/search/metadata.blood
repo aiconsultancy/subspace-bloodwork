@@ -1,0 +1,75 @@
+/// The relation identities and the project facet of retained documents.
+namespace search
+
+priv const MAX_REFERENCES: u64 = 64
+/// The most documents one metadata write covers, as one upsert batch does.
+priv const MAX_METADATA_BATCH: u64 = 100
+priv const MAX_VALUE: u64 = 1024
+priv const MAX_RELATION_TYPE: u64 = 128
+
+priv fn write_metadata(store: Store, scope: Scope, entries: [(str, IndexMetadata)]) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    if entries.len() > MAX_METADATA_BATCH { fail .MetadataBounds }
+    for entry in entries {
+        validate_metadata(entry.1, entry.0)?
+    }
+    let db = open_writer(store)?
+    defer bsqlite.Database.close(move db)
+    script(mut db, "BEGIN IMMEDIATE")?
+    let policy = require_eligible(mut db, scope)?
+    let before = pages(mut db)?.count
+    let budget = try { reserve(mut db, store.path, policy)? } catch {
+        Error.Quota => before,
+        e => fail e,
+    }
+    let token = begin_write(store.path)?
+    defer finish_write(store.path, token)
+    let key = scope_key(scope)
+    for entry in entries {
+        write_one(mut db, key, entry.0, entry.1)?
+    }
+    if pages(mut db)?.count > std.num.max(budget, before) { fail .Full }
+    script(mut db, "COMMIT")?
+}
+
+priv fn write_one(mut db: bsqlite.Database, key: str, id: str, metadata: IndexMetadata) needs { std.sys.Fs } fails { Error } {
+    let names: Vec<bsqlite.OwnedVal> = [text_value(key), text_value(id)]
+    if select(mut db, "SELECT 1 FROM documents WHERE scope=?1 AND id=?2", names.view_of())?.is_empty() {
+        fail .NotRetained
+    }
+    let _ = execute(mut db, "UPDATE documents SET project=?3 WHERE scope=?1 AND id=?2",
+        [text_value(key), text_value(id), optional_text(metadata.project)])?
+    let _ = execute(mut db, "DELETE FROM \"references\" WHERE scope=?1 AND document_id=?2", names.view_of())?
+    for reference in metadata.references {
+        let exact = true
+        let evidence = bsqlite.OwnedVal.Null
+        let confidence = bsqlite.OwnedVal.Null
+        match reference.matched {
+            .Exact => ()
+            .Heuristic { evidence: e, confidence: c } => {
+                exact = false
+                evidence = text_value(e)
+                confidence = bsqlite.OwnedVal.Real(c.to_f64())
+            }
+        }
+        let _ = execute(mut db,
+            "INSERT INTO \"references\"(scope,document_id,identity,relation_type,exact,evidence,confidence) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+            [text_value(key), text_value(id), text_value(reference.identity.as_str()), text_value(reference.relation_type),
+                bsqlite.OwnedVal.bool(exact), evidence, confidence])?
+    }
+}
+
+priv fn validate_metadata(metadata: IndexMetadata, id: str) fails { Error } {
+    if id.is_empty() || id.len() > MAX_VALUE || metadata.references.len() > MAX_REFERENCES { fail .MetadataBounds }
+    if metadata.project is .Some(project) && (project.is_empty() || project.len() > MAX_VALUE) { fail .MetadataBounds }
+    for reference in metadata.references {
+        if reference.relation_type.is_empty() || reference.relation_type.len() > MAX_RELATION_TYPE { fail .MetadataBounds }
+        match reference.matched {
+            .Exact => ()
+            .Heuristic { evidence, confidence } => {
+                if evidence.is_empty() || evidence.len() > MAX_VALUE || !(confidence >= 0.0 && confidence <= 1.0) {
+                    fail .MetadataBounds
+                }
+            }
+        }
+    }
+}

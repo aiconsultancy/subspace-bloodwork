@@ -1,0 +1,77 @@
+namespace search
+
+test "unicode literals all words edits deletes and stable navigation" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, Visibility.None, Reranker.None } {
+        provide { Index.Live("/store/search", "app", ["irc"]) } {
+            let scope = test_scope()
+            enable(scope)?
+            Index.upsert(scope, [test_document("1", "café 東京 alpha beta"), test_document("2", "alpha only")])?
+            let response = Index.search(test_query("café 東京"))?
+            assert response.hits.len() == 1
+            assert response.hits[0].document.navigation == "chat/1"
+            assert search_count("alpha beta")? == 1
+            assert search_count("alpha OR missing")? == 0
+            assert search_count("\" * : ( )")? == 0
+            Index.upsert(scope, [test_document("1", "replacement")])?
+            assert search_count("café")? == 0
+            assert search_count("replacement")? == 1
+            Index.remove(scope, ["1"])?
+            assert Index.read(Target { scope: scope.clone(), id: "1" })? is .None
+        }
+    }
+}
+
+test "quota counts real database index and rejects batch atomically" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, Visibility.None, Reranker.None } {
+        provide { Index.Live("/store/search", "app", ["irc"]) } {
+            let scope = test_scope()
+            enable(scope)?
+            let used = Index.sources()?[0].bytes
+            assert used >= 4096
+            assert (try Index.set_policy("irc", Policy { enabled: true, max_bytes: used })) is .Err
+            enable(scope)?
+            let oversized = test_document("large", "a".repeat(128 * 1024))
+            assert (try Index.upsert(scope, [test_document("small", "one"), oversized])) is .Err(.DocumentBounds)
+            assert search_count("one")? == 0
+            Index.upsert(scope, [test_document("small", "one")])?
+            assert Index.sources()?[0].records == 1
+            assert Index.sources()?[0].message.contains("Partial history")
+        }
+    }
+}
+
+test "an older fetch does not overwrite observed edits" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, Visibility.None, Reranker.None } {
+        provide { Index.Live("/store/search", "app", ["irc"]) } {
+            let scope = test_scope()
+            enable(scope)?
+            let edited = test_document("same", "edited")
+            // Derive the older time from the stored edit, not from a second clock read, which can
+            // cross a second boundary on a slow runner.
+            let older = test_document("same", "obsolete")
+            older.refreshed_at = edited.refreshed_at - 1
+            Index.upsert(scope, [edited])?
+            Index.upsert(scope, [older])?
+            assert search_count("edited")? == 1
+            assert search_count("obsolete")? == 0
+        }
+    }
+}
+
+test "removal cancels older fetch and clear cancels older removal" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, Visibility.None, Reranker.None } {
+        provide { Index.Live("/store/search", "app", ["irc"]) } {
+            let scope = test_scope()
+            enable(scope)?
+            let lease = Index.lease(scope)?
+            Index.upsert_leased(lease, [test_document("same", "hello")])?
+            Index.remove_leased(lease, ["same"])?
+            assert (try Index.upsert_leased(lease, [test_document("same", "hello")])) is .Err(.WriteCancelled)
+            Index.clear("irc")?
+            Index.activate(scope)?
+            Index.upsert(scope, [test_document("same", "new")])?
+            assert (try Index.remove_leased(lease, ["same"])) is .Err(.RemovalCancelled)
+            assert search_count("new")? == 1
+        }
+    }
+}

@@ -1,0 +1,18 @@
+/// Text bounds shared by records and their search payloads.
+namespace search
+
+/// `text` within `limit` bytes, cut on a character boundary and marked with `marker` when cut.
+pub fn bounded_text(move text: str, limit: u64, marker: str) -> str {
+    if text.len() <= limit {
+        return move text
+    }
+    let keep = if limit > marker.len() { limit - marker.len() } else { 0 }
+    let out = prefix(text, keep)
+    out.push(marker)
+    out
+}
+
+priv fn prefix(text: str, bytes: u64) -> str {
+    let end = text.floor_char_boundary(std.num.min(bytes, text.len()))
+    text[0..end].clone()
+}

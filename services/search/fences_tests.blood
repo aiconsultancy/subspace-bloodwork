@@ -1,0 +1,91 @@
+/// Permits across instances and processes. The process test needs a real disk.
+namespace search
+
+priv const CHILD_ROOT: str = "SUBSPACE_SEARCH_REVISION_CHILD_ROOT"
+
+priv fn cached_fixture(service: Engine) -> CachedRead needs { std.sys.Fs, std.sys.Clock, Visibility } fails { Error } {
+    let scope = test_scope()
+    enable_engine(service, scope)?
+    service.upsert(scope, [test_document("1", "hello")])?
+    service.read_fenced(first_target())? ?? fail .NotRetained
+}
+
+priv fn first_target() -> Target { Target { scope: test_scope(), id: "1" } }
+
+/// Runs this test binary again with the same selection and `name` set to `value`.
+priv fn run_again(name: str, value: str) -> std.sys.Exit needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(std.sys.Process.self_path()?)
+    for argument in std.os.args() {
+        std.sys.arg(mut cmd, argument)
+    }
+    cmd.env = .Some(["$name=$value"])
+    std.sys.Process.run_status(cmd)?.status
+}
+
+priv fn clear_from(root: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    let service = Engine.open(root, "app", ["irc"])?
+    defer Engine.close(move service)
+    service.clear("irc")?
+    assert service.sources()?[0].records == 0
+}
+
+test "cached read is revoked across independent instances and normal refresh preserves it" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, Visibility.None, Reranker.None } {
+        let service = open_test(["irc"])?
+        defer Engine.close(move service)
+        let cached = cached_fixture(service)?
+        assert cached.permit.valid()
+        let other = open_test(["irc"])?
+        defer Engine.close(move other)
+        let ticket = other.begin_activation("irc")?
+        let activation = other.prepare_activation_ticket(ticket, test_scope())?
+        other.activate_prepared(activation)?
+        assert cached.permit.valid()
+        other.clear("irc")?
+        assert !cached.permit.valid()
+        assert service.read_fenced(first_target())? is .None
+    }
+}
+
+test "cached handoff is revoked by disable and account transition" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, Visibility.None, Reranker.None } {
+        let service = open_test(["irc"])?
+        defer Engine.close(move service)
+        let cached = cached_fixture(service)?
+        let _ = service.begin_transition("irc")?
+        assert !cached.permit.valid()
+        service.activate(test_scope())?
+        let again = service.read_fenced(first_target())? ?? fail Error.NotRetained
+        service.set_policy("irc", Policy {})?
+        assert !again.permit.valid()
+    }
+}
+
+test "child clears cache" {
+    provide { std.sys.Host, Visibility.None, Reranker.None } {
+        let root = std.sys.Env.var(CHILD_ROOT)
+        if root is .Some(path) {
+            clear_from(path)?
+        } else {
+            assert std.sys.Env.var(CHILD_ROOT) is .None
+        }
+    }
+}
+
+test "a separate process revokes an already returned read permit" {
+    provide { std.sys.Host, Visibility.None, Reranker.None } {
+        if std.sys.Env.var(CHILD_ROOT) is .Some(path) {
+            clear_from(path)?
+            return
+        }
+        let root = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move root)
+        let path = root.join("search")?
+        let service = Engine.open(path, "app", ["irc"])?
+        defer Engine.close(move service)
+        let cached = cached_fixture(service)?
+        assert cached.permit.valid()
+        assert run_again(CHILD_ROOT, path)? is .Code { code: 0 }
+        assert !cached.permit.valid()
+    }
+}

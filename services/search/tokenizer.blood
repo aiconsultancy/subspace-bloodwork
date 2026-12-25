@@ -1,0 +1,39 @@
+/// Words as SQLite's `unicode61 remove_diacritics 2` cuts them: runs of letters and digits,
+/// with combining marks kept inside a word, lower case and without accents.
+namespace search
+
+priv struct Token {
+    start: u64
+    end: u64
+    term: str
+}
+
+priv fn is_diacritic(c: u32) -> bool { c >= 0x300 && c <= 0x36F }
+
+priv fn scalar_len(c: u32) -> u64 {
+    if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
+}
+
+priv fn tokenize(text: str) -> Vec<Token> {
+    let tokens: Vec<Token> = []
+    let start: Option<u64> = .None
+    for (at, c) in text.char_indices() {
+        if std.text.is_alphanumeric(c) {
+            if start is .None { start = .Some(at) }
+        } else if !is_diacritic(c) && start is .Some(from) {
+            push_word(mut tokens, text, from, at)
+            start = .None
+        }
+    }
+    if start is .Some(from) {
+        push_word(mut tokens, text, from, text.len())
+    }
+    tokens
+}
+
+priv fn push_word(mut tokens: Vec<Token>, text: str, start: u64, end: u64) {
+    let term = core.search.fold(text[start..end].clone())
+    if !term.is_empty() {
+        tokens.push(Token { start, end, term })
+    }
+}

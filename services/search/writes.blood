@@ -1,0 +1,179 @@
+/// Leased writes and removals.
+namespace search
+
+priv const EVICTION_STEPS: [u64; 12] = [0, 1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1000]
+
+priv fn write_batch(store: Store, lease: Lease, documents: [Document]) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let encoded = encode_batch(documents)?
+    for evict in EVICTION_STEPS {
+        let admitted = try {
+            attempt(store, lease, documents, encoded.view_of(), evict)?
+        } catch {
+            Error.Full => false,
+            e => fail e,
+        }
+        if admitted { return }
+    }
+    fail .EvictionLimit
+}
+
+/// One transaction that evicts `evict` documents and writes the batch. False when the result
+/// passes the page budget; closing the connection rolls it back.
+priv fn attempt(store: Store, lease: Lease, documents: [Document], encoded: [str], evict: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let db = open_writer(store)?
+    defer bsqlite.Database.close(move db)
+    script(mut db, "BEGIN IMMEDIATE")?
+    let policy = require_eligible(mut db, lease.scope)?
+    if selected(mut db)?.generation != lease.generation { fail .WriteCancelled }
+    let budget = reserve(mut db, store.path, policy)?
+    let token = begin_write(store.path)?
+    defer finish_write(store.path, token)
+    let key = scope_key(lease.scope)
+    evict_oldest(mut db, evict, key, documents)?
+    for i in 0..documents.len() {
+        put_document(mut db, key, lease.scope.account, documents[i], encoded[i], lease.sequence)?
+    }
+    if pages(mut db)?.count > budget { return false }
+    script(mut db, "COMMIT")?
+    true
+}
+
+/// The counts of one term in the three columns of a document.
+@derive(std.Json)
+priv struct TermCount {
+    t: str
+    a: u64
+    b: u64
+    c: u64
+}
+
+priv struct Indexed {
+    terms: Vec<TermCount>
+    tokens: u64
+}
+
+priv fn index_terms(document: Document) -> Indexed {
+    let counts: std.BTreeMap<str, ColumnCounts> = std.BTreeMap.new()
+    let tokens = count_column(mut counts, document.title, ColumnCounts { title: 1 }) +
+        count_column(mut counts, document.body, ColumnCounts { body: 1 }) +
+        count_column(mut counts, document.metadata, ColumnCounts { metadata: 1 })
+    let terms: Vec<TermCount> = []
+    counts.for_each({ term, n => terms.push(TermCount { t: term.clone(), a: n.title, b: n.body, c: n.metadata }) })
+    Indexed { terms, tokens }
+}
+
+@derive(Copy)
+priv struct ColumnCounts {
+    title: u64 = 0
+    body: u64 = 0
+    metadata: u64 = 0
+}
+
+/// Adds `one` for each token of `text` and answers how many there are.
+priv fn count_column(mut counts: std.BTreeMap<str, ColumnCounts>, text: str, one: ColumnCounts) -> u64 {
+    let tokens = tokenize(text)
+    for token in tokens {
+        let n = counts.get_cloned(token.term) ?? ColumnCounts {}
+        counts.insert(token.term.clone(), ColumnCounts {
+            title: n.title + one.title,
+            body: n.body + one.body,
+            metadata: n.metadata + one.metadata,
+        })
+    }
+    tokens.len()
+}
+
+/// Inserts a document, or replaces the retained one unless that one is newer or came from a later
+/// fetch.
+priv fn put_document(mut db: bsqlite.Database, key: str, account: str, document: Document, json: str, sequence: i64) needs { std.sys.Fs } fails { Error } {
+    let names: Vec<bsqlite.OwnedVal> = [text_value(key), text_value(document.id)]
+    let old = select(mut db, "SELECT rowid,refreshed,tokens FROM documents WHERE scope=?1 AND id=?2", names.view_of())?
+    let indexed = index_terms(document)
+    let tokens = indexed.tokens.to_i64()
+    let values: Vec<bsqlite.OwnedVal> = [
+        text_value(key), text_value(document.id), int_value(document.refreshed_at), text_value(json),
+        text_value(document.kind), text_value(account), optional_text(document.parent_id),
+        int_value(tokens),
+    ]
+    if old.is_empty() {
+        let _ = execute(mut db,
+            "INSERT INTO documents(scope,id,refreshed,json,kind,account,parent_id,refreshed_at,tokens) VALUES(?1,?2,?3,?4,?5,?6,?7,?3,?8)",
+            values.view_of())?
+        let _ = execute(mut db, "UPDATE totals SET documents=documents+1, tokens=tokens+?1", [int_value(tokens)])?
+    } else {
+        if document.refreshed_at < int_at(old, 0, 1)? || sequence < version_of(mut db, names.view_of())? {
+            return
+        }
+        let rowid = int_at(old, 0, 0)?
+        let _ = execute(mut db,
+            "UPDATE documents SET refreshed=?3,json=?4,kind=?5,account=?6,parent_id=?7,refreshed_at=?3,tokens=?8 WHERE scope=?1 AND id=?2",
+            values.view_of())?
+        let _ = execute(mut db, "DELETE FROM terms WHERE document=?1", [int_value(rowid)])?
+        let _ = execute(mut db, "UPDATE totals SET tokens=tokens+?1", [int_value(tokens - int_at(old, 0, 2)?)])?
+    }
+    let _ = execute(mut db,
+        "INSERT INTO document_versions VALUES(?1,?2,?3) ON CONFLICT(scope,id) DO UPDATE SET revision=excluded.revision",
+        [text_value(key), text_value(document.id), int_value(sequence)])?
+    let found = select(mut db, "SELECT rowid FROM documents WHERE scope=?1 AND id=?2", names.view_of())?
+    let _ = execute(mut db,
+        "INSERT INTO terms(term,document,title,body,metadata) SELECT json_extract(value,'$.t'),?1,json_extract(value,'$.a'),json_extract(value,'$.b'),json_extract(value,'$.c') FROM json_each(?2)",
+        [int_value(int_at(found, 0, 0)?), text_value(std.json.encode(indexed.terms.clone()))])?
+}
+
+priv fn version_of(mut db: bsqlite.Database, names: [bsqlite.OwnedVal]) -> i64 needs { std.sys.Fs } fails { Error } {
+    let rows = select(mut db, "SELECT revision FROM document_versions WHERE scope=?1 AND id=?2", names)?
+    if rows.is_empty() { 0 } else { int_at(rows, 0, 0)? }
+}
+
+priv fn remove_ids(store: Store, lease: Lease, ids: [str]) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    if ids.len() > MAX_RESULTS { fail .RemovalLimit }
+    for id in ids {
+        if id.len() > MAX_IDENTIFIER { fail .RemovalLimit }
+    }
+    let db = open_writer(store)?
+    defer bsqlite.Database.close(move db)
+    script(mut db, "BEGIN IMMEDIATE")?
+    let token = begin_write(store.path)?
+    defer finish_write(store.path, token)
+    let _ = require_eligible(mut db, lease.scope)?
+    if selected(mut db)?.generation != lease.generation { fail .RemovalCancelled }
+    let key = scope_key(lease.scope)
+    for id in ids {
+        let names: Vec<bsqlite.OwnedVal> = [text_value(key), text_value(id)]
+        if version_of(mut db, names.view_of())? <= lease.sequence {
+            let _ = execute(mut db, "DELETE FROM documents WHERE scope=?1 AND id=?2", names.view_of())?
+        }
+    }
+    if !ids.is_empty() {
+        script(mut db, "UPDATE settings SET generation=generation+1")?
+    }
+    script(mut db, "COMMIT")?
+}
+
+priv fn take_lease(store: Store, scope: Scope, expected: Option<i64>) -> Lease needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let db = open_writer(store)?
+    defer bsqlite.Database.close(move db)
+    script(mut db, "BEGIN IMMEDIATE")?
+    let _ = require_eligible(mut db, scope)?
+    let generation = selected(mut db)?.generation
+    if expected is .Some(value) && value != generation { fail .PrefetchChanged }
+    script(mut db, "UPDATE authority SET sequence=sequence+1")?
+    let sequence = scalar(mut db, "SELECT sequence FROM authority")?
+    script(mut db, "COMMIT")?
+    Lease { scope: scope.clone(), generation, sequence }
+}
+
+priv fn detach_scope(store: Store, scope: Scope) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let db = open_writer(store)?
+    defer bsqlite.Database.close(move db)
+    script(mut db, "BEGIN IMMEDIATE")?
+    let token = begin_write(store.path)?
+    defer finish_write(store.path, token)
+    let changed = execute(mut db,
+        "UPDATE settings SET active=NULL,generation=generation+1 WHERE active=?1 OR active IS NULL",
+        [text_value(scope_key(scope))])?
+    if changed != 0 {
+        script(mut db, "UPDATE authority SET epoch=epoch+1")?
+    }
+    script(mut db, "COMMIT")?
+}

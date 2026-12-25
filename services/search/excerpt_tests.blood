@@ -1,0 +1,46 @@
+namespace search
+
+priv fn words(term: str) -> Vec<Word> { [Word { term: term.clone(), prefix: true }] }
+
+priv fn numbered(count: u64) -> str {
+    let out = ""
+    for i in 0..count {
+        out.push("w$i ")
+    }
+    out
+}
+
+test "a short body is returned whole" {
+    let w = words("deploy")
+    assert excerpt("Rollout is green.", w.view_of()) == "Rollout is green."
+    assert excerpt("", w.view_of()) == ""
+}
+
+test "a long body is cut around the match and marked at each cut" {
+    let body = numbered(40)
+    body.push("needle ")
+    body.push(numbered(40))
+    let w = words("needle")
+    let out = excerpt(body, w.view_of())
+    assert out.starts_with(" … w25 ")
+    assert out.contains(" needle ")
+    assert out.ends_with("w15 … ")
+}
+
+test "a body without a match starts at its first word" {
+    let body = numbered(40)
+    let w = words("absent")
+    let out = excerpt(body, w.view_of())
+    assert out.starts_with("w0 w1 ")
+    assert out.ends_with("w31 … ")
+}
+
+test "words are folded and combining marks stay inside them" {
+    let tokens = tokenize("Cafe\u{301} ROLL-out 東京")
+    let terms: Vec<str> = []
+    for token in tokens {
+        terms.push(token.term.clone())
+    }
+    let expected: Vec<str> = ["cafe", "roll", "out", "東京"]
+    assert terms == expected
+}

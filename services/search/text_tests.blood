@@ -1,0 +1,7 @@
+namespace search
+
+test "text within the limit is kept and long text is cut on a boundary" {
+    assert bounded_text("short", 5, "!") == "short"
+    assert bounded_text("ééé", 5, "!") == "éé!"
+    assert bounded_text("", 0, "…") == ""
+}

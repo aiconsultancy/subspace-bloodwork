@@ -1,0 +1,85 @@
+/// BM25 with SQLite's formula, and reranking.
+namespace search
+
+priv const K1: f64 = 1.2
+priv const B: f64 = 0.75
+priv const TITLE_WEIGHT: f64 = 5.0
+priv const BODY_WEIGHT: f64 = 1.0
+priv const METADATA_WEIGHT: f64 = 2.0
+
+/// The inverse document frequency of a word that `hits` of `rows` documents hold, at least 1e-6.
+priv fn inverse_frequency(rows: u64, hits: u64) -> f64 {
+    let idf = std.f64.ln((rows.to_f64() - hits.to_f64() + 0.5) / (hits.to_f64() + 0.5))
+    if idf <= 0.0 { 0.000001 } else { idf }
+}
+
+/// One word's share of the score of a document of `length` tokens, where `frequency` counts its
+/// matches with the column weights.
+priv fn word_score(idf: f64, frequency: f64, length: u64, average: f64) -> f64 {
+    idf * (frequency * (K1 + 1.0)) / (frequency + K1 * (1.0 - B + B * length.to_f64() / average))
+}
+
+/// Scores are finite here.
+priv fn compare_scores(a: f64, b: f64) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv struct Ranked {
+    hits: Vec<Hit>
+    ranking: str
+    warning: Option<str>
+}
+
+priv fn rank(query: Query, candidates: [Hit]) -> Ranked needs { Reranker } {
+    if query.ranking == .Bm25 {
+        return Ranked { hits: copy_hits(candidates), ranking: "bm25", warning: .None }
+    }
+    match try Reranker.rerank(query.text, candidates) {
+        .Ok(ranked) => {
+            if validated_ranking(candidates, ranked.view_of()) is .Some(hits) {
+                Ranked { hits, ranking: "reranked", warning: .None }
+            } else {
+                fallback(candidates, "Local reranker returned invalid candidates; using BM25")
+            }
+        }
+        .Err(error) => match error {
+            .Unavailable => fallback(candidates, "Local reranker is unavailable; using BM25")
+            .Failed => fallback(candidates, "Local reranking failed or is not installed; using BM25")
+        }
+    }
+}
+
+priv fn copy_hits(hits: [Hit]) -> Vec<Hit> {
+    let out: Vec<Hit> = []
+    for hit in hits {
+        out.push(hit.clone())
+    }
+    out
+}
+
+/// The candidates in the reranker's order with its scores, when it kept exactly them.
+priv fn validated_ranking(candidates: [Hit], ranked: [Hit]) -> Option<Vec<Hit>> {
+    if ranked.len() != candidates.len() { return .None }
+    let seen: Vec<bool> = Vec.filled(candidates.len(), false)
+    let out: Vec<Hit> = []
+    for hit in ranked {
+        let found: Option<u64> = .None
+        for i in 0..candidates.len() {
+            if candidates[i].target == hit.target {
+                found = .Some(i)
+                break
+            }
+        }
+        let .Some(i) = found else { return .None }
+        if seen[i] || !std.f64.is_finite(hit.score) { return .None }
+        seen[i] = true
+        let original = candidates[i].clone()
+        original.score = hit.score
+        out.push(original)
+    }
+    .Some(out)
+}
+
+priv fn fallback(hits: [Hit], message: str) -> Ranked {
+    Ranked { hits: copy_hits(hits), ranking: "bm25", warning: .Some(message.clone()) }
+}

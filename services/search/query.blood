@@ -1,0 +1,156 @@
+/// A full-text query over the boards: all words must match, in any column, and the last word
+/// also matches the words it starts.
+namespace search
+
+priv const CANDIDATES: u64 = 101
+priv const RESPONSE_BYTES: u64 = 1_048_576
+priv const SEARCH_BUDGET_NS: u64 = 2_000_000_000
+
+/// The words of a query.
+priv fn literal(query: Query) -> Vec<Word> fails { Error } {
+    if query.text.len() > MAX_QUERY || query.limit == 0 || query.limit > MAX_RESULTS || query.boards.len() > MAX_BOARDS {
+        fail .QueryBounds
+    }
+    let text = ""
+    for c in query.text.chars() {
+        if !is_diacritic(c) { std.text.push_char(mut text, c) }
+    }
+    let words: Vec<Word> = []
+    for token in tokenize(text) {
+        words.push(Word { term: token.term.clone(), prefix: false })
+    }
+    if words.len() > MAX_TERMS { fail .TooManyTerms }
+    if words.len() > 0 {
+        let last = words.len() - 1
+        words[last].prefix = true
+    }
+    words
+}
+
+priv struct Found {
+    hits: Vec<Hit>
+    earliest_expiry: i64
+    latest_refreshed: i64
+}
+
+priv fn nothing_found() -> Found { Found { hits: [], earliest_expiry: std.i64.MAX, latest_refreshed: std.i64.MIN } }
+
+/// The weighted count of a word's matches in each document that has one.
+priv fn frequencies(mut db: bsqlite.Database, word: Word) -> std.BTreeMap<i64, f64> needs { std.sys.Fs } fails { Error } {
+    let rows = if word.prefix {
+        select(mut db, "SELECT document,title,body,metadata FROM terms WHERE term>=?1 AND term<?2",
+            [text_value(word.term), text_value("${word.term}\u{10FFFF}")])?
+    } else {
+        select(mut db, "SELECT document,title,body,metadata FROM terms WHERE term=?1", [text_value(word.term)])?
+    }
+    let found: std.BTreeMap<i64, f64> = std.BTreeMap.new()
+    for row in 0..rows.len() {
+        let document = int_at(rows, row, 0)?
+        let weighted = TITLE_WEIGHT * int_at(rows, row, 1)?.to_f64() + BODY_WEIGHT * int_at(rows, row, 2)?.to_f64() +
+            METADATA_WEIGHT * int_at(rows, row, 3)?.to_f64()
+        found.insert(document, (found.get_cloned(document) ?? 0.0) + weighted)
+    }
+    found
+}
+
+/// A document that holds every word, with its score: smaller is better.
+priv struct Match {
+    row: i64
+    id: str
+    refreshed: i64
+    score: f64
+}
+
+/// The matching documents of the active scope, best first. Word frequencies and the average
+/// length are over all stored documents, as SQLite's are over the whole table.
+priv fn matches(mut db: bsqlite.Database, words: [Word], scope: str, policy: Policy, filters: Filters, deadline: Deadline) -> Vec<Match> needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let totals = select(mut db, "SELECT documents,tokens FROM totals", [])?
+    let rows = int_at(totals, 0, 0)?.to_u64()
+    if rows == 0 { return [] }
+    let average = int_at(totals, 0, 1)?.to_f64() / rows.to_f64()
+    let found: Vec<std.BTreeMap<i64, f64>> = []
+    for word in words {
+        deadline.check()?
+        found.push(frequencies(mut db, word)?)
+    }
+    let common: Vec<i64> = []
+    found[0].for_each({ document, _ =>
+        if (found.view_of().all { other => other.contains(document) }) { common.push(document) }
+    })
+    if common.is_empty() { return [] }
+    let c = Clauses { sql: "SELECT d.rowid,d.id,d.refreshed,d.tokens FROM documents d WHERE 1=1", values: [] }
+    c.add("d.scope=", text_value(scope))
+    c.add("d.refreshed>=", int_value(cutoff(policy)))
+    c.add("d.refreshed<=", int_value(now_seconds()))
+    c.facets(filters)
+    c.values.push(text_value(std.json.encode(common)))
+    c.sql.push(" AND d.rowid IN (SELECT value FROM json_each(?${c.values.len()}))")
+    deadline.check()?
+    let documents = select(mut db, c.sql, c.values.view_of())?
+    let out: Vec<Match> = []
+    for row in 0..documents.len() {
+        deadline.check()?
+        let id = int_at(documents, row, 0)?
+        let length = int_at(documents, row, 3)?.to_u64()
+        let score: f64 = 0.0
+        for frequencies in found {
+            score -= word_score(inverse_frequency(rows, frequencies.len()), frequencies.get_cloned(id) ?? 0.0, length, average)
+        }
+        out.push(Match { row: id, id: text_at(documents, row, 1)?, refreshed: int_at(documents, row, 2)?, score })
+    }
+    out.sort_by({ a, b => compare_scores(a.score, b.score).then(std.text.cmp(a.id, b.id)) })
+    out
+}
+
+/// A board's best candidates, at most [[CANDIDATES]]. Documents the app's rule hides are left
+/// out as they are read, so they never take a candidate's place.
+priv fn find(mut db: bsqlite.Database, words: [Word], filters: Filters, deadline: Deadline) -> Found needs { std.sys.Fs, std.sys.Clock, Visibility } fails { Error } {
+    let out = nothing_found()
+    if words.is_empty() { return out }
+    let policy = read_policy(mut db)?
+    let .Some(active) = selected(mut db)?.active else { return out }
+    if !policy.enabled { return out }
+    let scope = decode_scope(active)?
+    for found in matches(mut db, words, active, policy, filters, deadline)? {
+        deadline.check()?
+        let rows = select(mut db, "SELECT json FROM documents WHERE rowid=?1", [int_value(found.row)])?
+        let document = decode_document(text_at(rows, 0, 0)?)?
+        if Visibility.hides(scope, document) { continue }
+        out.earliest_expiry = std.num.min(out.earliest_expiry, found.refreshed + retention_seconds(policy))
+        out.latest_refreshed = std.num.max(out.latest_refreshed, found.refreshed)
+        out.hits.push(Hit {
+            target: Target { scope: scope.clone(), id: document.id.clone() },
+            excerpt: prefix(excerpt(document.body, words), EXCERPT_BYTES),
+            document,
+            score: found.score,
+        })
+        if out.hits.len() >= CANDIDATES { break }
+    }
+    out
+}
+
+/// The hits that fit the response: at most `limit`, bodies cut, payloads removed.
+priv struct Bounded {
+    hits: Vec<Hit>
+    truncated: bool
+}
+
+priv fn bound(move hits: Vec<Hit>, limit: u64, budget: u64) -> Bounded {
+    let truncated = hits.len() > limit
+    let bytes: u64 = 0
+    let out: Vec<Hit> = []
+    for hit in hits {
+        if out.len() == limit { break }
+        let next = hit.clone()
+        truncated = truncated || next.document.body.len() > BODY_BYTES || next.document.payload.is_some()
+        next.document.body = prefix(next.document.body, BODY_BYTES)
+        next.document.payload = .None
+        bytes += std.json.encode(next.clone()).len()
+        if bytes > budget {
+            truncated = true
+            break
+        }
+        out.push(next)
+    }
+    Bounded { hits: out, truncated }
+}

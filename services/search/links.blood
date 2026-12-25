@@ -1,0 +1,26 @@
+/// Local citations of a retained document.
+namespace search
+
+priv const LINK_PREFIX: str = "subspace-search://"
+priv const MAX_LINK: u64 = 8192
+
+/// A local citation with no document content. A target too large to cite yields an empty string.
+pub fn link(target: Target) -> str {
+    let json = std.json.encode(target.clone())
+    if json.len() * 2 + LINK_PREFIX.len() > MAX_LINK {
+        return ""
+    }
+    let out = LINK_PREFIX.clone()
+    out.push(std.text.to_hex(std.bytes.of_str(json)))
+    out
+}
+
+/// Parses a bounded local citation. Call [[Index.read]] before using the target.
+pub fn parse_link(text: str) -> Option<Target> {
+    if text.len() > MAX_LINK || !text.starts_with(LINK_PREFIX) {
+        return .None
+    }
+    let bytes = (try std.text.from_hex(text[LINK_PREFIX.len()..text.len()].clone())).ok()?
+    let json = (try std.text.from_utf8(bytes)).ok()?
+    (try std.json.decode<Target>(json)).ok()
+}

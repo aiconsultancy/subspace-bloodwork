@@ -1,0 +1,129 @@
+/// Private, opt-in, local full-text search over explicitly selected board scopes.
+namespace search
+
+/// Each board has its own database file and its own lock, and nothing is stored until the board's
+/// policy is enabled and an account is activated. An operation that reads the revision file,
+/// database or clock fails with [[Error]] when it cannot.
+pub shareable service Index {
+    fn app_id() -> str
+    /// A cheap change marker for results of an already submitted query. It rises on each write.
+    fn change_stamp() -> u64 fails { Error }
+    fn policy(board: str) -> Policy fails { Error }
+    /// The person's choice of a board's policy, which a default never replaces afterwards.
+    /// Disabling deletes the stored content.
+    fn set_policy(board: str, policy: Policy) fails { Error }
+    /// Applies the policy a board declares as its default, until the person chooses one with
+    /// [[Index.set_policy]]. True when it changed the policy.
+    fn offer_default(board: str, policy: Policy) -> bool fails { Error }
+    fn activate(scope: Scope) fails { Error }
+    /// Background only: a durable ticket taken before a routine identity lookup.
+    fn begin_activation(board: str) -> ActivationTicket fails { Error }
+    /// Background only: detaches the old account before a switch lookup.
+    fn begin_transition(board: str) -> ActivationTicket fails { Error }
+    fn prepare_activation(scope: Scope) -> Activation fails { Error }
+    fn prepare_activation_ticket(ticket: ActivationTicket, scope: Scope) -> Activation fails { Error }
+    fn activate_prepared(activation: Activation) fails { Error }
+    fn lease(scope: Scope) -> Lease fails { Error }
+    /// A new write sequence while the first run's generation is still active. Clear, re-enable
+    /// and a switch away and back cannot revive it.
+    fn renew_lease(lease: Lease) -> Lease fails { Error }
+    fn upsert(scope: Scope, documents: [Document]) fails { Error }
+    fn upsert_leased(lease: Lease, documents: [Document]) fails { Error }
+    /// Replaces the relation identities and the optional project facet of one retained document.
+    fn index_metadata(scope: Scope, id: str, metadata: IndexMetadata) fails { Error }
+    /// [[Index.index_metadata]] for up to 100 documents in one transaction.
+    fn index_metadata_batch(scope: Scope, entries: [(str, IndexMetadata)]) fails { Error }
+    /// A board's own retained documents that match the filters, newest first, with payloads.
+    fn records(scope: Scope, query: RecordQuery) -> RecordPage fails { Error }
+    /// The parents of those documents with their counts, newest first.
+    fn groups(scope: Scope, filters: Filters, limit: u64) -> Vec<RecordGroup> fails { Error }
+    /// Deletes each retained document of the scope that matches the filters, which must name a
+    /// facet, and answers how many went.
+    fn remove_matching(scope: Scope, filters: Filters) -> u64 fails { Error }
+    fn search(query: Query) -> Response fails { Error }
+    fn search_filtered(query: Query, filters: Filters) -> Response fails { Error }
+    fn related_items(reference: ReferenceIdentity, query: RelatedQuery) -> Vec<RelatedItem> fails { Error }
+    /// The record a citation names, when its scope is active and nothing hides it.
+    fn read(target: Target) -> Option<Document> fails { Error }
+    /// [[Index.read]] with a permit for showing the record from a cache.
+    fn read_fenced(target: Target) -> Option<CachedRead> fails { Error }
+    fn remove(scope: Scope, ids: [str]) fails { Error }
+    fn remove_leased(lease: Lease, ids: [str]) fails { Error }
+    fn clear(board: str) fails { Error }
+    /// Deletes expired documents.
+    fn sweep() fails { Error }
+    fn invalidate(scope: Scope) fails { Error }
+    fn sources() -> Vec<SourceStatus> fails { Error }
+    fn reranker_status() -> Option<RerankerStatus>
+    fn install_reranker() fails { Error }
+    /// Tells that the app's [[Visibility]] rule for a board changed what may be shown, so that
+    /// permits are checked afresh. A board that does not take part has none to end.
+    fn visibility_changed(board: str) fails { Error }
+    /// Limits search to the named boards, keeping the others' records and policies.
+    fn set_active_boards(active: [str]) fails { Error }
+    /// Whether a result kept from an earlier search may be shown now.
+    fn shows(hit: Hit) -> bool
+}
+
+priv fn open_engine(root: str, app: str, boards: Vec<str>) -> Engine needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    Engine.open(root, app, boards.view_of())?
+}
+
+/// The stores of `boards` under `root`, in a directory of `app`.
+pub layer Index.Live(root: str, app: str, boards: Vec<str>): Index needs { std.sys.Fs, std.sys.Clock, std.sys.Random, Visibility, Reranker } fails { Error } {
+    let engine: Engine = open_engine(root, app, boards)?
+    defer Engine.close(move engine)
+
+    fn app_id() -> str { engine.app.clone() }
+    fn change_stamp() -> u64 fails { Error } { engine.change_stamp()? }
+    fn policy(board: str) -> Policy fails { Error } { engine.policy(board)? }
+    fn set_policy(board: str, policy: Policy) fails { Error } { engine.set_policy(board, policy)? }
+    fn offer_default(board: str, policy: Policy) -> bool fails { Error } { engine.offer_default(board, policy)? }
+    fn activate(scope: Scope) fails { Error } { engine.activate(scope)? }
+    fn begin_activation(board: str) -> ActivationTicket fails { Error } { engine.begin_activation(board)? }
+    fn begin_transition(board: str) -> ActivationTicket fails { Error } { engine.begin_transition(board)? }
+    fn prepare_activation(scope: Scope) -> Activation fails { Error } { engine.prepare_activation(scope)? }
+    fn prepare_activation_ticket(ticket: ActivationTicket, scope: Scope) -> Activation fails { Error } {
+        engine.prepare_activation_ticket(ticket, scope)?
+    }
+    fn activate_prepared(activation: Activation) fails { Error } { engine.activate_prepared(activation)? }
+    fn lease(scope: Scope) -> Lease fails { Error } { engine.lease(scope)? }
+    fn renew_lease(lease: Lease) -> Lease fails { Error } { engine.renew_lease(lease)? }
+    fn upsert(scope: Scope, documents: [Document]) fails { Error } { engine.upsert(scope, documents)? }
+    fn upsert_leased(lease: Lease, documents: [Document]) fails { Error } { engine.upsert_leased(lease, documents)? }
+    fn index_metadata(scope: Scope, id: str, metadata: IndexMetadata) fails { Error } {
+        engine.index_metadata(scope, [(id.clone(), metadata.clone())])?
+    }
+    fn index_metadata_batch(scope: Scope, entries: [(str, IndexMetadata)]) fails { Error } { engine.index_metadata(scope, entries)? }
+    fn records(scope: Scope, query: RecordQuery) -> RecordPage fails { Error } { engine.records(scope, query)? }
+    fn groups(scope: Scope, filters: Filters, limit: u64) -> Vec<RecordGroup> fails { Error } {
+        engine.groups(scope, filters, limit)?
+    }
+    fn remove_matching(scope: Scope, filters: Filters) -> u64 fails { Error } { engine.remove_matching(scope, filters)? }
+    fn search(query: Query) -> Response fails { Error } { engine.search(query, Filters {})? }
+    fn search_filtered(query: Query, filters: Filters) -> Response fails { Error } { engine.search(query, filters)? }
+    fn related_items(reference: ReferenceIdentity, query: RelatedQuery) -> Vec<RelatedItem> fails { Error } {
+        engine.related(reference, query)?
+    }
+    fn read(target: Target) -> Option<Document> fails { Error } { engine.read(target)? }
+    fn read_fenced(target: Target) -> Option<CachedRead> fails { Error } { engine.read_fenced(target)? }
+    fn remove(scope: Scope, ids: [str]) fails { Error } { engine.remove(scope, ids)? }
+    fn remove_leased(lease: Lease, ids: [str]) fails { Error } { engine.remove_leased(lease, ids)? }
+    fn clear(board: str) fails { Error } { engine.clear(board)? }
+    fn sweep() fails { Error } { engine.sweep()? }
+    fn invalidate(scope: Scope) fails { Error } { engine.invalidate(scope)? }
+    fn sources() -> Vec<SourceStatus> fails { Error } { engine.sources()? }
+    fn reranker_status() -> Option<RerankerStatus> { Reranker.status() }
+    fn install_reranker() fails { Error } {
+        match try Reranker.install() {
+            .Ok(_) => ()
+            .Err(error) => match error {
+                .Unavailable => fail .RerankerUnavailable
+                .Failed => fail .RerankerInstall
+            }
+        }
+    }
+    fn visibility_changed(board: str) fails { Error } { engine.visibility_changed(board)? }
+    fn set_active_boards(active: [str]) fails { Error } { engine.set_active_boards(active)? }
+    fn shows(hit: Hit) -> bool { engine.shows(hit) }
+}

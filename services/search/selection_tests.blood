@@ -1,0 +1,62 @@
+namespace search
+
+test "queued activations cannot reverse newer selection or survive clear" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, Visibility.None, Reranker.None } {
+        provide { Index.Live("/store/search", "app", ["irc"]) } {
+            let scope = test_scope()
+            enable(scope)?
+            Index.upsert(scope, [test_document("old", "hello")])?
+            let lease = Index.lease(scope)?
+            let old = Index.prepare_activation(scope)?
+            let other = Scope { account: "other", ..scope.clone() }
+            let transition = Index.begin_transition("irc")?
+            let new = Index.prepare_activation_ticket(transition, other)?
+            assert search_count("hello")? == 0
+            Index.activate_prepared(new)?
+            assert (try Index.activate_prepared(old)) is .Err(.ActivationCancelled)
+            assert (try Index.upsert_leased(lease, [test_document("late", "hello")])) is .Err
+            Index.clear("irc")?
+            assert (try Index.activate_prepared(new)) is .Err
+            let after_clear = Index.prepare_activation(scope)?
+            Index.set_policy("irc", Policy {})?
+            assert (try Index.activate_prepared(after_clear)) is .Err
+        }
+    }
+}
+
+test "pending away and back invalidates old fetch without database activation" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, Visibility.None, Reranker.None } {
+        provide { Index.Live("/store/search", "app", ["irc"]) } {
+            let scope = test_scope()
+            enable(scope)?
+            let lease = Index.lease(scope)?
+            let transition = Index.begin_transition("irc")?
+            let _ = Index.prepare_activation_ticket(transition, Scope { account: "other", ..scope.clone() })?
+            let latest = Index.prepare_activation(scope)?
+            Index.activate_prepared(latest)?
+            assert (try Index.upsert_leased(lease, [test_document("late", "hello")])) is .Err
+            Index.upsert(scope, [test_document("new", "hello")])?
+            assert search_count("hello")? == 1
+        }
+    }
+}
+
+test "identity fetch tickets are cancelled by clear and newer observations" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, Visibility.None, Reranker.None } {
+        provide { Index.Live("/store/search", "app", ["irc"]) } {
+            let scope = test_scope()
+            enable(scope)?
+            let old = Index.begin_activation("irc")?
+            Index.clear("irc")?
+            assert (try Index.prepare_activation_ticket(old, scope)) is .Err(.ObservationCancelled)
+            let older = Index.begin_activation("irc")?
+            let new = Index.begin_activation("irc")?
+            let chosen = Index.prepare_activation_ticket(new, scope)?
+            Index.activate_prepared(chosen)?
+            assert (try Index.prepare_activation_ticket(new, scope)) is .Err
+            assert (try Index.prepare_activation_ticket(older, scope)) is .Err
+            Index.upsert(scope, [test_document("new", "hello")])?
+            assert search_count("hello")? == 1
+        }
+    }
+}
