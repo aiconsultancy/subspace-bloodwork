@@ -20,6 +20,8 @@ jobs:
       BLOOD_VERSION: 0.0.23
       # The commit of the v0.0.23 tag. The installer verifies the archive's SHA-256.
       BLOOD_COMMIT: f3fc22cb0beab5bef698feaf274a7d472deb61af
+      # A keyring test that cannot run fails the job.
+      SUBSPACE_KEYRING_TESTS: require
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
