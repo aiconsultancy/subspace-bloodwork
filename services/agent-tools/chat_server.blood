@@ -1,0 +1,20 @@
+/// The running app's tools for an agent that speaks MCP itself, such as an ACP chat: one loopback
+/// endpoint for each chat session. The app implements it; a chat runtime only opens it.
+namespace agent_tools
+
+pub shareable service ChatToolServer {
+    /// Starts an endpoint whose calls have the caller `Caller.Chat { chat }`, so every write asks that
+    /// chat. It serves until [[ChatToolServer.close]].
+    fn open(chat: u64) -> ChatToolEndpoint fails { Error }
+    fn close(move endpoint: ChatToolEndpoint)
+    /// What the endpoints serve, as their MCP `instructions` say it.
+    fn instructions() -> str
+}
+
+/// One open endpoint: Streamable HTTP at `url`, which needs `Authorization: Bearer <token>`.
+pub linear struct ChatToolEndpoint {
+    pub url: str
+    pub token: core.Secret
+    /// How the server finds the endpoint again when it closes.
+    pub lease: u64
+}

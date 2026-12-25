@@ -1,0 +1,28 @@
+namespace agent_tools
+
+test "documented tools read one section and ignore header rows" {
+    let markdown = "# Title\n\n## Tools\n\n| Board | Tool | Actions |\n| --- | --- | --- |\n| GitHub | `github_read` | `scope`, `github_item` |\n| Shared | `search_content` | — |\n\n## Other\n\n| X | `other_read` | `a` |\n"
+    let tools = fixture.documented_tools(markdown, "Tools")
+    assert tools.get_cloned("github_read") == .Some(["scope", "github_item"])
+    assert tools.get_cloned("search_content") == .Some([])
+    assert !tools.contains("other_read")
+    assert fixture.documented_tools(markdown, "Other").get_cloned("other_read") == .Some(["a"])
+    assert fixture.documented_tools(markdown, "Missing").is_empty()
+}
+
+test "catalog check names an action removed from documentation" {
+    let tool = ToolSpec {
+        arguments: schema.flat([
+            schema.Action { name: "first", purpose: "First." },
+            schema.Action { name: "second", purpose: "Second." },
+        ]),
+        ..fixture.read_tool("fixture", "fixture_read")
+    }
+    let catalog = Catalog.new([tool])?
+    let table = "# Title\n\n## Tools\n\n| Board | Tool | Actions |\n| --- | --- | --- |\n| Fixture | `fixture_read` |"
+    let error = (try fixture.check_documented_catalog(catalog, "$table `first` |\n", "Tools", [])).err()
+    assert error is .Some(e) && "$e".contains("documented fixture_read (first)\n compiled fixture_read (first, second)")
+    assert (try fixture.check_documented_catalog(catalog, "$table `first`, `second` |\n", "Tools", [])) is .Ok(_)
+    let absent = (try fixture.check_documented_catalog(catalog, "$table `first`, `second` |\n", "Tools", ["search_content"])).err()
+    assert absent is .Some(e) && "$e" == "search_content is not documented under Tools"
+}

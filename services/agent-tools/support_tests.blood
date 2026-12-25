@@ -1,0 +1,41 @@
+/// What the tests of this package share.
+namespace agent_tools
+
+/// The value at `path`, such as `results/0/success`, as JSON text; `absent` when there is none.
+priv fn at(value: std.json.Value, path: str) -> str {
+    let here = value.clone()
+    for part in path.split("/") {
+        let next: Option<std.json.Value> = if here.is_array() {
+            let index: Option<u64> = try std.num.parse_u64(part)
+            match index {
+                .Some(i) => (try here.at(i)).ok(),
+                .None => .None,
+            }
+        } else {
+            (try here.get(part)).ok()
+        }
+        let .Some(found) = next else { return "absent" }
+        here = found
+    }
+    here.encode()
+}
+
+priv fn json(text: str) -> std.json.Value fails { std.json.Bad } { std.json.Value.parse(text)? }
+
+/// Calls a listed tool as an MCP client does.
+priv fn run_tool(name: str, arguments: std.json.Value) -> std.json.Value needs { Tools } fails { Error, Catalog.Error } {
+    Catalog.current()?.call(name, Invocation.new(.External, arguments.clone()))?
+}
+
+/// The text of the error, or `no error`.
+priv fn refusal(name: str, arguments: std.json.Value) -> str needs { Tools } {
+    try {
+        let _ = run_tool(name, arguments)?
+        "no error"
+    } catch {
+        Catalog.Error.WithoutApproval { .. } | Catalog.Error.Duplicate { .. } => "bad catalog",
+        error => "$error",
+    }
+}
+
+priv fn with_help(id: str) -> BoardDoc { BoardDoc { id: id.clone(), title: id.clone(), markdown: "test" } }

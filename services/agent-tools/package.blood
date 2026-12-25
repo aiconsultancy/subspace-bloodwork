@@ -1,0 +1,13 @@
+/// The agent tools a board advertises, shared by chat and the MCP server.
+///
+/// `web_read` uses `services/web`, whose TLS is early pre-alpha and unaudited.
+Package {
+    name: "agent-tools"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    test_caps: [.Clock, .Fs, .Random, .Scheduler]
+    deps: [
+        Dep { name: "core" }
+        Dep { name: "search", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "web", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}
