@@ -27,7 +27,7 @@ environment on its own task.
 
 ## Approvals
 
-The engine sends one line of text for each request. The panel follows these rules:
+The engine sends the whole request with a flag that says if it is complete. The panel follows these rules:
 
 - Only a press on **Allow** allows an action. No other message, timer or event does. A window that
   closes, an engine that stops, Stop, and the end of a turn refuse what waits.
@@ -36,13 +36,13 @@ The engine sends one line of text for each request. The panel follows these rule
   nothing.
 - A character that does not show, a line break, and a mark that turns the direction of text appear as
   codes, such as `\u{202e}`. The row of the tool call shows them in the same way.
-- A request whose text is cut has no Allow.
+- A request that is not complete, or whose agent offers no approval for one time, has no Allow.
 - After five minutes the engine refuses a request, and the card goes away.
 
-**The card does not always show all that will run.** The engine cuts the title and the arguments at 120
-characters each, and leaves out arguments that are lists or objects, and the preview of a file change. The
-panel sees only the first kind, as `…`. For the second kind each card says that lists and objects do not
-show. The engine must send the complete request before this is good enough for daily use.
+The card shows the parts of a request as plain lines, with arguments as JSON. These parts of the interface of
+`runtimes/agent` are not used yet: the choices of the agent besides one yes and one no, the flag for masked text, and
+the events for a card and a chat that ended. Allow also works before the person has scrolled to the end of a long
+request.
 
 ## Differences from Rust
 

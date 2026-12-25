@@ -1,0 +1,162 @@
+namespace mcp_server
+
+// Permission bits exist only on a real file system, so the tests of a token file use one.
+
+/// The options with the settings of a new app.
+priv fn serve(args: [str], token: Option<str>) -> Result<Options, str> needs { std.sys.Fs } {
+    serve_with(args, token, core.config.McpSettings.new(), "/missing/mcp-token")
+}
+
+priv fn serve_with(args: [str], token: Option<str>, settings: core.config.McpSettings, token_file: str) -> Result<Options, str>
+    needs { std.sys.Fs } {
+    match try parse_options("subspace", args, token, settings, token_file) {
+        .Ok(.Serve { options }) => .Ok(options),
+        .Ok(.Help { .. }) => .Err("help"),
+        .Err(error) => .Err("$error"),
+    }
+}
+
+priv fn refusal_of(move result: Result<Options, str>) -> str { result.err() ?? "" }
+
+/// The HTTP options; a wrong address when there are none.
+priv fn http_of(move result: Result<Options, str>) -> HttpOptions {
+    let none = HttpOptions { bind: std.sys.SocketAddr.localhost(1) }
+    match move result {
+        .Ok(options) => match options.transport { .Http { options: http } => http.clone(), _ => none },
+        .Err(_) => none,
+    }
+}
+
+priv fn exposed(options: HttpOptions) -> str { match options.token { .Some(token) => token.expose().to_owned(), .None => "" } }
+
+test "saved http defaults and explicit overrides follow precedence" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let file = dir.join("mcp-token")?
+        let other = dir.join("other")?
+        core.state.write_atomic(file, "test-only-settings-token")?
+        core.state.write_atomic(other, "test-only-override-token")?
+        let settings = core.config.McpSettings { port: 7400, require_token: true, ..core.config.McpSettings.new() }
+        let saved = http_of(serve_with(["--http"], .None, settings, file))
+        assert saved.bind.text() == "127.0.0.1:7400"
+        assert exposed(saved) == "test-only-settings-token"
+        assert !"$saved".contains("test-only-settings-token")
+        let overridden = http_of(serve_with(["--http", "--bind", "127.0.0.1:7500", "--token-file", other.clone()], .None, settings, file))
+        assert overridden.bind.text() == "127.0.0.1:7500"
+        assert exposed(overridden) == "test-only-override-token"
+        let variable: Option<str> = .Some("test-only-environment-token")
+        assert exposed(http_of(serve_with(["--http"], variable, settings, file))) == "test-only-environment-token"
+        assert refusal_of(serve_with(["--http", "--token-file", other.clone()], variable, settings, file)).contains("not both")
+        assert serve_with([], .None, settings, file) == .Ok(Options {})
+        let open = http_of(serve_with(["--http", "--no-auth"], .None, settings, file))
+        assert open.bind.port() == 7400 && open.token is .None
+        std.sys.Fs.remove(file)?
+        assert refusal_of(serve_with(["--http"], .None, settings, file)).contains("Cannot read the token file")
+    }
+}
+
+test "stdio is the default and boards repeat" {
+    provide { std.sys.MemFs } {
+        assert serve([], .None) == .Ok(Options {})
+        assert serve(["--board", "github", "--board=irc"], .None) == .Ok(Options { boards: ["github", "irc"] })
+        let http_only: Vec<Vec<str>> = [
+            ["--bind", "127.0.0.1"], ["--no-auth"], ["--allow-origin", "https://a.example"], ["--allow-host", "a.example"], ["--token-file", "token"],
+        ]
+        for args in http_only { std.test.assert_eq(args[0], refusal_of(serve(args.view_of(), .None)), "${args[0]} needs --http.") }
+    }
+}
+
+test "attach relays to a loopback endpoint with the token from the environment" {
+    provide { std.sys.MemFs } {
+        let url = "http://127.0.0.1:51234/mcp"
+        let token: Option<str> = .Some("test-only-chat-token")
+        let options = serve(["--attach", url.clone()], token).ok() ?? Options {}
+        assert options.transport is .Attach { attach } && attach.url == url && attach.token == core.Secret.new("test-only-chat-token")
+        assert !"$options".contains("test-only-chat-token")
+        assert refusal_of(serve(["--attach", url.clone()], .None)).contains("SUBSPACE_MCP_TOKEN")
+        assert refusal_of(serve(["--attach", url.clone()], .Some("  "))).contains("SUBSPACE_MCP_TOKEN")
+        assert refusal_of(serve(["--attach", url.clone(), "--http"], token)).contains("cannot be combined")
+        assert refusal_of(serve(["--attach", url.clone(), "--board", "irc"], token)).contains("cannot be combined")
+        assert refusal_of(serve(["--attach", "http://192.0.2.4:1/mcp"], token)).contains("loopback")
+    }
+}
+
+test "http defaults to loopback without a token" {
+    provide { std.sys.MemFs } {
+        let plain = http_of(serve(["--http"], .None))
+        assert plain == HttpOptions { bind: std.sys.SocketAddr.localhost(7331) }
+        assert plain.request_limit == 60
+        let full = http_of(serve(["--http", "--bind", "[::1]:9000", "--allow-origin", "https://a.example:443", "--allow-host", "a.example"], .Some("  secret  ")))
+        assert full.bind == std.sys.SocketAddr.localhost_v6(9000)
+        assert exposed(full) == "secret"
+        assert full.origins == ["https://a.example:443"]
+        assert full.hosts == ["a.example"]
+    }
+}
+
+test "a bind beyond loopback needs a token or an explicit opt out" {
+    provide { std.sys.MemFs } {
+        let open: Vec<str> = ["0.0.0.0", "192.0.2.4:80", "[::]:80", "[::ffff:127.0.0.1]:80"]
+        for bind in open {
+            std.test.assert_eq(bind, refusal_of(serve(["--http", "--bind", bind.clone()], .None)).contains("--no-auth"), true)
+        }
+        assert http_of(serve(["--http", "--bind", "192.0.2.4:8000", "--no-auth"], .None)).bind.text() == "192.0.2.4:8000"
+        assert http_of(serve(["--http", "--bind", "0.0.0.0"], .Some("secret"))).bind.text() == "0.0.0.0:7331"
+        assert refusal_of(serve(["--http", "--no-auth"], .Some("secret"))).contains("cannot be combined with a token")
+        assert refusal_of(serve(["--http", "--bind", "not-an-ip"], .None)).contains("must be an IP address")
+        assert (try bind_address("10.0.0.1:99999")) is .Err(.Bind { .. })
+    }
+}
+
+test "tokens come from one private non empty source" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let file = dir.join("token")?
+        core.state.write_atomic(file, "  dummy-test-only-token\n")?
+        assert read_token(file)?.expose() == "dummy-test-only-token"
+        assert refusal_of(serve(["--http", "--token-file", file.clone()], .Some("other"))).contains("not both")
+        assert exposed(http_of(serve(["--http", "--token-file", file.clone()], .None))) == "dummy-test-only-token"
+        core.state.write_atomic(file, " \n")?
+        assert refusal_of(serve(["--http", "--token-file", file.clone()], .None)) == "The token file holds no token."
+        assert refusal_of(serve(["--http"], .Some("   "))) == "SUBSPACE_MCP_TOKEN holds no token."
+        // An empty variable is unset.
+        assert serve(["--http"], .Some("")) == serve(["--http"], .None)
+        assert (try read_token(dir.join("missing")?)) is .Err(.CannotReadToken { .. })
+    }
+}
+
+test "a token file others can read is refused without echoing the token" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let file = dir.join("token")?
+        core.state.write_atomic(file, "visible-secret")?
+        let fd = std.sys.Fs.open(file, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.set_file_mode(fd, 0o644)?
+        let error = refusal_of(serve(["--http", "--token-file", file.clone()], .None))
+        assert error.contains("chmod 600")
+        assert !error.contains("visible-secret")
+    }
+}
+
+test "help and unknown options are reported" {
+    provide { std.sys.MemFs } {
+        let settings = core.config.McpSettings.new()
+        for args in [["--help"], ["-h"]] {
+            let parsed = parse_options("subspace", args, .None, settings, "")?
+            assert parsed is .Help { page } && page.contains("Usage: subspace mcp [OPTIONS]") && usage_flags(product.MCP_USAGE).all { flag =>
+                page.contains("  ${flag.name}") && page.contains(flag.help)
+            }
+        }
+        assert usage_flags(product.MCP_USAGE).len() == 8
+        assert refusal_of(serve(["--unknown"], .None)).contains("Unknown option --unknown")
+        assert refusal_of(serve(["extra"], .None)).contains("Unexpected argument extra")
+        assert refusal_of(serve(["--http", "--bind"], .None)) == "--bind needs a value."
+        assert refusal_of(serve(["--bind", "--http"], .None)) == "--bind needs a value."
+        assert refusal_of(serve(["--http=yes"], .None)) == "--http takes no value."
+        assert refusal_of(serve(["--http", "--bind", "127.0.0.1", "--bind", "0.0.0.0"], .None)) == "--bind can be given only once."
+    }
+}

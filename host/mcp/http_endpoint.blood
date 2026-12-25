@@ -42,12 +42,12 @@ pub shareable service Gatekeeper {
 priv fn open_window() -> std.sync.Mutex<RateWindow> { std.sync.Mutex.new(RateWindow {}) }
 
 /// One token for all clients, or none. Every request counts for one limit, also one without the token.
-priv layer TokenGatekeeper(token: Option<core.Secret>): Gatekeeper needs { std.sys.Clock } {
+priv layer TokenGatekeeper(token: Option<core.Secret>, limit: u64): Gatekeeper needs { std.sys.Clock } {
     let window: std.sync.Mutex<RateWindow> = open_window()
 
     fn admit(presented: Option<str>) -> Admission {
         let now = std.sys.Clock.now()
-        if !window.with({ mut w => allow_request(mut w, now) }) { return .Limited }
+        if !window.with({ mut w => allow_request(mut w, now, limit) }) { return .Limited }
         if has_token(token, presented) { .Admitted } else { .Unauthorized }
     }
     fn visitor(presented: Option<str>) -> Option<Visitor> {

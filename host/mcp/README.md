@@ -7,9 +7,8 @@ protocol library.
 > **Warning.** `web_read` uses TLS from Blood's `pkg/tls`, which is early pre-alpha and unaudited. Do not rely
 > on it in production.
 
-This package has the catalog, MCP over standard input and output, and the endpoint that gives chat agents the
-tools of the app. The HTTP server of Settings, the options of the command `mcp` and the relay `mcp --attach` are
-not here yet.
+This package has the catalog, MCP over standard input and output, the HTTP server, the command `mcp` with the relay
+`mcp --attach`, and the endpoint that gives chat agents the tools of the app.
 
 ## Use
 
@@ -35,7 +34,39 @@ provide {
 - Provide `CallWatch.Live` one time and below the tools. A tool asks it, as `agent_tools.CallMonitor`, if its call
   is cancelled.
 
-`apps/mcp-fixture` is a small program with made-up tools, to try the server with a real client.
+`apps/mcp-fixture` is a small program with made-up tools, to try the server with a real client. It takes the options
+of the command `mcp`.
+
+## The command `mcp`
+
+`run_command(command, args)` runs `<app> mcp [options]` and answers with the exit code: 2 for wrong options, 1 for a
+failure while it serves. The flags come from `product.MCP_USAGE`, which help and completion use too.
+
+- Without options it serves standard input and output.
+- `--http` serves HTTP until Ctrl+C or `SIGTERM`, by default on `127.0.0.1:7331` or the address in the settings.
+- `--attach <URL>` relays standard input and output to the endpoint of one chat, for an agent that cannot speak HTTP.
+  The token comes from `SUBSPACE_MCP_TOKEN`, never from an option, because other users can see the options of a
+  program.
+
+## The HTTP server
+
+The HTTP server is off until a person turns it on. The app that shows it in Settings binds first, so that it can tell
+the person why the address cannot be used:
+
+```blood
+let server = mcp_server.HttpServer.bind(HttpOptions { bind: config.mcp.address(), token })?
+defer server.close()
+scope {
+    let serving = fork { mcp_server.serve_http(tools, server) }
+    ..                                                // `tools.replace_catalog(..)` changes the groups
+    server.stop()
+    let failure = serving.join_ok()
+}
+```
+
+`parse_options` refuses an address that other computers can reach, unless there is a token or `--no-auth`. An app that
+makes `HttpOptions` itself must check this with `McpSettings.validate`. A token file must be private to its user. No
+error and no `"$options"` shows a token.
 
 ## Tools for chat agents
 
@@ -106,6 +137,12 @@ an end, a client gets a comment, so that it does not give up while a person read
 - A stream of events closes its connection at the end, because `pkg/http` does so. In Rust the connection stays open
   for the next request. An answer that needs no tool keeps it open here too.
 - `Mcp-Param-*` headers are not checked. No tool asks for one.
+- The relay sends each message on as it is. Progress and cancel reach the app. In Rust the relay is an MCP client and
+  server in one, which passes on neither.
+- `--attach` reads the whole address. Rust compares only how it begins, so it accepts
+  `http://127.0.0.1:1@evil.example/mcp`, and the token goes to another computer.
+- An option that can be given one time is refused the second time.
+- The help is a list of the flags and their texts. Rust prints it with the crate `usage`.
 
 As in Rust, the template `subspace://cache/{board}/{account}/{id}` is listed, but a read of such an address is
 refused as unknown.
@@ -116,6 +153,7 @@ refused as unknown.
 | --- | --- |
 | "a modern stdio client discovers lists and calls without initialize" | `isError` is absent, see above |
 | "host cancellation reaches the inflight write monitor" | Ends the input while a write runs. In Rust it reads a flag |
+| "the relay reaches the chat endpoint and its writes ask the chat" | Plays the lines of a client, and checks progress too |
 | "unmonitored resource calls forward arguments and result" | Calls through the catalog |
 
 Four tests of `src/http.rs` check the functions that decide, as in Rust. The tests in `tests/http.rs` use a plain
@@ -123,7 +161,7 @@ client on a real socket, as in Rust.
 
 Dropped: `the_official_client_works_in_both_lifecycles`. It uses the client of the Rust SDK, and Blood has no
 official one. The TypeScript clients `@modelcontextprotocol/sdk` 1.32.3 and `@modelcontextprotocol/client` 2.6.0
-were run by hand against `apps/mcp-fixture`, in both lifecycles.
+were run by hand against `apps/mcp-fixture`, in both lifecycles, over standard input and output, HTTP and the relay.
 
 The chain from the chat engine to a tool was run once by hand: `agent.run` started a scripted ACP agent, which got
 the endpoint in `session/new`, connected with `@modelcontextprotocol/client` 2.6.0, and called a write that a card

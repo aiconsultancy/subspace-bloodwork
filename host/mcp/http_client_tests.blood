@@ -7,6 +7,8 @@ priv struct HttpReply {
     /// The status line and the headers, in lower case.
     head: str
     body: str
+    /// Whether the last chunk of a stream arrived, so that the server ended it and did not cut it.
+    is_whole: bool = false
 }
 
 priv const NO_REPLY: HttpReply = HttpReply { status: 0, head: "", body: "" }
@@ -76,16 +78,15 @@ priv fn read_more(fd: std.os.Fd, mut into: std.bytes.Bytes) -> bool needs { std.
 /// Sends `text` and reads up to the end of the connection.
 priv fn ask(port: u16, text: str) -> HttpReply needs { std.sys.Net, std.sys.Poll } {
     let opened: Option<std.os.Fd> = try dial(port)
-    match move opened {
-        .Some(fd) => {
-            let _ = try std.sys.Net.send(fd, text)
-            let received = std.bytes.Bytes.new()
-            while read_more(fd, mut received) {}
-            std.sys.Net.close_quiet(move fd)
-            parse_reply(std.text.from_utf8_lossy(received.view_of()))
-        },
-        .None => NO_REPLY.clone(),
-    }
+    match move opened { .Some(fd) => ask_on(move fd, text), .None => NO_REPLY.clone() }
+}
+
+priv fn ask_on(move fd: std.os.Fd, text: str) -> HttpReply needs { std.sys.Net, std.sys.Poll } {
+    let _ = try std.sys.Net.send(fd, text)
+    let received = std.bytes.Bytes.new()
+    while read_more(fd, mut received) {}
+    std.sys.Net.close_quiet(move fd)
+    parse_reply(std.text.from_utf8_lossy(received.view_of()))
 }
 
 priv fn parse_reply(text: str) -> HttpReply {
@@ -94,7 +95,8 @@ priv fn parse_reply(text: str) -> HttpReply {
     let raw = text[split + 4..].clone()
     let words = head.split(" ")
     let status = if words.len() > 1 { std.num.parse_u64(words[1]) ?? 0 } else { 0 }
-    HttpReply { status, body: if head.contains("transfer-encoding: chunked") { dechunked(raw) } else { raw }, head }
+    let is_chunked = head.contains("transfer-encoding: chunked")
+    HttpReply { status, is_whole: is_chunked && raw.ends_with("0\r\n\r\n"), body: if is_chunked { dechunked(raw) } else { raw }, head }
 }
 
 priv fn dechunked(raw: str) -> str {
@@ -127,7 +129,7 @@ priv fn listen_for_test(server: ToolServer, access: TestAccess, handles: std.syn
             }
             let traffic = new_traffic()
             let policy = name_policy(.V4(std.sys.Ipv4Addr.LOCALHOST), [], access.origins.view_of())
-            let _ = provide { TokenGatekeeper(access.token.clone()) } { run_endpoint(server, move listener, handle, traffic, policy) }
+            let _ = provide { TokenGatekeeper(access.token.clone(), RATE_LIMIT) } { run_endpoint(server, move listener, handle, traffic, policy) }
             handle.release()
             close_traffic(move traffic)
         },

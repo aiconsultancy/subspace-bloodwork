@@ -1,0 +1,45 @@
+/// The signal for a panel that events wait, as a file descriptor. A window can watch it beside its own events, so the
+/// panel needs no timer.
+namespace agent
+
+/// Two connected ends. The panel watches one, and [[Link.ring]] writes to the other. One bell can serve one runtime
+/// after another.
+pub struct Bell {
+    priv button: std.os.Fd
+    priv sound: std.os.Fd
+}
+
+pub fn Bell.open() -> Bell needs { std.sys.Unix } fails { std.sys.IoError } {
+    let (button, sound) = std.sys.Unix.pair_nonblocking()?
+    Bell { button: move button, sound: move sound }
+}
+
+/// The descriptor that becomes readable, for `Shell.fd` of `ui.app`.
+pub fn Bell.fd(bell: Bell) -> i32 { bell.sound.borrow().raw_fd() }
+
+/// Makes the descriptor quiet again. Call it before [[Handle.take_events]]: an event that comes between the two then
+/// rings again.
+pub fn Bell.hush(bell: Bell) needs { std.sys.Net } {
+    let heard = std.bytes.Bytes.new()
+    // Without a byte to read it fails, and the bell is quiet.
+    let _ = try std.sys.Net.recv_upto(bell.sound, mut heard, 64)
+}
+
+pub fn Bell.close(move bell: Bell) needs { std.sys.Net } {
+    let Bell { button, sound } = move bell
+    std.sys.Net.close_quiet(move button)
+    std.sys.Net.close_quiet(move sound)
+}
+
+/// Rings `bell` when events wait or the runtime stopped, until the runtime stops or its last [[Handle]] closes. Run it on
+/// a task beside [[run]]. While the panel does not take the events, it rings one time for all of them.
+pub fn Link.ring(link: Link, bell: Bell) needs { std.sys.Net } {
+    link.with_events { queue =>
+        loop {
+            let is_open = (try queue.news.recv()) is .Ok(_)
+            // A full socket is a bell that rings already.
+            let _ = try std.sys.Net.send(bell.button, b"!")
+            if !is_open || queue.is_stopped() { return }
+        }
+    }
+}

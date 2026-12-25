@@ -31,7 +31,7 @@ priv fn ready_panel() -> Panel {
     p
 }
 
-priv fn approval(id: str) -> agent.ChatEvent { .Approval { request_id: id.clone(), summary: "OpenCode asks to Update task" } }
+priv fn approval(id: str) -> agent.ChatEvent { .Approval { request: agent.ApprovalRequest.new(id, "OpenCode asks to Update task") } }
 
 test "a new tab starts and becomes idle when ready" {
     let p = Panel.new(acp_config())
@@ -118,7 +118,7 @@ test "Allow does nothing before the card was on screen for a moment" {
 
 test "a request whose text is cut can only be denied" {
     let p = ready_panel()
-    p.hear(.Approval { request_id: "run:1", summary: "OpenCode asks to Run a command (command=echo padding && echo pad…)" })
+    p.hear(.Approval { request: agent.ApprovalRequest { is_complete: false, ..agent.ApprovalRequest.new("run:1", "OpenCode asks to Run a command") } })
     p.tell(.Arm { id: "run:1" })
     assert p.cards[0].cut && !p.cards[0].can_allow()
     p.tell(.Answer { id: "run:1", allow: true })

@@ -1,0 +1,242 @@
+/// The options of the command `mcp`. The flags come from [[product.MCP_USAGE]], which help and completion use
+/// too.
+namespace mcp_server
+
+priv const DEFAULT_PORT: u16 = 7331
+priv const HTTP_ONLY: [str; 5] = ["--bind", "--token-file", "--no-auth", "--allow-origin", "--allow-host"]
+
+/// What the command line asks for.
+@derive(Eq, Show)
+pub enum Parsed {
+    Serve { options: Options }
+    /// The page to print. The command then ends without an error.
+    Help { page: str }
+}
+
+@derive(Eq, Show)
+pub struct Options {
+    /// The boards to serve; empty means every selected board.
+    pub boards: Vec<str> = []
+    pub transport: Transport = .Stdio
+}
+
+@derive(Eq, Show)
+pub enum Transport {
+    Stdio
+    Http { options: HttpOptions }
+    /// Relay standard input and output to the endpoint of one chat.
+    Attach { attach: Attach }
+}
+
+/// How the HTTP server listens. The token shows as `***`.
+@derive(Eq, Show)
+pub struct HttpOptions {
+    pub bind: std.sys.SocketAddr
+    pub token: Option<core.Secret> = .None
+    pub origins: Vec<str> = []
+    pub hosts: Vec<str> = []
+    /// The most requests in a minute. No option of the command changes it.
+    pub request_limit: u64 = RATE_LIMIT
+}
+
+/// The endpoint of a chat in the running app. The token shows as `***`.
+@derive(Eq, Show)
+pub struct Attach {
+    pub url: str
+    pub token: core.Secret
+}
+
+/// Why the options cannot be used. `"$e"` is the text for the person, without a token.
+@derive(Eq)
+pub enum OptionsError {
+    UnknownFlag { flag: str }
+    UnknownArgument { argument: str }
+    MissingValue { flag: str }
+    UnexpectedValue { flag: str }
+    Repeated { flag: str }
+    NeedsHttp { flag: str }
+    AttachAlone
+    AttachToken
+    AttachUrl { url: str }
+    Bind { text: str }
+    TwoTokens
+    NoToken { source: str }
+    CannotReadToken { path: str, reason: str }
+    TokenNotPrivate { path: str }
+    NoAuthWithToken
+    OpenBind { address: std.sys.SocketAddr }
+}
+
+impl std.Show for OptionsError {
+    fn show(e: Self, mut out: str) {
+        match e {
+            .UnknownFlag { flag } => out.push("Unknown option $flag. See `mcp --help`."),
+            .UnknownArgument { argument } => out.push("Unexpected argument $argument. See `mcp --help`."),
+            .MissingValue { flag } => out.push("$flag needs a value."),
+            .UnexpectedValue { flag } => out.push("$flag takes no value."),
+            .Repeated { flag } => out.push("$flag can be given only once."),
+            .NeedsHttp { flag } => out.push("$flag needs --http."),
+            .AttachAlone => out.push("--attach cannot be combined with --http or --board."),
+            .AttachToken => out.push("--attach needs the endpoint's token in ${core.mcp_token.TOKEN_VARIABLE}."),
+            .AttachUrl { url } => out.push("--attach needs the app's loopback endpoint, such as http://127.0.0.1:PORT/mcp, got \"$url\"."),
+            .Bind { text } => out.push("--bind must be an IP address or IP:PORT, got \"$text\"."),
+            .TwoTokens => out.push("Use either --token-file or ${core.mcp_token.TOKEN_VARIABLE}, not both."),
+            .NoToken { source } => out.push("$source holds no token."),
+            .CannotReadToken { path, reason } => out.push("Cannot read the token file $path: $reason"),
+            .TokenNotPrivate { path } => out.push(
+                "The token file $path is readable by other users; make it private to your user (chmod 600 on macOS and Linux).",
+            ),
+            .NoAuthWithToken => out.push("--no-auth cannot be combined with a token."),
+            .OpenBind { address } => out.push(
+                "${address.text()} is reachable from other machines. Set a token with --token-file or ${core.mcp_token.TOKEN_VARIABLE}, or pass --no-auth to serve read and write tools without authentication.",
+            ),
+        }
+    }
+}
+
+/// One flag of the usage text.
+@derive(Eq)
+priv struct Flag {
+    name: str
+    /// Such as `<PATH>`; empty when the flag takes no value.
+    value: str
+    help: str
+    can_repeat: bool
+}
+
+/// The flags of `usage`, which has one on each line: `flag "--bind <ADDRESS>" var=#true help="..."`.
+priv fn usage_flags(usage: str) -> Vec<Flag> {
+    let out: Vec<Flag> = []
+    for line in usage.lines() {
+        let quoted = line.split("\"")
+        if !core.text.trim(line).starts_with("flag ") || quoted.len() < 4 { continue }
+        let parts = quoted[1].split(" ")
+        out.push(Flag {
+            name: parts[0].clone(),
+            value: if parts.len() > 1 { parts[1].clone() } else { "" },
+            help: quoted[3].clone(),
+            can_repeat: quoted[2].contains("var=#true"),
+        })
+    }
+    out
+}
+
+priv fn help_page(binary: str, usage: str) -> str {
+    let quoted = usage.split("\"")
+    let page = "${if quoted.len() > 5 { quoted[5].clone() } else { "" }}\n\nUsage: $binary ${product.MCP_COMMAND} [OPTIONS]\n\nOptions:\n"
+    for flag in usage_flags(usage) { page.push("  ${core.text.trim_end("${flag.name} ${flag.value}")}\n      ${flag.help}\n") }
+    page.push("  -h, --help\n      Print help\n")
+    page
+}
+
+/// The flags of a command line with their values, in order.
+priv struct Given {
+    values: Vec<(str, str)>
+}
+
+priv fn has(given: Given, flag: str) -> bool { given.values.any { pair => pair.0 == flag } }
+
+priv fn value_of(given: Given, flag: str) -> Option<str> {
+    for pair in given.values { if pair.0 == flag { return .Some(pair.1.clone()) } }
+    .None
+}
+
+priv fn values_of(given: Given, flag: str) -> Vec<str> { [pair.1.clone() for pair in given.values if pair.0 == flag] }
+
+/// Reads `--flag value`, `--flag=value` and `--flag`. `.None` asks for help.
+priv fn read_flags(args: [str], flags: [Flag]) -> Option<Given> fails { OptionsError } {
+    let values: Vec<(str, str)> = []
+    let at: u64 = 0
+    while at < args.len() {
+        let argument = args[at].clone()
+        at += 1
+        if argument == "--help" || argument == "-h" { return .None }
+        if !argument.starts_with("-") { fail .UnknownArgument { argument } }
+        let equals: Option<u64> = try argument.find("=")
+        let name = argument[0..equals ?? argument.len()].clone()
+        let .Some(found) = flags.find_index({ known => known.name == name }) else { fail .UnknownFlag { flag: name } }
+        let flag = flags[found].clone()
+        if !flag.can_repeat && values.any({ pair => pair.0 == name }) { fail .Repeated { flag: name } }
+        let value = if flag.value.is_empty() {
+            if equals is .Some(_) { fail .UnexpectedValue { flag: name } }
+            ""
+        } else if equals is .Some(split) {
+            argument[split + 1..].clone()
+        } else {
+            if at >= args.len() || args[at].starts_with("--") { fail .MissingValue { flag: name } }
+            at += 1
+            args[at - 1].clone()
+        }
+        values.push((name, value))
+    }
+    .Some(Given { values })
+}
+
+/// The options of `mcp` in `args`, which follow the word `mcp`. `token` is the value of `SUBSPACE_MCP_TOKEN`,
+/// and `token_file` the file of Settings.
+pub fn parse_options(binary: str, args: [str], token: Option<str>, settings: core.config.McpSettings, token_file: str) -> Parsed
+    needs { std.sys.Fs } fails { OptionsError } {
+    let .Some(given) = read_flags(args, usage_flags(product.MCP_USAGE).view_of())? else {
+        return .Help { page: help_page(binary, product.MCP_USAGE) }
+    }
+    let boards = values_of(given, "--board")
+    if value_of(given, "--attach") is .Some(url) {
+        if has(given, "--http") || !boards.is_empty() { fail .AttachAlone }
+        for flag in HTTP_ONLY { if has(given, flag) { fail .NeedsHttp { flag: flag.clone() } } }
+        if endpoint_address(url) is .None { fail .AttachUrl { url } }
+        let found = core.text.trim(token.clone() ?? "")
+        if found.is_empty() { fail .AttachToken }
+        return .Serve { options: Options { transport: .Attach { attach: Attach { url, token: core.Secret.new(found) } } } }
+    }
+    if !has(given, "--http") {
+        for flag in HTTP_ONLY { if has(given, flag) { fail .NeedsHttp { flag: flag.clone() } } }
+        return .Serve { options: Options { boards } }
+    }
+    let bind = match value_of(given, "--bind") { .Some(text) => bind_address(text)?, .None => settings.address() }
+    let is_open = has(given, "--no-auth")
+    let secret = chosen_token(value_of(given, "--token-file"), token, settings.require_token && !is_open, token_file)?
+    if secret is .Some(_) && is_open { fail .NoAuthWithToken }
+    if secret is .None && !is_open && !is_loopback(bind.ip()) { fail .OpenBind { address: bind } }
+    .Serve { options: Options { boards, transport: .Http { options: HttpOptions {
+        bind, token: secret, origins: values_of(given, "--allow-origin"), hosts: values_of(given, "--allow-host"),
+    } } } }
+}
+
+/// `IP:PORT`, `[IPv6]:PORT`, or an address on the default port.
+pub fn bind_address(text: str) -> std.sys.SocketAddr fails { OptionsError } {
+    if (try std.sys.SocketAddr.parse(text)) is .Ok(address) { return address }
+    if (try std.sys.IpAddr.parse(text)) is .Ok(ip) { return std.sys.SocketAddr.from_ip(ip, DEFAULT_PORT) }
+    fail .Bind { text: text.clone() }
+}
+
+/// A file or variable that is given goes before the file of Settings. An empty variable counts as absent.
+priv fn chosen_token(file: Option<str>, variable: Option<str>, needs_token: bool, default_file: str) -> Option<core.Secret>
+    needs { std.sys.Fs } fails { OptionsError } {
+    let given = variable.clone() ?? ""
+    if file is .Some(path) {
+        if !given.is_empty() { fail .TwoTokens }
+        return .Some(read_token(path)?)
+    }
+    if !given.is_empty() {
+        let token = core.text.trim(given)
+        if token.is_empty() { fail .NoToken { source: core.mcp_token.TOKEN_VARIABLE.clone() } }
+        return .Some(core.Secret.new(token))
+    }
+    if needs_token { .Some(read_token(default_file)?) } else { .None }
+}
+
+/// The token in a file that only its owner can read. The error does not show the token.
+priv fn read_token(path: str) -> core.Secret needs { std.sys.Fs } fails { OptionsError } {
+    let status = core.mcp_token.status(path) catch { error => fail .CannotReadToken { path: path.clone(), reason: error.kind.message() } }
+    match status {
+        .Missing => fail .CannotReadToken { path: path.clone(), reason: "no such file" },
+        .NotPrivate => fail .TokenNotPrivate { path: path.clone() },
+        .Private => (),
+    }
+    core.mcp_token.read(path) catch {
+        core.mcp_token.Error.Empty => fail .NoToken { source: "The token file" },
+        core.mcp_token.Error.NotPrivate => fail .TokenNotPrivate { path: path.clone() },
+        core.mcp_token.Error.NotText => fail .CannotReadToken { path: path.clone(), reason: "not UTF-8 text" },
+        core.mcp_token.Error.Io { error } => fail .CannotReadToken { path: path.clone(), reason: error.kind.message() },
+    }
+}

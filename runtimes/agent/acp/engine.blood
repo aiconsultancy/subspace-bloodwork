@@ -23,7 +23,18 @@ priv struct Card {
     chat: ChatId
     process: u64
     ask: PermissionAsk
+    is_complete: bool
     expires: u64
+}
+
+/// The answer to a card.
+@derive(Copy, Eq)
+priv enum Decision {
+    /// Only this one time.
+    Allow
+    Refuse
+    /// The option at this place in the list of the agent.
+    Option { at: u64 }
 }
 
 /// A conversation whose process is being replaced. It stays until the new process is ready.
@@ -153,7 +164,8 @@ priv fn Engine.apply(mut e: Engine, command: Command, preferences: ChatPreferenc
                 e.save_tabs()?
             }
         },
-        .Approve { request_id, allow } => e.answer_card(request_id, allow, events),
+        .Approve { request_id, allow } => e.answer_card(request_id, if allow { .Allow } else { .Refuse }, events),
+        .Choose { request_id, option } => e.answer_card(request_id, .Option { at: option }, events),
         .ListSessions => e.publish_library(events),
         .Refresh => if e.find(e.active) is .Some(at) { e.chats[at].publish_models(events) },
         .RenameSession { session, name } => e.rename_session(session, name, events)?,
@@ -165,7 +177,7 @@ priv fn Engine.apply(mut e: Engine, command: Command, preferences: ChatPreferenc
 
 priv fn Engine.chat_command(mut e: Engine, id: ChatId, command: ChatCommand, events: EventQueue) needs { EngineServices } fails { ChatError } {
     if command is .Close {
-        e.close_chat(id)?
+        e.close_chat(id, events)?
         return
     }
     if command is .Abort {
@@ -245,10 +257,10 @@ priv fn Engine.retire(mut e: Engine, at: u64, now: bool) needs { AgentProcesses,
     AgentProcesses.stop(chat.process, now)
 }
 
-priv fn Engine.close_chat(mut e: Engine, id: ChatId) needs { EngineServices } fails { ChatError } {
+priv fn Engine.close_chat(mut e: Engine, id: ChatId, events: EventQueue) needs { EngineServices } fails { ChatError } {
     let _ = e.recoveries.remove(id)
     if e.find(id) is .Some(at) {
-        let _ = e.drop_cards(id)
+        let _ = e.drop_cards(id, events)
         e.retire(at, false)
     }
     if e.active == id && !e.chats.is_empty() { e.active = e.chats[e.chats.len() - 1].id }
@@ -310,7 +322,7 @@ priv fn Engine.settle(mut e: Engine, id: ChatId, events: EventQueue) needs { Eng
 }
 
 priv fn Engine.process_ended(mut e: Engine, id: ChatId, message: str, events: EventQueue) needs { EngineServices } {
-    let _ = e.drop_cards(id)
+    let _ = e.drop_cards(id, events)
     let .Some(at) = e.find(id) else { return }
     if e.chats[at].cancel_deadline is .Some(_) {
         e.recover_or_report(id, events)
@@ -325,6 +337,7 @@ priv fn Engine.process_ended(mut e: Engine, id: ChatId, message: str, events: Ev
     }
     e.retire(at, false)
     events.push(Event.in_chat(id, .Error { message: message.clone() }))
+    events.push(Event.in_chat(id, .Ended))
     events.push(Event.in_chat(id, .TurnDone))
     // The chat already shows why it ended. A tab that is still saved opens again after a restart.
     let _ = try e.save_tabs()
@@ -337,49 +350,69 @@ priv fn Engine.process_ended(mut e: Engine, id: ChatId, message: str, events: Ev
 priv fn Engine.show_card(mut e: Engine, at: u64, ask: PermissionAsk, events: EventQueue) needs { EngineServices } {
     let chat = e.chats[at].id
     if events.has_secret(ask.summary) || e.cards.len() >= APPROVAL_LIMIT {
-        e.reply_to_card(chat, e.chats[at].process, ask, false, events)
+        e.reply_to_card(chat, e.chats[at].process, ask, permission_option(ask.options, false), events)
         return
     }
     let request_id = "acp-${std.sync.next_unique_id()}"
+    let request = agent_request(request_id, e.agent, ask.call, ask.options.view_of(), events)
     e.cards.push(Card {
         request_id: request_id.clone(),
         chat,
         process: e.chats[at].process,
         ask: ask.clone(),
+        is_complete: request.is_complete,
         expires: std.sys.Clock.now().saturating_add(APPROVAL_TIMEOUT_NS),
     })
-    events.push(Event.in_chat(chat, .Approval { request_id, summary: ask.summary.clone() }))
+    events.push(Event.in_chat(chat, .Approval { request }))
 }
 
 /// The person's answer, to a request of an agent or to a tool call of the app.
-priv fn Engine.answer_card(mut e: Engine, request_id: str, allow: bool, events: EventQueue) needs { EngineServices } {
+priv fn Engine.answer_card(mut e: Engine, request_id: str, decision: Decision, events: EventQueue) needs { EngineServices } {
     let .Some(at) = e.cards.find_index({ card => card.request_id == request_id }) else {
-        ChatApprovals.answer(request_id, allow)
+        // The first option of [[ApprovalRequest.new]] is its yes.
+        ChatApprovals.answer(request_id, decision is .Allow | .Option { at: 0 })
         return
     }
     let card = e.cards.remove(at) catch { std.NotFound { .. } => return }
-    e.reply_to_card(card.chat, card.process, card.ask, allow, events)
+    let chosen = card.chosen_option(decision)
+    if chosen is .None && !(decision is .Refuse) {
+        let why = if card.is_complete { "the agent offers no such answer" } else { "its text is not complete" }
+        events.push(Event.in_chat(card.chat, .Error { message: "The request was refused, because $why." }))
+    }
+    e.reply_to_card(card.chat, card.process, card.ask, if chosen is .Some(_) { chosen } else { permission_option(card.ask.options, false) }, events)
+}
+
+/// The option of the agent for `decision`, or `.None` when it cannot be carried out exactly as the person gave it.
+priv fn Card.chosen_option(card: Card, decision: Decision) -> Option<str> {
+    let options = card.ask.options.view_of()
+    match decision {
+        .Refuse => permission_option(options, false),
+        .Allow => if card.is_complete { permission_option(options, true) } else { .None },
+        .Option { at } => if at < options.len() && (card.is_complete || !options[at].kind.allows()) { .Some(options[at].id.clone()) } else { .None },
+    }
 }
 
 /// Replies to the process that asked, and not to one that replaced it.
-pub fn Engine.reply_to_card(mut e: Engine, chat: ChatId, process: u64, ask: PermissionAsk, allow: bool, events: EventQueue) needs { EngineServices } {
+pub fn Engine.reply_to_card(mut e: Engine, chat: ChatId, process: u64, ask: PermissionAsk, chosen: Option<str>, events: EventQueue) needs { EngineServices } {
     let .Some(at) = e.chats.find_index({ open => open.process == process }) else { return }
-    let replied = try e.chats[at].answer_permission(ask, allow)
+    let replied = try e.chats[at].answer_permission(ask, chosen)
     if replied is .Err(error) { e.report_failure(chat, error, events) }
 }
 
-/// Takes the cards of one chat away, and refuses the tool calls that wait for it.
-priv fn Engine.drop_cards(mut e: Engine, id: ChatId) -> Vec<Card> needs { ChatApprovals } {
+/// Takes the cards of one chat away, and refuses the tool calls that wait for it. [[ChatApprovals]] tells the panel
+/// about those.
+priv fn Engine.drop_cards(mut e: Engine, id: ChatId, events: EventQueue) -> Vec<Card> needs { ChatApprovals } {
     ChatApprovals.cancel(id)
     let dropped: Vec<Card> = [card.clone() for card in e.cards if card.chat == id]
     e.cards.retain { card => card.chat != id }
+    for card in dropped { events.push(Event.in_chat(id, .ApprovalClosed { request_id: card.request_id.clone(), reason: .Withdrawn })) }
     dropped
 }
 
 // --- Stop and recovery ---
 
 priv fn Engine.cancel_chat(mut e: Engine, id: ChatId, events: EventQueue) needs { EngineServices } fails { ChatError } {
-    let dropped = e.drop_cards(id)
+    let dropped = e.drop_cards(id, events)
     let .Some(at) = e.find(id) else {
         if !e.recoveries.contains(id) { fail .NotOpen }
         events.push(Event.in_chat(id, .TurnDone))
@@ -393,12 +426,12 @@ priv fn Engine.cancel_chat(mut e: Engine, id: ChatId, events: EventQueue) needs 
         return
     }
     // A request outside a turn has no reply yet.
-    for card in dropped { e.reply_to_card(id, card.process, card.ask, false, events) }
+    for card in dropped { e.reply_to_card(id, card.process, card.ask, permission_option(card.ask.options, false), events) }
 }
 
 /// Ends the turn here, and replaces the process that did not stop.
 priv fn Engine.recover_cancelled(mut e: Engine, id: ChatId, events: EventQueue) needs { EngineServices } fails { ChatError } {
-    let _ = e.drop_cards(id)
+    let _ = e.drop_cards(id, events)
     let .Some(at) = e.find(id) else { return }
     e.chats[at].end_turn(.Ok(object([("stopReason", string("cancelled"))])), events)
     let snapshot = e.chats[at].snapshot(at)
@@ -451,7 +484,10 @@ pub fn Engine.expire(mut e: Engine, events: EventQueue) needs { EngineServices }
     for id in unstopped { e.recover_or_report(id, events) }
     let unanswered: Vec<Card> = [card.clone() for card in e.cards if card.expires <= now]
     e.cards.retain { card => card.expires > now }
-    for card in unanswered { e.reply_to_card(card.chat, card.process, card.ask, false, events) }
+    for card in unanswered {
+        events.push(Event.in_chat(card.chat, .ApprovalClosed { request_id: card.request_id.clone(), reason: .Expired }))
+        e.reply_to_card(card.chat, card.process, card.ask, permission_option(card.ask.options, false), events)
+    }
 }
 
 /// Stops every process, and refuses every call that waits.
@@ -499,7 +535,7 @@ priv fn Engine.rename_session(mut e: Engine, session: str, name: str, events: Ev
 
 priv fn Engine.delete_session(mut e: Engine, session: str, events: EventQueue) needs { EngineServices } fails { ChatError } {
     if !is_session_id(session) { fail .InvalidSession }
-    if e.find_session(session) is .Some(at) { e.close_chat(e.chats[at].id)? }
+    if e.find_session(session) is .Some(at) { e.close_chat(e.chats[at].id, events)? }
     if e.library.items.remove(session.clone()) is .None { fail .NotInLibrary }
     save_library(e.files.library, e.library)?
     e.publish_library(events)

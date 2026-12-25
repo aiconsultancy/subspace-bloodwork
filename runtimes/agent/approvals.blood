@@ -11,7 +11,8 @@ priv const APPROVAL_TIMEOUT_NS: u64 = 300_000_000_000
 pub shareable service ChatApprovals {
     /// Shows `summary` on the card of `chat` and waits for the answer.
     fn ask(chat: ChatId, summary: str) -> bool fails { agent_tools.Error }
-    /// The answer to one card. An id that does not wait changes nothing.
+    /// The answer to one card. An id that does not wait changes nothing, and a yes to a card that is not complete is a
+    /// no.
     fn answer(request_id: str, allow: bool)
     /// Refuses the calls of one chat.
     fn cancel(chat: ChatId)
@@ -25,6 +26,7 @@ pub shareable service ChatApprovals {
 priv struct WaitingCall {
     id: str
     chat: ChatId
+    is_complete: bool
     reply: std.sync.Sink<bool>
 }
 
@@ -64,14 +66,14 @@ priv fn refuse_calls(move calls: Vec<WaitingCall>) {
     }
 }
 
-/// Takes the first call that `wanted` names off the desk.
-priv fn take_call(mut desk: Desk, wanted: WaitingCall -> bool) -> Option<std.sync.Sink<bool>> {
+/// Takes the first call that `wanted` names off the desk. Answers with its reply, and whether its card is complete.
+priv fn take_call(mut desk: Desk, wanted: WaitingCall -> bool) -> Option<(std.sync.Sink<bool>, bool)> {
     for i in 0..desk.calls.len() {
         if wanted(desk.calls[i]) {
             return match try desk.calls.remove(i) {
                 .Ok(call) => {
-                    let WaitingCall { reply, .. } = move call
-                    .Some(move reply)
+                    let WaitingCall { reply, is_complete, .. } = move call
+                    .Some((move reply, is_complete))
                 },
                 .Err(_) => .None,
             }
@@ -80,38 +82,47 @@ priv fn take_call(mut desk: Desk, wanted: WaitingCall -> bool) -> Option<std.syn
     .None
 }
 
+/// Shows a card and waits for its answer, for at most `timeout_ns`.
+priv fn ask_at(desk: std.sync.Mutex<Desk>, chat: ChatId, summary: str, timeout_ns: u64) -> bool fails { agent_tools.Error } {
+    let queue = desk.with { mut d => share_events(d) }
+    let .Some(events) = move queue else { return false }
+    defer release_events(.Some(move events))
+    let is_secret = events.with { q => q.has_secret(summary) }
+    if is_secret { fail agent_tools.Error.CredentialLike }
+    let id = "service-${std.sync.next_unique_id()}"
+    let request = events.with { q => tool_request(id, summary, q) }
+    let is_complete = request.is_complete
+    let answers = std.sync.Channel.new<bool>(1)
+    defer std.sync.Channel.release(move answers)
+    let accepted = desk.with { mut d =>
+        let room = d.events is .Some(_) && d.calls.len() < APPROVAL_LIMIT
+        if room { d.calls.push_linear(WaitingCall { id: id.clone(), chat, is_complete, reply: answers.sink() }) }
+        room
+    }
+    if !accepted { fail agent_tools.Error.TooManyApprovals }
+    events.with { q => q.push(Event.in_chat(chat, .Approval { request: request.clone() })) }
+    let answer = answers.recv_timeout(timeout_ns)
+    // After a timeout the card is still there; its answer must find nothing.
+    match move desk.with({ mut d => take_call(mut d, { call => call.id == id }) }) {
+        .Some((reply, _)) => std.sync.Sink.release(move reply),
+        .None => (),
+    }
+    if answer is .Err(why) {
+        let reason: ApprovalEnd = if why is .Timeout { .Expired } else { .Withdrawn }
+        events.with { q => q.push(Event.in_chat(chat, .ApprovalClosed { request_id: id.clone(), reason })) }
+    }
+    answer is .Ok(true)
+}
+
 pub layer ChatApprovals.Live: ChatApprovals {
     let desk: std.sync.Mutex<Desk> = empty_desk()
     defer close_desk(move desk)
 
-    fn ask(chat: ChatId, summary: str) -> bool fails { agent_tools.Error } {
-        let queue = desk.with { mut d => share_events(d) }
-        let .Some(events) = move queue else { return false }
-        defer release_events(.Some(move events))
-        let is_secret = events.with { q => q.has_secret(summary) }
-        if is_secret { fail agent_tools.Error.CredentialLike }
-        let id = "service-${std.sync.next_unique_id()}"
-        let answers = std.sync.Channel.new<bool>(1)
-        defer std.sync.Channel.release(move answers)
-        let accepted = desk.with { mut d =>
-            let room = d.events is .Some(_) && d.calls.len() < APPROVAL_LIMIT
-            if room { d.calls.push_linear(WaitingCall { id: id.clone(), chat, reply: answers.sink() }) }
-            room
-        }
-        if !accepted { fail agent_tools.Error.TooManyApprovals }
-        events.with { q => q.push(Event.in_chat(chat, .Approval { request_id: id.clone(), summary: summary.clone() })) }
-        let allowed = answers.recv_timeout(APPROVAL_TIMEOUT_NS) is .Ok(true)
-        // After a timeout the card is still there; its answer must find nothing.
-        match move desk.with({ mut d => take_call(mut d, { call => call.id == id }) }) {
-            .Some(reply) => std.sync.Sink.release(move reply),
-            .None => (),
-        }
-        allowed
-    }
+    fn ask(chat: ChatId, summary: str) -> bool fails { agent_tools.Error } { ask_at(desk, chat, summary, APPROVAL_TIMEOUT_NS)? }
     fn answer(request_id: str, allow: bool) {
         match move desk.with({ mut d => take_call(mut d, { call => call.id == request_id }) }) {
-            .Some(reply) => {
-                let _ = reply.try_send(allow)
+            .Some((reply, is_complete)) => {
+                let _ = reply.try_send(allow && is_complete)
                 std.sync.Sink.release(move reply)
             },
             .None => (),
@@ -120,7 +131,7 @@ pub layer ChatApprovals.Live: ChatApprovals {
     fn cancel(chat: ChatId) {
         while true {
             match move desk.with({ mut d => take_call(mut d, { call => call.chat == chat }) }) {
-                .Some(reply) => std.sync.Sink.release(move reply),
+                .Some((reply, _)) => std.sync.Sink.release(move reply),
                 .None => return,
             }
         }

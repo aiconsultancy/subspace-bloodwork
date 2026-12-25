@@ -26,6 +26,8 @@ pub struct Transcript {
     generation: u64 = 0
     open: Option<Segment> = .None
     tools: std.BTreeMap<str, ToolCall> = std.BTreeMap.new()
+    /// What the agent sent for each call that did not end, for a permission request that repeats only a part of it.
+    drafts: std.BTreeMap<str, std.json.Value> = std.BTreeMap.new()
     plan: Option<str> = .None
 }
 
@@ -33,6 +35,7 @@ pub struct Transcript {
 pub fn Transcript.restart(mut t: Transcript) {
     t.generation += 1
     t.tools = std.BTreeMap.new()
+    t.drafts = std.BTreeMap.new()
     t.plan = .None
 }
 
@@ -62,6 +65,7 @@ pub fn Transcript.user(mut t: Transcript, text: str) -> Vec<Output> {
 pub fn Transcript.finish(mut t: Transcript, stopped: bool) -> Vec<Output> {
     let out = t.confirm()
     t.plan = .None
+    t.drafts = std.BTreeMap.new()
     if stopped {
         for (id, call) in t.tools.entries_cloned() {
             if !(call.status is .Running) { continue }
@@ -87,19 +91,17 @@ priv fn Transcript.add_chunk(mut t: Transcript, kind: EntryKind, update: std.jso
     let message = text_at(update, ["messageId"])
     let continues = t.open is .Some(open) && open.kind == kind && open.message == message
     let out = if continues { [] } else { t.confirm() }
-    let before = match t.open {
-        .Some(open) => open.clone(),
-        .None => Segment { id: t.next_row("text"), kind, message, text: "" },
-    }
-    t.open = .Some(Segment { text: "${before.text}$text", ..before })
+    // Taken out and put back, so that no piece copies the text before it. A long answer has many pieces.
+    let open = std.mem.replace<Option<Segment>>(mut t.open, .None) ?? Segment { id: t.next_row("text"), kind, message, text: "" }
+    open.text.push(text)
+    t.open = .Some(open)
     out.push(.Delta { kind, text })
     out
 }
 
 /// Confirms the streamed row, if one is open.
 priv fn Transcript.confirm(mut t: Transcript) -> Vec<Output> {
-    let .Some(open) = t.open.clone() else { return [] }
-    t.open = .None
+    let .Some(open) = std.mem.replace<Option<Segment>>(mut t.open, .None) else { return [] }
     let entry: Entry = match open.kind {
         .User => .User { text: open.text.clone() },
         .Thinking => .Thinking { text: open.text.clone() },
@@ -126,8 +128,26 @@ priv fn Transcript.add_tool(mut t: Transcript, update: std.json.Value, started: 
         call.result = tool_content(items_at(update, ["content"]).view_of())
     }
     out.push(t.tool_row(call))
+    if call.status is .Running { t.drafts.insert(id.clone(), t.described_call(update)) } else { let _ = t.drafts.remove(id.clone()) }
     t.tools.insert(id, call)
     out
+}
+
+/// The fields of a tool call that say what it does.
+priv fn call_fields() -> Vec<str> { ["title", "name", "kind", "rawInput", "locations", "content"] }
+
+/// `update` with each field that it leaves out, or leaves empty, as the agent sent it before.
+pub fn Transcript.described_call(t: Transcript, update: std.json.Value) -> std.json.Value {
+    let id = text_at(update, ["toolCallId"]) ?? ""
+    let before = t.drafts.get_cloned(id.clone()) ?? std.json.Value.Null
+    let fields: Vec<(str, std.json.Value)> = []
+    if !id.is_empty() { fields.push(("toolCallId", string(id))) }
+    for name in call_fields() {
+        let sent = at_path(update, [name.clone()]) ?? std.json.Value.Null
+        let value = if is_blank(sent) { at_path(before, [name.clone()]) ?? std.json.Value.Null } else { sent }
+        if !is_blank(value) { fields.push((name.clone(), value)) }
+    }
+    object(fields.view_of())
 }
 
 priv fn Transcript.tool_row(t: Transcript, call: ToolCall) -> Output {

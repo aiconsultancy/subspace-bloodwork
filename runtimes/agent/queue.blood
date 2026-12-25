@@ -31,16 +31,19 @@ pub struct EventQueue {
     priv waiting: std.sync.Mutex<Waiting>
     /// Holds one item when the panel took events since a full queue was last seen.
     priv space: std.sync.Channel<()>
+    /// Holds one item when events wait that [[Link.ring]] did not report yet.
+    priv news: std.sync.Channel<()>
 }
 
 pub fn EventQueue.new() -> EventQueue {
-    EventQueue { waiting: std.sync.Mutex.new(Waiting {}), space: std.sync.Channel.new<()>(1) }
+    EventQueue { waiting: std.sync.Mutex.new(Waiting {}), space: std.sync.Channel.new<()>(1), news: std.sync.Channel.new<()>(1) }
 }
 
 pub fn EventQueue.close(move queue: EventQueue) {
-    let EventQueue { waiting, space } = move queue
+    let EventQueue { waiting, space, news } = move queue
     let _ = std.sync.Mutex.into_inner(move waiting)
     std.sync.Channel.release(move space)
+    std.sync.Channel.release(move news)
 }
 
 /// Adds an event. It waits while the queue is full of events that cannot be dropped. The event is lost
@@ -57,28 +60,44 @@ pub fn EventQueue.push(queue: EventQueue, event: Event) {
             if room && !w.abandoned { w.items.push(clean.clone()) }
             room || w.abandoned
         }
-        if added { return }
+        if added {
+            queue.report()
+            return
+        }
         try { queue.space.recv()? } catch { std.sync.ChannelClosed => return }
     }
 }
+
+/// Tells [[Link.ring]] that events wait. One report is enough until the panel took them.
+priv fn EventQueue.report(queue: EventQueue) { let _ = queue.news.try_send(()) }
 
 /// Adds streamed text, up to its last complete word. The rest waits, so a credential that arrives in
 /// pieces is never shown a piece at a time.
 pub fn EventQueue.push_delta(queue: EventQueue, chat: ChatId, kind: EntryKind, text: str) {
     queue.waiting.with { mut w =>
         let .Some(words) = w.completed_words(chat, kind is .Thinking, text) else { return }
-        if w.items.len() > 0 {
-            let last = w.items.len() - 1
-            if w.items[last] is .Chat { chat: open, event: .Delta { kind: before, text: shown } } &&
-                open == chat && before == kind && shown.len() + words.len() <= DELTA_LIMIT {
-                w.items[last] = Event.in_chat(chat, .Delta { kind, text: "$shown$words" })
-                return
-            }
-        }
+        // Taken out and put back, so that a piece does not copy the text before it.
+        let shown: str = if w.last_delta(chat, kind) is .Some(length) && length + words.len() <= DELTA_LIMIT { w.take_last_delta() } else { "" }
         if w.items.len() < EVENT_LIMIT && words.len() <= DELTA_LIMIT {
-            w.items.push(Event.in_chat(chat, .Delta { kind, text: words }))
+            shown.push(words)
+            w.items.push(Event.in_chat(chat, .Delta { kind, text: shown }))
         }
     }
+    queue.report()
+}
+
+/// The length of the last event, when it is a piece of this stream.
+priv fn Waiting.last_delta(w: Waiting, chat: ChatId, kind: EntryKind) -> Option<u64> {
+    if w.items.is_empty() { return .None }
+    match w.items[w.items.len() - 1] {
+        .Chat { chat: open, event: .Delta { kind: before, text } } if open == chat && before == kind => .Some(text.len()),
+        _ => .None,
+    }
+}
+
+priv fn Waiting.take_last_delta(mut w: Waiting) -> str {
+    let last: Option<Event> = try w.items.pop()
+    match move last { .Some(.Chat { event: .Delta { text, .. }, .. }) => text, _ => "" }
 }
 
 /// Every event that waits, in order.
@@ -92,6 +111,7 @@ pub fn EventQueue.take(queue: EventQueue) -> Vec<Event> {
 pub fn EventQueue.abandon(queue: EventQueue) {
     queue.waiting.with { mut w => w.abandoned = true }
     queue.space.close()
+    queue.news.close()
 }
 
 /// Reports the failure that stops the runtime, and keeps it for a command sent afterwards.
@@ -102,7 +122,10 @@ pub fn EventQueue.fail_with(queue: EventQueue, message: str) {
 
 pub fn EventQueue.failure(queue: EventQueue) -> Option<str> { queue.waiting.with { mut w => w.failure.clone() } }
 
-pub fn EventQueue.mark_stopped(queue: EventQueue) { queue.waiting.with { mut w => w.stopped = true } }
+pub fn EventQueue.mark_stopped(queue: EventQueue) {
+    queue.waiting.with { mut w => w.stopped = true }
+    queue.report()
+}
 
 pub fn EventQueue.is_stopped(queue: EventQueue) -> bool { queue.waiting.with { mut w => w.stopped } }
 
@@ -117,6 +140,9 @@ pub fn EventQueue.has_secret(queue: EventQueue, text: str) -> bool {
     agent_tools.secrets.looks_like_credential(text) ||
         queue.waiting.with { mut w => w.secrets.any { secret => text.contains(secret.expose()) } }
 }
+
+/// `text` with each credential that the runtime knows, and each GitHub token, replaced.
+pub fn EventQueue.masked(queue: EventQueue, text: str) -> str { queue.waiting.with { mut w => w.redacted(text) } }
 
 /// The chat whose stream `event` ends, when it is a final row.
 priv fn ends_stream(event: Event) -> Option<ChatId> {
@@ -191,8 +217,33 @@ priv fn Waiting.sanitized_chat(w: Waiting, event: ChatEvent) -> ChatEvent {
         .Delta { kind, text } => .Delta { kind, text: w.redacted(text) },
         .Entry { entry } => .Entry { entry: w.sanitized_row(entry) },
         .History { entries } => .History { entries: [w.sanitized_row(entry) for entry in entries] },
-        .Approval { request_id, summary } => .Approval { request_id: request_id.clone(), summary: w.redacted(summary) },
-        .Ready { .. } | .TurnDone | .AttachmentsAccepted { .. } | .ModelConfirmed { .. } | .Usage { .. } => event.clone(),
+        .Approval { request } => .Approval { request: w.sanitized_request(request) },
+        .ApprovalClosed { .. } | .Ended | .Ready { .. } | .TurnDone | .AttachmentsAccepted { .. } | .ModelConfirmed { .. } | .Usage { .. } => event.clone(),
+    }
+}
+
+/// The runtime masks a request before it cuts it. This also covers one that did not come from there.
+priv fn Waiting.sanitized_request(w: Waiting, request: ApprovalRequest) -> ApprovalRequest {
+    let clean = ApprovalRequest {
+        summary: w.redacted(request.summary),
+        parts: [w.sanitized_part(part) for part in request.parts],
+        options: [ApprovalOption { name: w.redacted(option.name), kind: option.kind } for option in request.options],
+        ..request.clone()
+    }
+    if clean != request { clean.is_masked = true }
+    clean
+}
+
+priv fn Waiting.sanitized_part(w: Waiting, part: ApprovalPart) -> ApprovalPart {
+    match part {
+        .Arguments { json } => .Arguments { json: w.redacted(json) },
+        .Change { path, before, after } => {
+            let old: Option<str> = match before { .Some(text) => .Some(w.redacted(text)), .None => .None }
+            .Change { path: w.redacted(path), before: old, after: w.redacted(after) }
+        },
+        .Text { text } => .Text { text: w.redacted(text) },
+        .Places { paths } => .Places { paths: [w.redacted(path) for path in paths] },
+        .Other { json } => .Other { json: w.redacted(json) },
     }
 }
 

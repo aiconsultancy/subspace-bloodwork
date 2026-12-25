@@ -317,14 +317,31 @@ priv fn say(mut e: Engine, text: str, events: EventQueue) needs { Fakes } {
     send(mut e, in_first(.Send { text: text.clone(), context: [], images: [] }), events)
 }
 
+/// All that a card shows, as one text.
+priv fn whole_text(request: ApprovalRequest) -> str {
+    let out = request.summary.clone()
+    for part in request.parts { out.push("\n${part.text()}") }
+    out
+}
+
+/// Lets the first agent ask for permission, and gives back the request that reaches the panel.
+priv fn asked_by_agent(mut e: Engine, call: str, options: str, events: EventQueue) -> ApprovalRequest needs { Fakes } {
+    FakeAgents.inject(FakeAgents.first(), "{\"id\":\"ask\",\"method\":\"session/request_permission\",\"params\":{\"toolCall\":$call,\"options\":$options}}")
+    settle(mut e, events)
+    for event in events.take() { if event is .Chat { event: .Approval { request }, .. } { return request.clone() } }
+    ApprovalRequest.new("", "no card")
+}
+
+priv const ONCE: str = r#"[{"optionId":"yes","name":"Allow","kind":"allow_once"},{"optionId":"no","name":"Reject","kind":"reject_once"}]"#
+
 /// Answers the last card in `seen`, and gives back its text.
 priv fn answer_last(mut e: Engine, seen: [Event], allow: bool, events: EventQueue) -> str needs { Fakes } {
     let id: str = ""
     let shown: str = ""
     for event in seen {
-        if event is .Chat { event: .Approval { request_id, summary }, .. } {
-            id = request_id.clone()
-            shown = summary.clone()
+        if event is .Chat { event: .Approval { request }, .. } {
+            id = request.request_id.clone()
+            shown = whole_text(request)
         }
     }
     send(mut e, .Approve { request_id: id, allow }, events)

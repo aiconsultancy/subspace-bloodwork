@@ -1,0 +1,240 @@
+/// What an approval card shows: all that the agent asks for, or a flag that says that something is missing.
+namespace agent
+
+/// The most text of one request, in bytes. Longer text is cut, and the request is not complete.
+pub const APPROVAL_TEXT_LIMIT: u64 = 262_144
+/// The most parts, and the most options, of one request.
+priv const APPROVAL_PART_LIMIT: u64 = 64
+
+/// A request that waits for the person. The runtime enforces its limits too: it takes no yes to a request that is
+/// not complete.
+@derive(Eq, Show)
+pub struct ApprovalRequest {
+    pub request_id: str
+    /// The tool call that the agent asks for, as in [[ToolCall.call_id]]. A call of the app's own tools has none.
+    pub call_id: Option<str> = .None
+    /// Who asks, and for what. The text of the agent is as it came, with its line breaks and hidden characters.
+    pub summary: str
+    /// All arguments and content that the agent sent for the call. Empty when it sent none: the summary is then all
+    /// that is known.
+    pub parts: Vec<ApprovalPart> = []
+    /// Whether [[ApprovalRequest.summary]] and [[ApprovalRequest.parts]] are all of it. When this is false, only a no
+    /// is possible.
+    pub is_complete: bool = true
+    /// Whether `[redacted]` stands for a token or a secret somewhere, so that the person does not see that text.
+    pub is_masked: bool = false
+    /// The answers that the asker takes, in its order.
+    pub options: Vec<ApprovalOption> = []
+}
+
+@derive(Eq, Show)
+pub enum ApprovalPart {
+    /// The arguments of the call as compact JSON, with nested values.
+    Arguments { json: str }
+    /// A file before and after the change. `before` is absent for a new file.
+    Change { path: str, before: Option<str>, after: str }
+    Text { text: str }
+    /// The places that the call works on, as `path` or `path:line`.
+    Places { paths: Vec<str> }
+    /// Content that has no form of its own here, such as an image or a terminal, as compact JSON.
+    Other { json: str }
+}
+
+/// One answer. `name` is the text of the agent, such as `Always allow in this folder`.
+@derive(Eq, Show)
+pub struct ApprovalOption {
+    pub name: str
+    pub kind: ApprovalKind
+}
+
+@derive(Copy, Eq, Show)
+pub enum ApprovalKind {
+    AllowOnce
+    /// The agent does not ask again for what it counts as the same. Only the person may choose this.
+    AllowAlways
+    RejectOnce
+    RejectAlways
+}
+
+pub fn ApprovalKind.allows(kind: ApprovalKind) -> bool { kind is .AllowOnce | .AllowAlways }
+
+/// Why a request left the card without an answer of the person. It was refused.
+@derive(Copy, Eq, Show)
+pub enum ApprovalEnd {
+    /// Nobody answered in five minutes.
+    Expired
+    /// The turn was stopped, or its agent or its chat ended.
+    Withdrawn
+}
+
+/// A complete request with one yes and one no, as the app's own tools ask it.
+pub fn ApprovalRequest.new(request_id: str, summary: str) -> ApprovalRequest {
+    ApprovalRequest {
+        request_id: request_id.clone(),
+        summary: summary.clone(),
+        options: [ApprovalOption { name: "Allow", kind: .AllowOnce }, ApprovalOption { name: "Deny", kind: .RejectOnce }],
+    }
+}
+
+/// Whether [[Command.Approve]] can allow this request. Without a one-time yes, the person has to choose a standing one
+/// with [[Command.Choose]].
+pub fn ApprovalRequest.can_allow_once(request: ApprovalRequest) -> bool {
+    request.is_complete && request.options.any { option => option.kind is .AllowOnce }
+}
+
+/// The whole part as one text.
+pub fn ApprovalPart.text(part: ApprovalPart) -> str {
+    match part {
+        .Arguments { json } | .Other { json } => json.clone(),
+        .Change { path, before: .Some(old), after } => "Change $path\nBefore:\n$old\nAfter:\n$after",
+        .Change { path, before: .None, after } => "Write $path\n$after",
+        .Text { text } => text.clone(),
+        .Places { paths } => "In ${std.text.join(paths, ", ")}",
+    }
+}
+
+/// The text of one request while it is collected.
+priv struct CardText {
+    left: u64 = APPROVAL_TEXT_LIMIT
+    is_complete: bool = true
+    is_masked: bool = false
+}
+
+/// `text` masked, and cut when the request is too long. It is masked first, so a cut cannot leave a half of a secret.
+priv fn CardText.take(mut t: CardText, text: str, events: EventQueue) -> str {
+    let clean = events.masked(text)
+    if clean != text { t.is_masked = true }
+    if clean.len() <= t.left {
+        t.left -= clean.len()
+        return clean
+    }
+    t.is_complete = false
+    let kept = clean[0..std.text.floor_char_boundary(clean, t.left)].clone()
+    t.left = 0
+    kept
+}
+
+/// JSON text of `value`. Each text in it is masked before it is escaped, so an escape cannot hide a secret.
+priv fn CardText.take_json(mut t: CardText, value: std.json.Value, events: EventQueue) -> str {
+    let clean = t.masked_value(value, events)
+    t.take(clean.encode(), events)
+}
+
+/// The parser limits the depth of `value`.
+priv fn CardText.masked_value(mut t: CardText, value: std.json.Value, events: EventQueue) -> std.json.Value {
+    match value {
+        .Str { value: text } => string(t.masked_text(text, events)),
+        .List { items } => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() { out.push(t.masked_value(items.get(i), events)) }
+            list(out)
+        },
+        // A name that comes two times stays two times.
+        .Object { keys, values } => {
+            let names: Vec<str> = []
+            let out: Vec<std.json.Value> = []
+            for i in 0..keys.len() {
+                names.push(t.masked_text(keys.get(i), events))
+                out.push(t.masked_value(values.get(i), events))
+            }
+            .Object { keys: names.items, values: out.items }
+        },
+        .Null | .Bool { .. } | .Number { .. } => value.clone(),
+    }
+}
+
+priv fn CardText.masked_text(mut t: CardText, text: str, events: EventQueue) -> str {
+    let clean = events.masked(text)
+    if clean != text { t.is_masked = true }
+    clean
+}
+
+/// The request for the tool call `call` of an agent, whose fields are those of ACP's `ToolCallUpdate`.
+priv fn agent_request(request_id: str, agent: str, call: std.json.Value, options: [PermissionOption], events: EventQueue) -> ApprovalRequest {
+    let t = CardText {}
+    // The options come first: a yes without its exact words is no choice.
+    let shown: Vec<ApprovalOption> = []
+    for option in options {
+        if shown.len() >= APPROVAL_PART_LIMIT {
+            t.is_complete = false
+            break
+        }
+        shown.push(ApprovalOption { name: t.take(option.name, events), kind: option.kind })
+    }
+    let title = call_title(call)
+    let summary = t.take("$agent asks to ${title ?? "use a tool"}", events)
+    let parts: Vec<ApprovalPart> = []
+    if at_path(call, ["rawInput"]) is .Some(input) && !is_blank(input) { parts.push(.Arguments { json: t.take_json(input, events) }) }
+    let places = [place_text(place) for place in items_at(call, ["locations"])]
+    if !places.is_empty() {
+        let paths: Vec<str> = []
+        for place in places { if t.left > 0 { paths.push(t.take(place, events)) } else { t.is_complete = false } }
+        parts.push(.Places { paths })
+    }
+    for item in items_at(call, ["content"]) {
+        if parts.len() >= APPROVAL_PART_LIMIT || t.left == 0 {
+            t.is_complete = false
+            break
+        }
+        parts.push(t.content_part(item, events))
+    }
+    // Without any word on what the call does, nobody can say yes to it.
+    if title is .None && parts.is_empty() { t.is_complete = false }
+    ApprovalRequest {
+        request_id: request_id.clone(),
+        call_id: text_at(call, ["toolCallId"]),
+        summary,
+        parts,
+        is_complete: t.is_complete,
+        is_masked: t.is_masked,
+        options: shown,
+    }
+}
+
+/// The request of one of the app's own tools.
+priv fn tool_request(request_id: str, summary: str, events: EventQueue) -> ApprovalRequest {
+    let t = CardText {}
+    let text = t.take(summary, events)
+    ApprovalRequest { is_complete: t.is_complete, is_masked: t.is_masked, ..ApprovalRequest.new(request_id, text) }
+}
+
+priv fn call_title(call: std.json.Value) -> Option<str> {
+    let names: Vec<str> = ["title", "name", "kind"]
+    for name in names { if filled_text_at(call, [name.clone()]) is .Some(title) { return .Some(title) } }
+    .None
+}
+
+/// `null`, `{}`, `[]` or an empty text, which say nothing.
+priv fn is_blank(value: std.json.Value) -> bool {
+    match value {
+        .Null => true,
+        .Str { value: text } => text.is_empty(),
+        .List { items } => items.len() == 0,
+        .Object { keys, .. } => keys.len() == 0,
+        .Bool { .. } | .Number { .. } => false,
+    }
+}
+
+priv fn place_text(place: std.json.Value) -> str {
+    let .Some(path) = text_at(place, ["path"]) else { return place.encode() }
+    match number_at(place, ["line"]) { .Some(line) => "$path:$line", .None => path }
+}
+
+/// One item of `content`. What does not have the exact form that is expected shows as JSON, so nothing is left out.
+priv fn CardText.content_part(mut t: CardText, item: std.json.Value, events: EventQueue) -> ApprovalPart {
+    match text_at(item, ["type"]) ?? "" {
+        "content" => if text_at(item, ["content", "type"]) == .Some("text") && text_at(item, ["content", "text"]) is .Some(text) {
+            return .Text { text: t.take(text, events) }
+        },
+        "diff" => if text_at(item, ["path"]) is .Some(path) && text_at(item, ["newText"]) is .Some(after) {
+            let old = at_path(item, ["oldText"]) ?? std.json.Value.Null
+            if old.is_null() || old.is_str() {
+                let place = t.take(path, events)
+                let before: Option<str> = match old.as_str() { .Some(text) => .Some(t.take(text, events)), .None => .None }
+                return .Change { path: place, before, after: t.take(after, events) }
+            }
+        },
+        _ => (),
+    }
+    .Other { json: t.take_json(item, events) }
+}

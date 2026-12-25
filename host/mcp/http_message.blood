@@ -116,13 +116,7 @@ priv fn standard_header_problem(head: HttpHead, method: str, params: std.json.Va
         .Some(value) => { if value != method { return .Some("Mcp-Method header `$value` does not match body method `$method`") } },
     }
     if is_initialize { return .None }
-    let named: Option<str> = match method {
-        "tools/call" | "prompts/get" => member(params, "name").as_str(),
-        "resources/read" | "resources/subscribe" | "resources/unsubscribe" => member(params, "uri").as_str(),
-        "tasks/get" | "tasks/update" | "tasks/cancel" => member(params, "taskId").as_str(),
-        _ => .None,
-    }
-    let .Some(expected) = named else { return .None }
+    let .Some(expected) = named_target(method, params) else { return .None }
     match single_header(head, "mcp-name", "Mcp-Name") {
         .Err(problem) => .Some(problem),
         .Ok(.None) => .Some("missing required Mcp-Name header for `$method`"),
@@ -130,6 +124,16 @@ priv fn standard_header_problem(head: HttpHead, method: str, params: std.json.Va
             .None => .Some("Mcp-Name header is not valid Base64"),
             .Some(value) => if value == expected { .None } else { .Some("Mcp-Name header `$value` does not match body value `$expected`") },
         },
+    }
+}
+
+/// What `Mcp-Name` must hold for a message.
+priv fn named_target(method: str, params: std.json.Value) -> Option<str> {
+    match method {
+        "tools/call" | "prompts/get" => member(params, "name").as_str(),
+        "resources/read" | "resources/subscribe" | "resources/unsubscribe" => member(params, "uri").as_str(),
+        "tasks/get" | "tasks/update" | "tasks/cancel" => member(params, "taskId").as_str(),
+        _ => .None,
     }
 }
 

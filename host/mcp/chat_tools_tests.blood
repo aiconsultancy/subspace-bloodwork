@@ -46,7 +46,7 @@ priv fn open_chat(chat: u64) -> agent_tools.ChatToolEndpoint needs { agent_tools
 priv fn next_card(events: agent.EventQueue) -> (u64, str, str) {
     for _ in 0..10_000 {
         for event in events.take() {
-            if event is .Chat { chat, event: .Approval { request_id, summary } } { return (chat.raw, request_id.clone(), summary.clone()) }
+            if event is .Chat { chat, event: .Approval { request } } { return (chat.raw, request.request_id.clone(), request.summary.clone()) }
         }
         nap()
     }
