@@ -1,0 +1,21 @@
+#!/bin/sh
+# Runs suco for this repository, without its plugin: `.agents/suco list`.
+# It takes the copy in $SUCO_PORT, which has its own home folder, or else the `suco` on
+# your PATH. docs/suco.md has the set-up.
+port=${SUCO_PORT:-/tmp/opencode/suco-port}
+for main in "$port/suco/packages/cli/src/main.ts" "$port/suco/src/main.ts"; do
+  if [ -x "$main" ]; then
+    # The programs that an ability starts keep your cache.
+    XDG_CACHE_HOME=${XDG_CACHE_HOME:-$HOME/.cache}
+    PATH=$HOME/.blood/bin:$PATH
+    SUCO_DATA=${SUCO_DATA:-$port/data}
+    HOME=$port/home
+    export XDG_CACHE_HOME PATH SUCO_DATA HOME
+    exec "$main" "$@"
+  fi
+done
+if ! command -v suco >/dev/null; then
+  echo "suco is not set up here. See docs/suco.md, \"Set up\"." >&2
+  exit 127
+fi
+exec suco "$@"

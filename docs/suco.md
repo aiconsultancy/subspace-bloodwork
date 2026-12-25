@@ -34,6 +34,9 @@ suco() {
 }
 ```
 
+After the next step, `.agents/suco` does the same as this function, from the top of the
+repository. You can write it in place of `suco` in each command below.
+
 Do this one time for each machine. It needs Bun 1.5 or later:
 
 ```sh
