@@ -1,0 +1,58 @@
+namespace core.log
+
+test "levels order from error to trace and parse their names" {
+    let error: std.log.Level = .Error
+    let trace: std.log.Level = .Trace
+    assert error.severity() > trace.severity()
+    assert passes(.Warn, .Info)
+    assert !passes(.Debug, .Info)
+    assert parse_level(" WARNING ") == .Some(std.log.Level.Warn)
+    assert parse_level("debug") == .Some(std.log.Level.Debug)
+    assert parse_level("loud") == .None
+    for level in LEVELS {
+        assert parse_level(level.as_str()) == .Some(level)
+    }
+}
+
+test "a record line carries the time level target message and fields" {
+    let record = Record {
+        seq: 1,
+        at: std.time.parse_rfc3339("2026-10-18T07:08:09Z")?,
+        level: .Warn,
+        target: "http",
+        message: "GET host /path",
+        fields: [("status", "429")],
+    }
+    assert record.line() == "07:08:09.000 WARN  http  GET host /path  status=429"
+    let json = record.to_json()
+    assert json.contains("\"level\":\"warn\"")
+    assert Record.from_json(json)? == record
+}
+
+test "a record's JSON has the Rust names and time format" {
+    let record = Record {
+        seq: 2,
+        at: std.time.parse_rfc3339("2026-10-18T07:08:09.5Z")?,
+        level: .Info,
+        target: "app",
+        message: "up",
+    }
+    assert record.to_json() == r#"{"seq":2,"at":"2026-10-18T07:08:09.500Z","level":"info","target":"app","message":"up"}"#
+    assert Record.from_json(record.to_json())? == record
+}
+
+test "a logger records its target and redacts what it records" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        provide { Sink(Setup.memory()) } {
+            // Fake credentials, split so secret scanners do not flag the source.
+            let bearer = "Authorization: Bear${""}er abc.def.ghi failed"
+            let jwt = "eyJhbGciOiJSUzI1NiIs${""}.eyJzdWIiOiIxMjM0NTY3ODkwIn0${""}.c2lnbmF0dXJl"
+            std.Log.log(.Error, "github.cache", bearer, [.Str("jwt", jwt)])
+            let records = Control.recent()
+            let last = records[records.len() - 1]
+            assert last.target == "github.cache"
+            assert !last.message.contains("abc.def.ghi")
+            assert !last.fields[0].1.contains("eyJ")
+        }
+    }
+}

@@ -1,0 +1,125 @@
+/// A log file of JSON lines for each run and local day.
+///
+/// The dated file `<live>.YYYY-MM-DD` holds the current chunk of its day, at most
+/// `Limits.max_bytes`; the stable live file mirrors it. The newest
+/// `Limits.max_dates` days with writes are kept. Writers in any process
+/// serialise through `<live>.run-day-v1.lock`, and `<live>.run-day-v1` holds a
+/// token that changes when the live file is reset.
+namespace core.run_day_log
+
+/// The chunk bound of a day and the number of days retained, the active one
+/// included. `max_dates` below 1 means 1.
+@derive(Copy, Eq, Show)
+pub struct Limits {
+    pub max_bytes: u64 = 5_242_880,
+    pub max_dates: u64 = 5,
+}
+
+/// A refusal by the log. A failed file operation is a `std.sys.IoError`.
+@derive(Eq)
+pub enum Error {
+    Line
+    Setup
+    Directory
+    NotRegular { path: str }
+    Marker
+    Unbounded
+    TooLarge
+    LockChanged
+}
+
+impl std.Show for Error {
+    fn show(e: Self, mut s: str) {
+        match e {
+            .Line => s.push("log record must be one complete line within the byte limit"),
+            .Setup => s.push("invalid log limits or path"),
+            .Directory => s.push("invalid log directory"),
+            .NotRegular(path) => s.push("log path $path is not a regular file"),
+            .Marker => s.push("invalid log generation marker"),
+            .Unbounded => s.push("log chunk could not be bounded"),
+            .TooLarge => s.push("log chunk exceeds the byte limit"),
+            .LockChanged => s.push("log lockfile changed repeatedly"),
+        }
+    }
+}
+
+/// One writer. Share it between recorders behind a lock.
+///
+/// greybeard: every append opens the lock, dated and live files again; keep the
+/// descriptors in the writer if a program logs thousands of lines a second.
+pub struct Writer {
+    priv live: str,
+    priv limits: Limits,
+    priv active: Option<str> = .None,
+    priv generation: Option<str> = .None,
+}
+
+/// Prepares the files, imports logs under older names once and applies the limits
+/// to what is there. Writes nothing for the current day.
+pub fn Writer.open(live: str, limits: Limits) -> Writer
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, std.sys.IoError } {
+    let bounded = Limits { max_dates: std.num.max(limits.max_dates, 1), ..limits }
+    prepare(live, bounded.max_bytes)?
+    let held = lock(live)?
+    defer std.sys.Fs.close_quiet(move held)
+    import_once(live, bounded)
+    prune(live, bounded.max_dates, .None)?
+    bound_existing(live, bounded.max_bytes)?
+    Writer { live: live.clone(), limits: bounded }
+}
+
+pub fn Writer.live_path(w: Writer) -> str { w.live.clone() }
+
+/// Appends one line that ends with its only newline. A line over the limit is
+/// refused before any rollover. A failed write drops the line and never lets a
+/// file grow past the limit.
+pub fn Writer.append(mut w: Writer, line: [u8])
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, std.sys.IoError } {
+    let limit = w.limits.max_bytes
+    let newline = std.bytes.find_byte(line, 0, line.len(), '\n')
+    if line.len() > limit || line.is_empty() || newline + 1 != line.len() { fail Error.Line }
+    let held = lock(w.live)?
+    defer std.sys.Fs.close_quiet(move held)
+    let date = std.time.format_date(std.time.local(std.sys.Clock.wall())?.date)
+    let dated = dated_path(w.live, date)
+    let same_day = w.active == Option<str>.Some(date.clone())
+    if regular(dated)?.is_none() || !same_day { prune(w.live, w.limits.max_dates, .Some(date.clone()))? }
+    let current = generation(w.live)?
+    let live_size = size(w.live)?
+    let dated_size = size(dated)?
+    let rollover = dated_size > limit - line.len()
+    if !same_day || current != w.generation || rollover || live_size != dated_size {
+        if rollover { truncate(dated)? }
+        let chunk = read_chunk(dated, limit)?
+        w.generation = .Some(reset(w.live, { => replace(w.live, chunk)? })?)
+        w.active = .Some(date)
+    }
+    append_line(dated, line, limit)?
+    append_line(w.live, line, limit)?
+}
+
+/// Empties the live file and removes the dated ones without unlinking the live
+/// file or letting older logs be imported again. Open writers recover on their
+/// next append.
+pub fn clear(live: str) needs { std.sys.Fs, std.sys.Random } fails { Error, std.sys.IoError } {
+    if !std.sys.Fs.exists(directory(live))? { return }
+    let held = lock(live)?
+    defer std.sys.Fs.close_quiet(move held)
+    let old = dates(live)?
+    let _ = reset(live, { =>
+        truncate(live)?
+        for d in old { remove(d.path)? }
+    })?
+}
+
+/// [[Writer.append]] for a caller that must not fail: `false` when the line was dropped.
+pub fn Writer.try_append(mut w: Writer, line: [u8]) -> bool
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    try {
+        w.append(line)?
+        true
+    } catch {
+        Error.Line | Error.Setup | Error.Directory | Error.NotRegular { .. } | Error.Marker
+            | Error.Unbounded | Error.TooLarge | Error.LockChanged | std.sys.IoError { .. } => false,
+    }
+}

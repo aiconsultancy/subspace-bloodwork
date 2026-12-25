@@ -1,0 +1,34 @@
+namespace client_github
+
+/// A saved GitHub search.
+@derive(Eq)
+pub struct SectionDef {
+    /// Stable and safe in a URL.
+    pub id: str
+    pub kind: ItemKind
+    pub title: str
+    /// GitHub reads `@me` as the account.
+    pub query: str
+    /// The section searches only the repositories it is given, and is empty without any: its query
+    /// names no account.
+    pub repos_only: bool = false
+}
+
+pub const SECTIONS: [SectionDef; 7] = [
+    SectionDef { id: "mine", kind: .Pr, title: "Mine", query: "is:pr is:open author:@me archived:false" },
+    SectionDef { id: "review", kind: .Pr, title: "Review requested", query: "is:pr is:open review-requested:@me archived:false" },
+    SectionDef { id: "involved", kind: .Pr, title: "Involved", query: "is:pr is:open involves:@me -author:@me archived:false" },
+    SectionDef { id: "open", kind: .Pr, title: "All open", query: "is:pr is:open archived:false", repos_only: true },
+    SectionDef { id: "assigned", kind: .Issue, title: "Assigned", query: "is:issue is:open assignee:@me archived:false" },
+    SectionDef { id: "created", kind: .Issue, title: "Created", query: "is:issue is:open author:@me archived:false" },
+    SectionDef { id: "mentioned", kind: .Issue, title: "Mentioned", query: "is:issue is:open mentions:@me archived:false" },
+]
+
+/// The section with this ID.
+pub fn SectionDef.find(id: str) -> SectionDef fails { Error } {
+    for section in SECTIONS {
+        if section.id == id { return section.clone() }
+    }
+    let ids: Vec<str> = [section.id.clone() for section in SECTIONS]
+    fail Error.invalid("section must be one of: ${std.text.join(ids, ", ")}.")
+}

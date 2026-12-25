@@ -1,4 +1,5 @@
-/// The eight Chart.js templates, written straight into the chart model.
+/// The Chart.js templates, written straight into the chart model. This file
+/// holds what every one of them uses, and the eight that the guide lists.
 namespace charts.flint
 
 /// The chart types this compiler draws.
@@ -12,6 +13,17 @@ priv enum Kind {
     Pie
     Doughnut
     Scatter
+    Histogram
+    Lollipop
+    Bump
+    Slope
+    Combo
+    RangeArea
+    Connected
+    Ecdf
+    Strip
+    Gantt
+    Waterfall
 }
 
 priv fn kind_of(name: str) -> Option<Kind> {
@@ -24,11 +36,29 @@ priv fn kind_of(name: str) -> Option<Kind> {
         "Pie Chart" => .Some(.Pie),
         "Doughnut Chart" => .Some(.Doughnut),
         "Scatter Plot" => .Some(.Scatter),
+        "Histogram" => .Some(.Histogram),
+        "Lollipop Chart" => .Some(.Lollipop),
+        "Bump Chart" => .Some(.Bump),
+        "Slope Chart" => .Some(.Slope),
+        "Combo Chart" => .Some(.Combo),
+        "Range Area Chart" => .Some(.RangeArea),
+        "Connected Scatter Plot" => .Some(.Connected),
+        "ECDF Plot" => .Some(.Ecdf),
+        "Strip Plot" => .Some(.Strip),
+        "Gantt Chart" => .Some(.Gantt),
+        "Waterfall Chart" => .Some(.Waterfall),
         _ => .None,
     }
 }
 
+/// The three bar charts that take a sort of their categories.
 priv fn is_bar(kind: Kind) -> bool { kind == .Bar || kind == .StackedBar || kind == .GroupedBar }
+
+/// Whether the template's mark is a bar, which makes an overflow sort add up
+/// its rows.
+priv fn bar_mark(kind: Kind) -> bool {
+    is_bar(kind) || kind == .Histogram || kind == .Lollipop || kind == .Combo || kind == .Gantt || kind == .Waterfall
+}
 
 /// Everything about a chart but its rows.
 priv struct Chart {
@@ -38,6 +68,8 @@ priv struct Chart {
     /// The `chartProperties` object, with invalid options removed.
     properties: std.json.Value
     display_names: std.json.Value
+    /// The columns of the first row that is drawn, which a combo chart reads.
+    first_keys: Vec<str>
     width: f64
     height: f64
     stretch_x: f64
@@ -80,7 +112,11 @@ priv fn banded_axis(chart: Chart) -> str {
 }
 
 priv fn palette(chart: Chart, table: Table, rows: [u64]) -> Vec<u32> {
-    let order: Vec<str> = if chart.kind == .GroupedBar { ["group", "color"] } else { ["color", "group"] }
+    palette_preferring(chart, table, rows, chart.kind == .GroupedBar)
+}
+
+priv fn palette_preferring(chart: Chart, table: Table, rows: [u64], group_first: bool) -> Vec<u32> {
+    let order: Vec<str> = if group_first { ["group", "color"] } else { ["color", "group"] }
     for channel in order {
         let .Some(sem) = sem_of(chart.semantics, channel) else { continue }
         if encoding_of(chart.encodings, channel) is .Some(encoding) {
@@ -177,6 +213,31 @@ priv fn number_value(cell: Cell) -> Option<f64> {
     if cell is .Num(n) && n.is_finite() { .Some(n) } else { .None }
 }
 
+/// A channel the chart cannot be drawn without.
+priv fn channel(chart: Chart, name: str) -> Sem fails { Error } {
+    let .Some(sem) = sem_of(chart.semantics, name) else { fail .MissingField { path: "chart_spec.encodings.$name" } }
+    sem
+}
+
+priv fn some_rows(chart: Chart, rows: [u64]) fails { Error } {
+    if rows.is_empty() { fail .CannotDraw { why: "data.values has no rows to draw" } }
+}
+
+/// Refuse a property that changes the chart and that is not ported.
+priv fn refuse_property(chart: Chart, key: str) fails { Error } {
+    if chart.properties.get_view(key) is .Some(value) && !(value is .Null) {
+        fail .Unsupported { what: "`chartProperties.$key`" }
+    }
+}
+
+/// A range chart reads its far end from a channel of its own, `x2` or `y2`.
+/// Flint draws nothing without it, and the ranges themselves are not ported.
+priv fn refuse_range(chart: Chart, far: str, name: str) -> Drawing fails { Error } {
+    let _ = positions(chart)?
+    let _ = channel(chart, far)?
+    fail .Unsupported { what: "a $name" }
+}
+
 /// The two positional channels, which every chart on axes needs.
 priv fn positions(chart: Chart) -> (Sem, Sem) fails { Error } {
     let .Some(x) = sem_of(chart.semantics, "x") else { fail .MissingField { path: "chart_spec.encodings.x" } }
@@ -200,6 +261,17 @@ priv fn draw(chart: Chart, table: Table, rows: [u64]) -> Drawing fails { Error }
         .Pie => draw_round(chart, table, rows),
         .Doughnut => draw_round(chart, table, rows),
         .Scatter => draw_scatter(chart, table, rows)?,
+        .Histogram => draw_histogram(chart, table, rows)?,
+        .Lollipop => draw_lollipop(chart, table, rows)?,
+        .Bump => draw_bump(chart, table, rows)?,
+        .Slope => draw_slope(chart, table, rows)?,
+        .Combo => draw_combo(chart, table, rows)?,
+        .RangeArea => refuse_range(chart, "y2", "Range Area Chart")?,
+        .Connected => draw_connected(chart, table, rows)?,
+        .Ecdf => draw_ecdf(chart, table, rows)?,
+        .Strip => draw_strip(chart, table, rows)?,
+        .Gantt => refuse_range(chart, "x2", "Gantt Chart")?,
+        .Waterfall => draw_waterfall(chart, table, rows)?,
     }
 }
 
@@ -233,7 +305,8 @@ priv fn draw_bars(chart: Chart, table: Table, rows: [u64]) -> Drawing fails { Er
             .Some(group) => Option.Some(group),
             .None => sem_of(chart.semantics, "color"),
         },
-        .Bar | .Line | .Area | .Pie | .Doughnut | .Scatter => Option<Sem>.None,
+        .Bar | .Line | .Area | .Pie | .Doughnut | .Scatter | .Histogram | .Lollipop | .Bump | .Slope | .Combo
+            | .RangeArea | .Connected | .Ecdf | .Strip | .Gantt | .Waterfall => Option<Sem>.None,
     }
     drawing.stacked = chart.kind == .StackedBar && split.is_some()
     drawing.legend = split.is_some()
@@ -412,6 +485,20 @@ priv fn points_at(xs: [Cell], ys: [Cell], picked: [u64], temporal: bool) -> Vec<
     out
 }
 
+/// The value of the first row of each category.
+priv fn first_values(xs: [Cell], ys: [Cell], categories: [str]) -> Vec<Option<f64>> {
+    let first = keys_new()
+    let found: Vec<Option<f64>> = []
+    for i in 0..xs.len() {
+        if keys_add(mut first, cell_text(xs[i])) == found.len() { found.push(number_value(ys[i])) }
+    }
+    let out: Vec<Option<f64>> = []
+    for category in categories {
+        out.push(match keys_find(first, category) { .Some(at) => found[at], .None => .None })
+    }
+    out
+}
+
 priv fn draw_trend(chart: Chart, table: Table, rows: [u64]) -> Drawing fails { Error } {
     let (x, y) = positions(chart)?
     let discrete = is_discrete(x.typ)
@@ -444,16 +531,7 @@ priv fn draw_trend(chart: Chart, table: Table, rows: [u64]) -> Drawing fails { E
     }
     if area { drawing.kind = .Area }
     let values: Vec<Option<f64>> = []
-    if discrete {
-        let first = keys_new()
-        let found: Vec<Option<f64>> = []
-        for i in 0..xs.len() {
-            if keys_add(mut first, cell_text(xs[i])) == found.len() { found.push(number_value(ys[i])) }
-        }
-        for category in drawing.labels {
-            values.push(match keys_find(first, category) { .Some(at) => found[at], .None => .None })
-        }
-    }
+    if discrete { values = first_values(xs, ys, drawing.labels) }
     let points = if discrete { [] } else { points_at(xs, ys, row_numbers(rows.len()), temporal) }
     push_series(mut drawing, chart, y.field, values, points, color_at(colors, 0))
     drawing

@@ -10,15 +10,15 @@ priv const MAX_COLORS: u64 = 24
 priv const PUNCTUATION: str = r##" _-,;:!?.'"()[]{}@*/\&#%`^+<=>|~$"##
 
 /// The place of a byte in a collation: punctuation, then digits, then letters.
-priv fn weight(b: u8) -> u64 fails { Error } {
-    if is_digit(b) { return 100 }
+priv fn weight(b: u8, numeric: bool) -> u64 fails { Error } {
+    if is_digit(b) { return if numeric { 100 } else { 100 + (b - '0').to_u64() } }
     let lower = std.text.ascii_lower(b)
     if lower >= 'a' && lower <= 'z' { return 200 + (lower - 'a').to_u64() }
     let marks: [u8] = PUNCTUATION
     for i in 0..marks.len() {
         if marks[i] == b { return i }
     }
-    fail .Unsupported { what: "sorting more categories than fit when a name is not ASCII" }
+    fail .Unsupported { what: "sorting by name when a name is not ASCII" }
 }
 
 /// The digits at `at`, without leading zeros, and where they end.
@@ -30,19 +30,20 @@ priv fn digit_run(b: [u8], at: u64) -> (u64, u64) {
     (from, to)
 }
 
-/// `a.localeCompare(b, undefined, { numeric: true })` for ASCII text.
+/// `a.localeCompare(b)` for ASCII text; `numeric` compares runs of digits as
+/// numbers, as the option of that name does.
 // greybeard: anything else is refused rather than ordered differently.
-priv fn collate(a: str, b: str) -> Ordering fails { Error } {
+priv fn collate(a: str, b: str, numeric: bool) -> Ordering fails { Error } {
     let x: [u8] = a
     let y: [u8] = b
     let i: u64 = 0
     let j: u64 = 0
     let case_order: Ordering = .Equal
     while i < x.len() && j < y.len() {
-        let left = weight(x[i])?
-        let right = weight(y[j])?
+        let left = weight(x[i], numeric)?
+        let right = weight(y[j], numeric)?
         if left != right { return left.cmp(right) }
-        if is_digit(x[i]) {
+        if numeric && is_digit(x[i]) {
             let (from_x, to_x) = digit_run(x, i)
             let (from_y, to_y) = digit_run(y, j)
             if to_x - from_x != to_y - from_y { return (to_x - from_x).cmp(to_y - from_y) }
@@ -76,8 +77,8 @@ priv struct Overflow {
 
 /// The most categories a positional channel holds in the plot Flint would
 /// draw.
-priv fn axis_room(size: f64, stretch: f64, groups: u64) -> u64 {
-    let step: f64 = if groups > 1 { std.num.max(30.0, 2.0 * groups.to_f64()) } else { 6.0 }
+priv fn axis_room(size: f64, stretch: f64, groups: u64, narrowest: f64) -> u64 {
+    let step: f64 = if groups > 1 { std.num.max(30.0, 2.0 * groups.to_f64()) } else { narrowest }
     (std.num.max(60.0, size * stretch) / step).floor().to_u64()
 }
 
@@ -108,7 +109,7 @@ priv fn kept_categories(
     let kept = keys_new()
     if measure is .Some(by) && by.typ == .Quantitative {
         let color_field = match sem_of(chart.semantics, "color") { .Some(c) => c.field.clone(), .None => "" }
-        let summed = is_bar(chart.kind) && by.field != color_field
+        let summed = bar_mark(chart.kind) && by.field != color_field
         let names = all_cells(table, column.field)
         let sizes = all_cells(table, by.field)
         let found = keys_new()
@@ -152,9 +153,9 @@ priv fn kept_categories(
     if numeric {
         ordered.sort_by { a, b => by_number(cell_number(a), cell_number(b)) }
     } else if sort_order == "descending" {
-        ordered.sort_by { a, b => collate(cell_text(b), cell_text(a))? }?
+        ordered.sort_by { a, b => collate(cell_text(b), cell_text(a), true)? }?
     } else if sort_order == "ascending" {
-        ordered.sort_by { a, b => collate(cell_text(a), cell_text(b))? }?
+        ordered.sort_by { a, b => collate(cell_text(a), cell_text(b), true)? }?
     }
     for value in uniques {
         if sorted && value is .Undefined { ordered.push(.Undefined) }
@@ -193,6 +194,7 @@ priv fn overflow(chart: Chart, table: Table) -> Overflow fails { Error } {
         groups = distinct_count(all_cells(table, group.field))
         if drawn_discrete(chart, "x") { group_axis = "x" } else if drawn_discrete(chart, "y") { group_axis = "y" }
     }
+    let narrowest = if chart.kind == .Strip { 16.0 } else { 6.0 }
     for channel in ["x", "y", "color"] {
         let .Some(column) = sem_of(chart.semantics, channel) else { continue }
         if !drawn_discrete(chart, channel) { continue }
@@ -201,9 +203,9 @@ priv fn overflow(chart: Chart, table: Table) -> Overflow fails { Error } {
         } else {
             let across = if group_axis == channel { groups } else { 0 }
             if channel == "x" {
-                axis_room(chart.width, chart.stretch_x, across)
+                axis_room(chart.width, chart.stretch_x, across, narrowest)
             } else {
-                axis_room(chart.height, chart.stretch_y, across)
+                axis_room(chart.height, chart.stretch_y, across, narrowest)
             }
         }
         let values = cells_at(table, column.field, out.rows)

@@ -70,16 +70,18 @@ test "quickjs and node compile the same chart" {
 }
 
 test "a chart flint rejects reports what it said" {
-    let rejected = refusal(chart("Radar Chart", ROWS, XY))
+    let rejected = refusal(chart("Treemap", ROWS, XY))
     assert std.text.ascii_lower_str(rejected).contains("unknown chart.js chart type")
 
     let unparsable = refusal(r#""not json""#)
     assert std.text.ascii_lower_str(unparsable).contains("json")
 }
 
-test "an unknown chart type lists the eight that Subspace draws" {
-    let message = refusal(chart("Histogram", ROWS, XY))
-    assert message.contains("Histogram")
+test "an unknown chart type lists the types that are drawn" {
+    let message = refusal(chart("Treemap", ROWS, XY))
+    assert message.contains("Treemap")
+    assert message.contains("Histogram, Lollipop Chart, Bump Chart, Slope Chart, Combo Chart, Connected Scatter Plot, ECDF Plot, Strip Plot, Waterfall Chart")
+    assert !message.contains("Gantt")
     assert message.contains("Bar Chart, Stacked Bar Chart, Grouped Bar Chart, Line Chart, Area Chart, Pie Chart, Doughnut Chart, Scatter Plot")
 }
 
@@ -133,6 +135,26 @@ test "a member of the wrong type is refused rather than coerced" {
     assert nested.contains("data.values[0].a is not a scalar")
 }
 
+test "what is not ported of the further chart types is refused" {
+    let bins = refusal(r#"{"data":{"values":[{"b":1}]},"chart_spec":{"chartType":"Histogram","encodings":{"x":{"field":"b"}},"chartProperties":{"binCount":5}}}"#)
+    assert bins.contains("chartProperties.binCount")
+    let order = refusal(chart("Connected Scatter Plot", ROWS, r#"{"x":{"field":"b"},"y":{"field":"b"},"order":{"field":"a"}}"#))
+    assert order.contains("order")
+    let range = refusal(chart("Gantt Chart", ROWS, r#"{"x":{"field":"b"},"y":{"field":"a"},"x2":{"field":"b"}}"#))
+    assert range.contains("not supported: a Gantt Chart")
+    let empty = refusal(chart("Waterfall Chart", "[]", XY))
+    assert empty.contains("no rows")
+}
+
+test "toFixed rounds the binary value as JavaScript does" {
+    assert js_fixed_1(1.45) == "1.4"
+    assert js_fixed_1(-1.45) == "-1.4"
+    assert js_fixed_1(0.25) == "0.3"
+    assert js_fixed_1(-0.0) == "0.0"
+    assert js_fixed_1(100000000000000000000.0) == "100000000000000000000.0"
+    assert js_fixed_1(1e21) == "1e+21"
+}
+
 test "dates parse as JavaScript parses them" {
     assert date_parse("2026-09-01") == .Some(1_788_220_800_000.0)
     assert date_parse("Sep 1, 2026") == .Some(1_788_220_800_000.0)
@@ -148,4 +170,12 @@ test "numbers read as JavaScript writes them" {
     assert js_number(0.0000001) == "1e-7"
     assert js_number(1e21) == "1e+21"
     assert js_number(123456789012.5) == "123456789012.5"
+}
+
+test "a bump chart leaves out dates that do not parse and sorts the others" {
+    let input = std.json.Value.parse(r#"{"data":{"values":[{"day":"2026-01-05","rank":1},{"day":null,"rank":2},{"day":"2026-01-03","rank":3},{"day":"2026-01-01","rank":6}]},"semantic_types":{"day":"Date","rank":"Rank"},"chart_spec":{"chartType":"Bump Chart","encodings":{"x":{"field":"day"},"y":{"field":"rank"}}}}"#)?
+    let model = compile(input)?
+    let ranks: Vec<f64> = [point.y for point in model.series[0].points]
+    let expected: Vec<f64> = [6.0, 3.0, 1.0]
+    assert ranks == expected
 }

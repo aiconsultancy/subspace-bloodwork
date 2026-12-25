@@ -1,0 +1,91 @@
+namespace core.run_day_log
+
+test "persistent handles write multiple lines and rotate across days with pruning" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Test, std.sys.Random.Live } {
+            let dir = std.test.TempDir.new()?
+            defer std.test.TempDir.close_quiet(move dir)
+            let live = dir.join("app.log")?
+            set_day("2026-01-01")?
+            let writer = Writer.open(live, Limits { max_bytes: 512, max_dates: 2 })?
+            for index in 1..=5 {
+                put(mut writer, "{\"seq\":$index}\n")?
+            }
+            assert text(live)?.lines().len() == 5
+            assert text(live)? == text("$live.2026-01-01")?
+
+            set_day("2026-01-02")?
+            put(mut writer, "{\"day\":2}\n")?
+            let two: Vec<str> = ["2026-01-01", "2026-01-02"]
+            assert dates(live)?.map({ d => d.date.clone() }) == two
+            assert text(live)? == "{\"day\":2}\n"
+
+            set_day("2026-01-03")?
+            put(mut writer, "{\"day\":3}\n")?
+            let three: Vec<str> = ["2026-01-02", "2026-01-03"]
+            assert dates(live)?.map({ d => d.date.clone() }) == three
+            assert !there("$live.2026-01-01")
+            assert text(live)? == "{\"day\":3}\n"
+            assert mode_of("$live.2026-01-03")? == 0o600
+        }
+    }
+}
+
+test "renamed or replaced dated log is reopened at current path" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        fixture()?
+        let writer = open(100, 5)?
+        put(mut writer, "{\"n\":1}\n")?
+        let current = dated("2026-01-01")
+        let renamed = "/log/app.log.2026-01-01.moved"
+        std.sys.Fs.rename(current, renamed)?
+        // A distinct file of the same length, so only the path shows the swap.
+        std.sys.write_text(current, "{\"n\":0}\n")?
+        put(mut writer, "{\"n\":2}\n")?
+        assert text(renamed)? == "{\"n\":1}\n"
+        assert text(current)? == "{\"n\":0}\n{\"n\":2}\n"
+    }
+}
+
+test "replaced lockfile reopens and returning writer prunes recreated date" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        fixture()?
+        let first = open(100, 1)?
+        put(mut first, "{\"w\":\"a1\"}\n")?
+        let lockfile = "$LIVE.run-day-v1.lock"
+        std.sys.Fs.rename(lockfile, "$lockfile.old")?
+        std.sys.write_text(lockfile, "")?
+        put(mut first, "{\"w\":\"a2\"}\n")?
+
+        set_day("2026-01-02")?
+        let second = open(100, 1)?
+        put(mut second, "{\"w\":\"b1\"}\n")?
+        let later: Vec<str> = ["2026-01-02"]
+        assert days()? == later
+
+        set_day("2026-01-01")?
+        put(mut first, "{\"w\":\"a3\"}\n")?
+        let earlier: Vec<str> = ["2026-01-01"]
+        assert days()? == earlier
+    }
+}
+
+test "cached handles restore owner only permissions after chmod" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Test, std.sys.Random.Live } {
+            let dir = std.test.TempDir.new()?
+            defer std.test.TempDir.close_quiet(move dir)
+            let live = dir.join("app.log")?
+            set_day("2026-01-01")?
+            let writer = Writer.open(live, Limits { max_bytes: 256, max_dates: 2 })?
+            put(mut writer, "{\"n\":1}\n")?
+            let current = "$live.2026-01-01"
+            chmod(current, 0o644)?
+            chmod(live, 0o644)?
+            chmod("$live.run-day-v1.lock", 0o644)?
+            put(mut writer, "{\"n\":2}\n")?
+            assert mode_of(current)? == 0o600
+            assert mode_of(live)? == 0o600
+        }
+    }
+}

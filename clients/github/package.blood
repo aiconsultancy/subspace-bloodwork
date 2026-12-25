@@ -1,0 +1,12 @@
+/// The GitHub client: REST and GraphQL reads and writes as one account.
+///
+/// TLS comes from the `http.Client` layer that the caller provides. Blood's TLS is early pre-alpha
+/// and unaudited. Do not rely on it in production.
+Package {
+    name: "client-github"
+    caps: []
+    test_caps: [.Clock]
+    deps: [
+        Dep { name: "core" }
+    ]
+}

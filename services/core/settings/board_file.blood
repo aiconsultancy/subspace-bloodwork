@@ -1,0 +1,65 @@
+/// A native board's own settings file ([[core.config.board_file]]), edited inside the Settings
+/// transaction. Its top-level object is the board's settings; keys a save does not set stay as they
+/// are.
+namespace core.settings
+
+priv const PRIVATE_DIR_MODE: u32 = 0o700
+
+priv struct BoardFile {
+    file: str
+    original: Option<str>
+    root: Object
+}
+
+priv fn read_board(file: str) -> BoardFile needs { std.sys.Fs } fails { Error } {
+    let original = read_existing(file)?
+    let root = match original {
+        .Some(text) => parse_object(text)?,
+        .None => object_new(),
+    }
+    BoardFile { file: file.clone(), original, root }
+}
+
+/// The file's object with `changes` set, unless the file changed since it was opened or the
+/// board's settings now resolve to `current`, another file, such as its own file appearing beside a
+/// former id's.
+priv fn edited_at(board: BoardFile, current: str, changes: Object) -> Object needs { std.sys.Fs } fails { Error } {
+    if current != board.file || read_existing(board.file)? != board.original { fail .Stale }
+    let root = board.root.clone()
+    for i in 0..changes.keys.len() { object_put(mut root, changes.keys[i], changes.values[i]) }
+    root
+}
+
+/// Writes `root` owner-only, in an owner-only folder.
+priv fn write_board(mut board: BoardFile, root: Object) needs { std.sys.Fs } fails { Error } {
+    let text = file_text(root)
+    try {
+        if (try std.path.parent(board.file)) is .Ok(dir) { private_dir(dir)? }
+        core.state.write_atomic(board.file, text)?
+    } catch {
+        e => fail .Io(e),
+    }
+    board.original = .Some(text.clone())
+    board.root = root.clone()
+}
+
+/// Creates `dir` and its missing parents for the owner only, and limits an existing `dir` to its
+/// owner.
+priv fn private_dir(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if dir.is_empty() { return }
+    create_private_dirs(dir)?
+    if std.os.target() is .Windows { return }
+    // An in-memory layer has no mode word.
+    if std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(dir))?.mode == 0 { return }
+    let fd = std.sys.Fs.open(dir, .ReadNonBlock)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, PRIVATE_DIR_MODE)?
+}
+
+priv fn create_private_dirs(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if dir.is_empty() || std.sys.Fs.exists(dir)? { return }
+    if (try std.path.parent(dir)) is .Ok(above) { create_private_dirs(above)? }
+    if (try std.sys.Fs.create_dir_mode(dir, PRIVATE_DIR_MODE)) is .Err(error) {
+        if !(error.kind is .Exists) { fail error.clone() }
+    }
+}

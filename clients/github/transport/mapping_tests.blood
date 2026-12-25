@@ -1,0 +1,104 @@
+namespace client_github.internal
+
+priv fn failure(status: u16, remaining: Option<str>, message: str) -> Failure {
+    Failure { status, remaining: remaining.clone(), reset: .Some("1790000000"), message: message.clone() }
+}
+
+priv fn code(error: client_github.Error) -> u16 { error.status() ?? 0 }
+
+test "rate limits name the reset time" {
+    let error = http_failure("ann", .Rest, failure(403, .Some("0"), ""))
+    assert code(error) == 429
+    assert "$error".starts_with("GitHub rate limit reached for ann; it resets at ")
+    assert "$error".ends_with(" UTC.")
+    assert code(http_failure("ann", .GraphQl, failure(429, .None, "API rate limit exceeded"))) == 429
+    let secondary = Failure { retry_after: .Some("60"), ..failure(403, .None, "You have been blocked for a while.") }
+    assert code(http_failure("ann", .Rest, secondary)) == 429
+    for api in [Api.Rest, Api.GraphQl] {
+        assert code(http_failure("ann", api, failure(403, .Some("4999"), "Not allowed"))) == 403
+    }
+    assert reset_hint(.None) == "; try again in a few minutes"
+    assert reset_hint(.Some("0")) == "; try again in a few minutes"
+    assert reset_hint(.Some("3600")) == "; it resets at 01:00 UTC"
+}
+
+test "a reset time that is not a time is not shown" {
+    assert reset_hint(.Some("soon")) == "; try again in a few minutes"
+    assert reset_hint(.Some("9223372036854775807")) == "; try again in a few minutes"
+    assert reset_hint(.Some(" 86399 ")) == "; it resets at 23:59 UTC"
+}
+
+test "sso timeouts and not found" {
+    let saml = "Resource protected by organization SAML enforcement."
+    let sso = http_failure("ann", .Rest, failure(403, .None, saml))
+    assert code(sso) == 403
+    assert !sso.is_access_refusal()
+    assert code(http_failure("ann", .GraphQl, failure(502, .None, ""))) == 504
+    assert code(http_failure("ann", .Rest, failure(502, .None, ""))) == 502
+    assert code(http_failure("ann", .Rest, failure(404, .None, ""))) == 404
+    assert code(http_failure("ann", .GraphQl, failure(404, .None, ""))) == 502
+    let plain = http_failure("ann", .Rest, failure(403, .None, "nope"))
+    assert code(plain) == 403
+    assert plain.is_access_refusal()
+}
+
+test "single sign on is a whole word" {
+    assert is_sso("needs SSO.")
+    assert is_sso("sso")
+    assert is_sso("use Single Sign-On")
+    assert !is_sso("lesson")
+    assert !is_sso("ssob or bsso")
+}
+
+test "graphql errors map by type" {
+    let cases: Vec<(str, u16)> = [
+        (r#"[{"type":"FORBIDDEN","message":"x"}]"#, 403),
+        (r#"[{"message":"Resource protected by SSO"}]"#, 403),
+        (r#"[{"type":"RATE_LIMITED"}]"#, 429),
+        (r#"[{"type":"NOT_FOUND","message":"gone"}]"#, 400),
+        (r#"[{"message":"bad","extensions":{"code":"undefinedField"}}]"#, 400),
+        (r#"[{"message":"boom"}]"#, 502),
+    ]
+    for (errors, want) in cases {
+        std.test.assert_eq(errors, code(graphql_failure("ann", std.json.decode<Vec<GraphQlError>>(errors)?)), want)
+    }
+}
+
+test "only a graphql not found 400 is not found" {
+    let missing = r#"[{"type":"NOT_FOUND","message":"Could not resolve to a Repository with the name 'octo-org/api'."}]"#
+    assert graphql_failure("ann", std.json.decode<Vec<GraphQlError>>(missing)?).is_not_found()
+    let query = r#"[{"message":"Field 'x' doesn't exist on type 'PullRequest'","extensions":{"code":"undefinedField"}}]"#
+    let invalid = graphql_failure("ann", std.json.decode<Vec<GraphQlError>>(query)?)
+    assert code(invalid) == 400
+    assert !invalid.is_not_found()
+    assert not_found().is_not_found()
+}
+
+test "partial data is kept only when asked" {
+    let answer = r#"{"data":{"search":{}},"errors":[{"type":"FORBIDDEN","message":"SAML"}]}"#
+    assert graphql_data("ann", std.json.decode<GraphQlResponse>(answer)?, true)? == r#"{"search":{}}"#
+    let refused = try graphql_data("ann", std.json.decode<GraphQlResponse>(answer)?, false)
+    assert refused is .Err(error) && code(error) == 403
+    let empty = try graphql_data("ann", std.json.decode<GraphQlResponse>("{}")?, true)
+    assert empty is .Err(error) && code(error) == 502
+    let null = try graphql_data("ann", std.json.decode<GraphQlResponse>(r#"{"data": null}"#)?, true)
+    assert null is .Err(error) && code(error) == 502
+}
+
+test "a rejected token names its source and keeps 401" {
+    let env = rejected(client_github.Credential { value: core.Secret.new("t"), source: .Environment("GH_TOKEN") }, "ann")
+    assert code(env) == 401
+    assert "$env" == "GitHub rejected the token in GH_TOKEN."
+    let cli = rejected(client_github.Credential { value: core.Secret.new("t"), source: .GhCli("ann") }, "ann")
+    assert "$cli" == "GitHub token rejected for ann; run gh auth login."
+}
+
+test "a message names the login of the credential before the one asked for" {
+    let cli = client_github.Credential { value: core.Secret.new("t"), source: .GhCli("ann") }
+    assert cli.account(.Some("bob")) == "ann"
+    let env = client_github.Credential { value: core.Secret.new("t"), source: .Environment("GH_TOKEN") }
+    assert env.account(.Some("bob")) == "bob"
+    assert env.account(.None) == "the GitHub token"
+    assert "${env.authorization()}" == "***"
+    assert env.authorization().expose() == "Bearer t"
+}

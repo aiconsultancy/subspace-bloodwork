@@ -1,0 +1,138 @@
+/// How a failed GitHub answer becomes an error that a person can read.
+namespace client_github.internal
+
+/// Which of GitHub's interfaces answered.
+@derive(Copy, Eq)
+pub enum Api {
+    GraphQl
+    Rest
+}
+
+/// A failed answer, reduced to what the mapping reads.
+pub struct Failure {
+    pub status: u16
+    /// `x-ratelimit-remaining`.
+    pub remaining: Option<str> = .None
+    /// `x-ratelimit-reset`, in Unix seconds.
+    pub reset: Option<str> = .None
+    /// `Retry-After`, which GitHub sends with a secondary rate limit.
+    pub retry_after: Option<str> = .None
+    /// GitHub's JSON `message`, or empty.
+    pub message: str = ""
+}
+
+pub fn failed(status: u16, message: str) -> client_github.Error { .Status { status, message: message.clone() } }
+
+pub fn not_found() -> client_github.Error { failed(404, "Not found on GitHub.") }
+
+pub fn unexpected(what: str) -> client_github.Error { failed(502, "GitHub returned an unexpected $what.") }
+
+priv fn is_rate_limit(message: str) -> bool { message.lower().contains("rate limit") }
+
+/// Whether GitHub asks for a single sign-on session.
+priv fn is_sso(message: str) -> bool {
+    if message.contains("SAML") || message.lower().contains("single sign-on") { return true }
+    let bytes: [u8] = message
+    let start: u64 = 0
+    for i in 0..=bytes.len() {
+        if i < bytes.len() && std.text.is_ascii_alnum(bytes[i]) { continue }
+        if i - start == 3 && std.text.eq_ignore_ascii_case(message[start..i], "sso") { return true }
+        start = i + 1
+    }
+    false
+}
+
+/// The last second that Rust's `chrono` can show. A later reset time is not a time.
+priv const LAST_SECOND: i64 = 8_210_266_876_799
+
+/// `; it resets at HH:MM UTC`, or `; try again in a few minutes` without a usable time.
+pub fn reset_hint(reset: Option<str>) -> str {
+    let seconds = std.num.parse_i64((reset ?? "").trim()) ?? 0
+    if seconds <= 0 || seconds > LAST_SECOND { return "; try again in a few minutes" }
+    let minutes = (seconds % 86_400 / 60).to_u64()
+    let text = "; it resets at "
+    text.push_u64_pad_start(minutes / 60, 2, std.text.Char('0'))
+    text.push(":")
+    text.push_u64_pad_start(minutes % 60, 2, std.text.Char('0'))
+    text.push(" UTC")
+    text
+}
+
+/// The 401 that names where the rejected token came from.
+pub fn rejected(credential: client_github.Credential, account: str) -> client_github.Error {
+    failed(401, match credential.source {
+        .Environment(name) => "GitHub rejected the token in $name.",
+        .ConfigFile(key) => "GitHub rejected $key from the config file.",
+        .SignedIn(login) => "GitHub no longer accepts the sign-in for $login. Sign in with GitHub again in Settings › Account.",
+        .GhCli(_) => "GitHub token rejected for $account; run gh auth login.",
+    })
+}
+
+/// The error of a failed answer, except a 401.
+pub fn http_failure(account: str, api: Api, failure: Failure) -> client_github.Error {
+    let status = failure.status
+    let limited = failure.remaining == .Some("0") || failure.retry_after.is_some() || is_rate_limit(failure.message)
+    if (status == 403 || status == 429) && limited {
+        return failed(429, "GitHub rate limit reached for $account${reset_hint(failure.reset)}.")
+    }
+    if status == 403 && is_sso(failure.message) { return failed(403, failure.message) }
+    // Lost or missing access stays a 403, so that a caller can tell it from a passing failure.
+    if status == 403 { return client_github.Error.access_refused() }
+    match api {
+        .GraphQl if status == 502 || status == 504 =>
+            failed(504, "GitHub took too long to answer (its 10-second query limit); try again."),
+        .Rest if status == 404 => not_found(),
+        .Rest if status == 409 => failed(409, "GitHub reported a conflict."),
+        _ => failed(502, "GitHub request failed (HTTP $status)."),
+    }
+}
+
+/// One entry of a GraphQL `errors` list.
+@derive(std.Json)
+pub struct GraphQlError {
+    @std.Json(rename: "type")
+    pub kind: Option<str> = .None
+    pub message: Option<str> = .None
+    pub extensions: Option<Extensions> = .None
+}
+
+@derive(std.Json)
+pub struct Extensions {
+    pub code: Option<str> = .None
+}
+
+/// A GraphQL answer. `data` holds JSON text.
+@derive(std.Json)
+pub struct GraphQlResponse {
+    @std.Json(raw: true)
+    pub data: str = "null"
+    pub errors: Vec<GraphQlError> = []
+}
+
+/// GraphQL `errors` as one error.
+pub fn graphql_failure(account: str, errors: [GraphQlError]) -> client_github.Error {
+    for error in errors {
+        if is_sso(error.message.clone() ?? "") { return failed(403, error.message.clone() ?? "") }
+    }
+    if errors.any({ error => error.kind == .Some("RATE_LIMITED") || is_rate_limit(error.message.clone() ?? "") }) {
+        return failed(429, "GitHub rate limit reached for $account; try again in a few minutes.")
+    }
+    if errors.is_empty() { return failed(502, "GitHub returned an error.") }
+    let first = errors[0]
+    let text = first.message.clone() ?? "GitHub returned an error."
+    let has_code = first.extensions is .Some(extensions) && extensions.code.is_some()
+    match first.kind.clone() ?? "" {
+        "FORBIDDEN" => failed(403, text),
+        "NOT_FOUND" | "UNPROCESSABLE" | "INVALID" => failed(400, text),
+        _ => failed(if has_code { 400 } else { 502 }, text),
+    }
+}
+
+/// The `data` of a GraphQL answer, as JSON text. With `partial`, data that came with errors is
+/// kept, such as null nodes of organisations that ask for single sign-on.
+pub fn graphql_data(account: str, move response: GraphQlResponse, partial: bool) -> str fails { client_github.Error } {
+    let has_data = response.data != "null"
+    if !response.errors.is_empty() && !(partial && has_data) { fail graphql_failure(account, response.errors) }
+    if !has_data { fail failed(502, "GitHub returned no data.") }
+    response.data
+}

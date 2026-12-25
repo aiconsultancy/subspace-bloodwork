@@ -8,7 +8,8 @@ request by itself.
 Ported so far: `Secret`, `text`, `features`, `keyed_request`, `task_state`,
 `search`, `palette`, `file_id`, `private_file`,
 `path`, `keychain`, `vault`,
-`former_ids`, `state`, `config`.
+`former_ids`, `state`, `config`, `log`, `run_day_log`,
+`settings`.
 
 ## Differences from Rust
 
@@ -162,3 +163,40 @@ test the conversion of `keyring` errors.
 - The detail in `invalid JSON (...)` differs from Rust, and a notice repeats a number
   as the file has it.
 - `McpSettings` has no JSON codec.
+
+### run_day_log
+
+- `Writer` opens the lock, dated and live files for each append. Rust keeps them
+  open. Two assertions have no counterpart: the state of the open handles, and the
+  inode of the held lock file.
+- `Error` holds the refusals of the log. A failed file operation is a
+  `std.sys.IoError`.
+- On Windows `Writer.open` fails, because Blood cannot limit a file to its owner.
+
+### log
+
+- `log.Sink` is a layer of `std.Log`, and `log.Control` sets the level and reads the
+  recent records. They replace `Logger`, `init` and the process globals. Code logs
+  with `std.Log.log(level, target, message, fields)`.
+- `Setup.open` replaces `init`. After an `OpenError`, the caller can use
+  `Setup.memory`, which keeps records in memory only.
+- The redaction patterns are those of the Rust version. Targets and field names are
+  redacted too. If a pattern does not compile, all text is masked; Rust leaves that
+  pattern out.
+- As in Rust, each value is redacted on its own. A plain value under a field name such
+  as `password` is not masked.
+- Spans are not recorded.
+- The assertion about the capacity of a line buffer has no counterpart.
+
+### settings
+
+- `SettingsFile`, `ServiceSettings` and `SettingsError` are `settings.File`,
+  `settings.Values` and `settings.Error`. JSON objects are `std.json.Value`.
+- A save keeps the order of keys as Rust does with the `preserve_order` feature of
+  `serde_json`, which the app builds turn on: a new key goes last, and the last key
+  takes the place of a removed one.
+- A save writes numbers as the file has them. Rust rewrites some forms, and refuses a
+  file with a number such as `1e999`.
+- A file that is not UTF-8 gives `Error.Io` with a different detail text.
+- A save also syncs the directory.
+- On Windows every save fails, because Blood cannot set an access control list.

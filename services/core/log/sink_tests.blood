@@ -1,0 +1,134 @@
+namespace core.log
+
+priv fn record(seq: u64, message: str) -> Record needs { std.sys.Clock } {
+    Record { seq, at: std.sys.Clock.wall(), level: .Info, target: "test", message: message.clone() }
+}
+
+priv fn config(max_file_bytes: u64, max_files: u64) -> Config {
+    Config { directory: "/log", file_stem: "app", level: .Info, max_file_bytes, max_files }
+}
+
+priv fn writer(max_bytes: u64, max_dates: u64) -> core.run_day_log.Writer
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { core.run_day_log.Error, std.sys.IoError } {
+    core.run_day_log.Writer.open("/log/app.log", core.run_day_log.Limits { max_bytes, max_dates })?
+}
+
+test "a full file rolls over without numbered archives" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let out = writer(150, 2)?
+        for seq in 1..=12 {
+            write(mut out, record(seq, "a message that is long enough"))
+        }
+        assert std.sys.Fs.exists("/log/app.log")?
+        assert !std.sys.Fs.exists("/log/app.log.1")?
+        let live = std.sys.Fs.read_text("/log/app.log")?
+        assert live.len() <= 150
+        let lines = live.lines()
+        assert Record.from_json(lines[lines.len() - 1])?.seq == 12
+    }
+}
+
+test "an oversized record does not exceed the disk limit" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let out = writer(150, 5)?
+        write(mut out, record(1, std.text.repeat("x", 200)))
+        assert std.sys.Fs.stat("/log/app.log")?.len == 0
+        write(mut out, record(2, std.text.repeat("y", 100_000)))
+        assert std.sys.Fs.stat("/log/app.log")?.len == 0
+    }
+}
+
+test "path reports the installed writer and disk failures leave the ring working" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Env.Test } {
+        let setup = Setup.open(Config { directory: "/log", file_stem: "selected-product", level: .Info, max_file_bytes: 1 })?
+        provide { Sink(move setup) } {
+            assert Control.path() == .Some("/log/selected-product.log")
+            assert Control.directory() == .Some("/log")
+            std.Log.log(.Info, "disk-failure-fixture", "retained in memory")
+            assert Control.recent().any({ r => r.target == "disk-failure-fixture" })
+            assert std.sys.Fs.stat("/log/selected-product.log")?.len == 0
+        }
+        provide { Sink(Setup.memory()) } {
+            assert Control.path() == .None
+        }
+    }
+}
+
+test "the level round trips through the atomic" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        provide { Sink(Setup.memory()) } {
+            Control.set_level(.Trace)
+            assert Control.level() == .Trace
+            Control.set_level(.Info)
+            assert Control.level() == .Info
+        }
+    }
+}
+
+test "records below the level are neither kept nor written" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Env.Test } {
+        provide { Sink(Setup.open(config(10_000, 1))?) } {
+            std.Log.log(.Debug, "app", "hidden")
+            std.Log.emit(.Trace, "app", .None, "hidden too", [])
+            assert Control.recent().is_empty()
+            assert std.sys.Fs.read_text("/log/app.log")? == ""
+            std.Log.log(.Warn, "app", "shown", [.Uint("status", 429), .Bool("retry", true)])
+            let kept = Control.recent()
+            assert kept.len() == 1
+            assert kept[0].seq == 1
+            assert kept[0].fields == [("status", "429"), ("retry", "true")]
+            assert std.sys.Fs.read_text("/log/app.log")? == "${kept[0].to_json()}\n"
+            assert Control.recent_after(0).len() == 1
+            assert Control.recent_after(1).is_empty()
+        }
+    }
+}
+
+test "no credential reaches the file or the buffer through any part of a record" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Env.Test } {
+        provide { Sink(Setup.open(config(10_000, 1))?) } {
+            let token = "ghp_${""}abcdefghijklmnopqrstuvwxyz0123456789"
+            std.Log.log(.Error, token, "failed $token", [.Str(token, token)])
+            let file = std.sys.Fs.read_text("/log/app.log")?
+            assert !file.contains("ghp_")
+            let kept = Control.recent()
+            assert !kept[0].line().contains("ghp_")
+        }
+    }
+}
+
+test "the buffer drops the oldest records over its limit" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        provide { Sink(Setup.memory()) } {
+            for _ in 0..5_002 {
+                std.Log.log(.Info, "app", "x")
+            }
+            let kept = Control.recent()
+            assert kept.len() == BUFFER_RECORDS
+            assert kept[0].seq == 3
+        }
+    }
+}
+
+test "the environment level overrides the configured one" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Env.Test } {
+        std.sys.Env.TestControl.set(LEVEL_ENV, "Debug")
+        provide { Sink(Setup.open(config(10_000, 1))?) } {
+            assert Control.level() == .Debug
+        }
+    }
+}
+
+test "a file that cannot be opened reports its path" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/log/app.log")?
+        let message = try {
+            let _ = Setup.open(config(10_000, 1))?
+            ""
+        } catch {
+            e => "$e"
+        }
+        assert message == "Cannot open the log file /log/app.log: log path /log/app.log is not a regular file"
+    }
+}

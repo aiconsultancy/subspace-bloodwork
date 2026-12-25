@@ -1,0 +1,120 @@
+/// GitHub's GraphQL documents. A document never holds a value from outside: those are variables.
+namespace client_github.internal
+
+priv const ACTOR: str = "login ... on User { name }"
+
+priv const COMMON_FIELDS: str = """
+    id number title url state createdAt updatedAt
+      repository { nameWithOwner }
+      author { login ... on User { name } }
+      assignees(first: 10) { nodes { login name } }
+      labels(first: 10) { nodes { name color } }
+      comments { totalCount }
+    """
+
+priv fn search_query(pr_fields: str, issue_fields: str) -> str {
+    """
+    query Section($$query: String!) {
+      search(type: ISSUE, query: $$query, first: 50) {
+        issueCount
+        nodes { __typename ... on PullRequest { id $pr_fields } ... on Issue { id $issue_fields } }
+      }
+    }
+    """
+}
+
+/// The rows of a section. Review decisions and diff sizes come from [[pr_extra_queries]]: with all
+/// of it in one document, 50 pull requests can pass GitHub's 10-second limit.
+pub fn section_query() -> str {
+    let pr = "$COMMON_FIELDS isDraft headRefName baseRefName commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }"
+    search_query(pr, COMMON_FIELDS)
+}
+
+pub fn pr_extra_queries() -> [str; 2] { [search_query("reviewDecision", ""), search_query("additions deletions", "")] }
+
+pub fn detail_query() -> str {
+    let events = "commentEvents: comments(last: 50) { nodes { author { $ACTOR } createdAt bodyHTML url } }"
+    """
+    query Item($$owner: String!, $$name: String!, $$number: Int!) {
+      repository(owner: $$owner, name: $$name) {
+        viewerPermission mergeCommitAllowed squashMergeAllowed rebaseMergeAllowed
+        issueOrPullRequest(number: $$number) {
+          __typename
+          ... on PullRequest { $COMMON_FIELDS
+            isDraft additions deletions headRefName baseRefName reviewDecision
+            headRefOid mergeable mergeStateStatus isMergeQueueEnabled
+            bodyHTML viewerDidAuthor viewerCanReact locked changedFiles
+            latestReviews(first: 100) { nodes { author { $ACTOR } state } }
+            viewerLatestReview { state author { $ACTOR } }
+            latestOpinionatedReviews(first: 100) { nodes { author { $ACTOR } state } }
+            reviewRequests(first: 100) { nodes { requestedReviewer {
+              __typename ... on User { login name } ... on Bot { login } ... on Mannequin { login }
+              ... on Team { combinedSlug name } } } }
+            commits(last: 1) { nodes { commit { statusCheckRollup { state
+              contexts(first: 100) { nodes {
+                __typename
+                ... on CheckRun { name status conclusion detailsUrl }
+                ... on StatusContext { context state targetUrl } } } } } } }
+            $events
+            reviews(last: 50) { nodes { author { $ACTOR } createdAt submittedAt bodyHTML body state url } }
+          }
+          ... on Issue { $COMMON_FIELDS bodyHTML viewerDidAuthor viewerCanReact locked $events }
+        }
+      }
+    }
+    """
+}
+
+pub const ASSIGNABLE_QUERY: str = r#"query Assignable($owner: String!, $name: String!) {
+  repository(owner: $owner, name: $name) { assignableUsers(first: 100) { nodes { login name } } }
+}"#
+
+pub const SUBJECT_QUERY: str = r#"query Subject($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    issueOrPullRequest(number: $number) { __typename ... on PullRequest { id } ... on Issue { id } }
+  }
+}"#
+
+pub const REVIEW_MUTATION: str = r#"mutation Review($id: ID!, $event: PullRequestReviewEvent!, $body: String) {
+  addPullRequestReview(input: { pullRequestId: $id, event: $event, body: $body }) { pullRequestReview { id } }
+}"#
+
+pub const COMMENT_MUTATION: str = r#"mutation Comment($id: ID!, $body: String!) {
+  addComment(input: { subjectId: $id, body: $body }) { clientMutationId }
+}"#
+
+pub const VIEWER_QUERY: str = "query Viewer { viewer { login } }"
+
+/// Finds the ID of an item and of `count` users. The logins are the variables `l0`, `l1` and so on,
+/// and the users are the fields `u0`, `u1` and so on.
+pub fn assignee_lookup_query(count: u64) -> str {
+    let params: Vec<str> = [", $$l$i: String!" for i in 0..count]
+    let users: Vec<str> = ["u$i: user(login: $$l$i) { id login }" for i in 0..count]
+    """
+    query Assignees($$owner: String!, $$name: String!, $$number: Int!${std.text.join(params, "")}) {
+      repository(owner: $$owner, name: $$name) {
+        issueOrPullRequest(number: $$number) { __typename ... on PullRequest { id } ... on Issue { id } }
+      }
+      ${std.text.join(users, "\n  ")}
+    }
+    """
+}
+
+/// Which lists of assignees a change has.
+@derive(Copy, Eq)
+pub enum AssigneeChange {
+    Add
+    Remove
+    Both
+}
+
+/// Changes assignees with one document that has only the mutations it needs.
+pub fn assignee_mutation(change: AssigneeChange) -> str {
+    let add = "addAssigneesToAssignable(input: { assignableId: $$id, assigneeIds: $$add }) { clientMutationId }"
+    let remove = "removeAssigneesFromAssignable(input: { assignableId: $$id, assigneeIds: $$remove }) { clientMutationId }"
+    match change {
+        .Add => "mutation Assign($$id: ID!, $$add: [ID!]!) { $add }",
+        .Remove => "mutation Assign($$id: ID!, $$remove: [ID!]!) { $remove }",
+        .Both => "mutation Assign($$id: ID!, $$add: [ID!]!, $$remove: [ID!]!) { $add $remove }",
+    }
+}

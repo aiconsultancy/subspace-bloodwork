@@ -10,7 +10,7 @@ pub const MODE: u32 = 0o600
 /// Creates or opens `path` for writing with [[MODE]] and no content yet, so that
 /// permissions are set before any secret is written. A symbolic link is refused.
 pub fn create(path: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
-    let fd = std.sys.Fs.open(path, .ReadWriteCreateNoFollow)?
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNoFollow, MODE)?
     errdefer std.sys.Fs.close_quiet(move fd)
     restrict(fd)?
     fd

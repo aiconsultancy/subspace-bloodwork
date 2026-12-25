@@ -226,3 +226,198 @@ test "display names rename axes and series" {
         r#"{"kind":"bar","orientation":"vertical","stacked":true,"title":"","subtitle":"","labels":["2026-09-01","2026-09-02","2026-09-03"],"categoryAxisTitle":"Day","valueAxisTitle":"USD","series":[{"label":"Website","values":[12.5,9,null],"color":3580651},{"label":"api","values":[40,null,33],"color":16737156},{"label":"data","values":[null,7.25,null],"color":16764246}],"xScale":"number","legend":true,"format":"plain"}"#,
     )?
 }
+
+test "a histogram counts numbers into ten bins" {
+    compiles_to(
+        r#"{"data":{"values":[{"v":1,"team":"a"},{"v":2.25,"team":"b"},{"v":2.25,"team":"a"},{"v":9.55,"team":"b"},{"v":null,"team":"a"},{"v":4,"team":"b"},{"v":-1.45,"team":"a"}]},"semantic_types":{"v":"Quantity","team":"Category"},"chart_spec":{"chartType":"Histogram","encodings":{"x":{"field":"v"}}}}"#,
+        r#"{"kind":"bar","orientation":"vertical","stacked":false,"title":"","subtitle":"","labels":["-1.4–-0.3","-0.3–0.8","0.8–1.9","1.9–3.0","3.0–4.0","4.0–5.2","5.2–6.3","6.3–7.4","7.4–8.5","8.5–9.6"],"categoryAxisTitle":"v","valueAxisTitle":"Count","series":[{"label":"Count","values":[1,1,1,2,1,0,0,0,0,1],"color":3580651}],"xScale":"number","legend":false,"format":"plain"}"#,
+    )?
+}
+
+test "a histogram stacks one count per colour" {
+    compiles_to(
+        r#"{"data":{"values":[{"v":1,"team":"a"},{"v":2.25,"team":"b"},{"v":2.25,"team":"a"},{"v":9.55,"team":"b"},{"v":null,"team":"a"},{"v":4,"team":"b"},{"v":-1.45,"team":"a"}]},"semantic_types":{"v":"Quantity","team":"Category"},"chart_spec":{"chartType":"Histogram","encodings":{"x":{"field":"v"},"color":{"field":"team"}}}}"#,
+        r#"{"kind":"bar","orientation":"vertical","stacked":true,"title":"","subtitle":"","labels":["-1.4–-0.3","-0.3–0.8","0.8–1.9","1.9–3.0","3.0–4.0","4.0–5.2","5.2–6.3","6.3–7.4","7.4–8.5","8.5–9.6"],"categoryAxisTitle":"v","valueAxisTitle":"Count","series":[{"label":"a","values":[1,1,1,1,0,0,0,0,0,0],"color":3580651},{"label":"b","values":[0,0,0,1,1,0,0,0,0,1],"color":16737156}],"xScale":"number","legend":true,"format":"plain"}"#,
+    )?
+}
+
+test "a lollipop chart draws its sticks as a black series" {
+    compiles_to(
+        r#"{"data":{"values":[{"month":"2026-02","units":30,"price":2.5,"team":"web"},{"month":"2026-01","units":10,"price":4,"team":"api"},{"month":"2026-03","units":20,"price":3,"team":"web"},{"month":"2026-01","units":5,"price":1,"team":"web"},{"month":"2026-02","units":8,"price":6,"team":"api"}]},"semantic_types":{"month":"YearMonth","units":"Quantity","price":"Price","team":"Category"},"chart_spec":{"chartType":"Lollipop Chart","encodings":{"x":{"field":"team"},"y":{"field":"units"}}}}"#,
+        r#"{"kind":"bar","orientation":"vertical","stacked":false,"title":"","subtitle":"","labels":["web","api"],"categoryAxisTitle":"team","valueAxisTitle":"units","series":[{"label":"__stem__","values":[55,18],"color":0},{"label":"units","values":[55,18],"color":3580651}],"xScale":"number","legend":false,"format":"plain"}"#,
+    )?
+}
+
+test "a horizontal lollipop chart has a dot series per colour" {
+    compiles_to(
+        r#"{"data":{"values":[{"month":"2026-02","units":30,"price":2.5,"team":"web"},{"month":"2026-01","units":10,"price":4,"team":"api"},{"month":"2026-03","units":20,"price":3,"team":"web"},{"month":"2026-01","units":5,"price":1,"team":"web"},{"month":"2026-02","units":8,"price":6,"team":"api"}]},"semantic_types":{"month":"YearMonth","units":"Quantity","price":"Price","team":"Category"},"chart_spec":{"chartType":"Lollipop Chart","encodings":{"x":{"field":"units"},"y":{"field":"team"},"color":{"field":"month"}}}}"#,
+        r#"{"kind":"bar","orientation":"horizontal","stacked":false,"title":"","subtitle":"","labels":["web","api"],"categoryAxisTitle":"team","valueAxisTitle":"units","series":[{"label":"__stem__","values":[55,18],"color":0},{"label":"2026-02","values":[30,8],"color":4456788},{"label":"2026-01","values":[5,10],"color":4600446},{"label":"2026-03","values":[20,null],"color":3562637}],"xScale":"number","legend":true,"format":"plain"}"#,
+    )?
+}
+
+test "a bump chart orders each series by its dates" {
+    compiles_to(
+        r#"{"data":{"values":[{"month":"2026-02","units":30,"price":2.5,"team":"web"},{"month":"2026-01","units":10,"price":4,"team":"api"},{"month":"2026-03","units":20,"price":3,"team":"web"},{"month":"2026-01","units":5,"price":1,"team":"web"},{"month":"2026-02","units":8,"price":6,"team":"api"}]},"semantic_types":{"month":"YearMonth","units":"Quantity","price":"Price","team":"Category"},"chart_spec":{"chartType":"Bump Chart","encodings":{"x":{"field":"month"},"y":{"field":"units"},"color":{"field":"team"}}}}"#,
+        r#"{"kind":"line","orientation":"vertical","stacked":false,"title":"","subtitle":"","categoryAxisTitle":"month","valueAxisTitle":"units","series":[{"label":"web","points":[{"x":1767225600000,"y":5},{"x":1769904000000,"y":30},{"x":1772323200000,"y":20}],"color":3580651},{"label":"api","points":[{"x":1767225600000,"y":10},{"x":1769904000000,"y":8}],"color":16737156}],"xScale":"timestamp","legend":true,"format":"plain"}"#,
+    )?
+}
+
+test "a slope chart puts its periods in date order" {
+    compiles_to(
+        r#"{"data":{"values":[{"month":"2026-02","units":30,"price":2.5,"team":"web"},{"month":"2026-01","units":10,"price":4,"team":"api"},{"month":"2026-03","units":20,"price":3,"team":"web"},{"month":"2026-01","units":5,"price":1,"team":"web"},{"month":"2026-02","units":8,"price":6,"team":"api"}]},"semantic_types":{"month":"YearMonth","units":"Quantity","price":"Price","team":"Category"},"chart_spec":{"chartType":"Slope Chart","encodings":{"x":{"field":"month"},"y":{"field":"units"},"color":{"field":"team"}}}}"#,
+        r#"{"kind":"line","orientation":"vertical","stacked":false,"title":"","subtitle":"","labels":["2026-01","2026-02","2026-03"],"categoryAxisTitle":"month","valueAxisTitle":"units","series":[{"label":"web","values":[5,30,20],"color":3580651},{"label":"api","values":[10,8,null],"color":16737156}],"xScale":"number","legend":true,"format":"plain"}"#,
+    )?
+}
+
+test "a slope chart without a colour sums each period" {
+    compiles_to(
+        r#"{"data":{"values":[{"month":"2026-02","units":30,"price":2.5,"team":"web"},{"month":"2026-01","units":10,"price":4,"team":"api"},{"month":"2026-03","units":20,"price":3,"team":"web"},{"month":"2026-01","units":5,"price":1,"team":"web"},{"month":"2026-02","units":8,"price":6,"team":"api"}]},"semantic_types":{"month":"YearMonth","units":"Quantity","price":"Price","team":"Category"},"chart_spec":{"chartType":"Slope Chart","encodings":{"x":{"field":"units"},"y":{"field":"price"}}}}"#,
+        r#"{"kind":"line","orientation":"vertical","stacked":false,"title":"","subtitle":"","labels":["5","8","10","20","30"],"categoryAxisTitle":"units","valueAxisTitle":"price","series":[{"label":"price","values":[1,6,4,3,2.5],"color":3580651}],"xScale":"number","legend":false,"format":"plain"}"#,
+    )?
+}
+
+test "a combo chart draws a line for the first other numbers" {
+    compiles_to(
+        r#"{"data":{"values":[{"month":"2026-02","units":30,"price":2.5,"team":"web"},{"month":"2026-01","units":10,"price":4,"team":"api"},{"month":"2026-03","units":20,"price":3,"team":"web"},{"month":"2026-01","units":5,"price":1,"team":"web"},{"month":"2026-02","units":8,"price":6,"team":"api"}]},"semantic_types":{"month":"YearMonth","units":"Quantity","price":"Price","team":"Category"},"chart_spec":{"chartType":"Combo Chart","encodings":{"x":{"field":"team"},"y":{"field":"units"}}}}"#,
+        r#"{"kind":"bar","orientation":"vertical","stacked":false,"title":"","subtitle":"","labels":["web","api"],"categoryAxisTitle":"team","valueAxisTitle":"units","series":[{"label":"units","values":[55,18],"color":3580651},{"label":"price","values":[6.5,10],"color":16737156}],"xScale":"number","legend":true,"format":"plain"}"#,
+    )?
+}
+
+test "a combo chart lists numbered columns first, as JavaScript does" {
+    compiles_to(
+        r#"{"data":{"values":[{"7":3,"k":"a","y":1,"other":2},{"7":6,"k":"b","y":4,"other":5}]},"semantic_types":{},"chart_spec":{"chartType":"Combo Chart","encodings":{"x":{"field":"k"},"y":{"field":"y"}}}}"#,
+        r#"{"kind":"bar","orientation":"vertical","stacked":false,"title":"","subtitle":"","labels":["a","b"],"categoryAxisTitle":"k","valueAxisTitle":"y","series":[{"label":"y","values":[1,4],"color":3580651},{"label":"7","values":[3,6],"color":16737156}],"xScale":"number","legend":true,"format":"plain"}"#,
+    )?
+}
+
+test "a connected scatter plot keeps the order of the rows" {
+    compiles_to(
+        r#"{"data":{"values":[{"month":"2026-02","units":30,"price":2.5,"team":"web"},{"month":"2026-01","units":10,"price":4,"team":"api"},{"month":"2026-03","units":20,"price":3,"team":"web"},{"month":"2026-01","units":5,"price":1,"team":"web"},{"month":"2026-02","units":8,"price":6,"team":"api"}]},"semantic_types":{"month":"YearMonth","units":"Quantity","price":"Price","team":"Category"},"chart_spec":{"chartType":"Connected Scatter Plot","encodings":{"x":{"field":"units"},"y":{"field":"price"}}}}"#,
+        r#"{"kind":"scatter","orientation":"vertical","stacked":false,"title":"","subtitle":"","categoryAxisTitle":"units","valueAxisTitle":"price","series":[{"label":"price","points":[{"x":30,"y":2.5},{"x":10,"y":4},{"x":20,"y":3},{"x":5,"y":1},{"x":8,"y":6}],"color":3580651}],"xScale":"number","legend":false,"format":"plain"}"#,
+    )?
+}
+
+test "a connected scatter plot draws a path per colour" {
+    compiles_to(
+        r#"{"data":{"values":[{"month":"2026-02","units":30,"price":2.5,"team":"web"},{"month":"2026-01","units":10,"price":4,"team":"api"},{"month":"2026-03","units":20,"price":3,"team":"web"},{"month":"2026-01","units":5,"price":1,"team":"web"},{"month":"2026-02","units":8,"price":6,"team":"api"}]},"semantic_types":{"month":"YearMonth","units":"Quantity","price":"Price","team":"Category"},"chart_spec":{"chartType":"Connected Scatter Plot","encodings":{"x":{"field":"units"},"y":{"field":"price"},"color":{"field":"team"}}}}"#,
+        r#"{"kind":"scatter","orientation":"vertical","stacked":false,"title":"","subtitle":"","categoryAxisTitle":"units","valueAxisTitle":"price","series":[{"label":"web","points":[{"x":30,"y":2.5},{"x":20,"y":3},{"x":5,"y":1}],"color":3580651},{"label":"api","points":[{"x":10,"y":4},{"x":8,"y":6}],"color":16737156}],"xScale":"number","legend":true,"format":"plain"}"#,
+    )?
+}
+
+test "an ecdf plot gives the share at each value" {
+    compiles_to(
+        r#"{"data":{"values":[{"v":1,"team":"a"},{"v":2.25,"team":"b"},{"v":2.25,"team":"a"},{"v":9.55,"team":"b"},{"v":null,"team":"a"},{"v":4,"team":"b"},{"v":-1.45,"team":"a"}]},"semantic_types":{"v":"Quantity","team":"Category"},"chart_spec":{"chartType":"ECDF Plot","encodings":{"x":{"field":"v"}}}}"#,
+        r#"{"kind":"line","orientation":"vertical","stacked":false,"title":"","subtitle":"","categoryAxisTitle":"v","valueAxisTitle":"Cumulative proportion","series":[{"label":"v","points":[{"x":-1.45,"y":0.14285714285714285},{"x":0,"y":0.2857142857142857},{"x":1,"y":0.42857142857142855},{"x":2.25,"y":0.7142857142857143},{"x":4,"y":0.8571428571428571},{"x":9.55,"y":1}],"color":3580651}],"xScale":"number","legend":false,"format":"plain"}"#,
+    )?
+}
+
+test "an ecdf plot draws a step line per colour" {
+    compiles_to(
+        r#"{"data":{"values":[{"v":1,"team":"a"},{"v":2.25,"team":"b"},{"v":2.25,"team":"a"},{"v":9.55,"team":"b"},{"v":null,"team":"a"},{"v":4,"team":"b"},{"v":-1.45,"team":"a"}]},"semantic_types":{"v":"Quantity","team":"Category"},"chart_spec":{"chartType":"ECDF Plot","encodings":{"x":{"field":"v"},"color":{"field":"team"}}}}"#,
+        r#"{"kind":"line","orientation":"vertical","stacked":false,"title":"","subtitle":"","categoryAxisTitle":"v","valueAxisTitle":"Cumulative proportion","series":[{"label":"a","points":[{"x":-1.45,"y":0.25},{"x":0,"y":0.5},{"x":1,"y":0.75},{"x":2.25,"y":1}],"color":3580651},{"label":"b","points":[{"x":2.25,"y":0.3333333333333333},{"x":4,"y":0.6666666666666666},{"x":9.55,"y":1}],"color":16737156}],"xScale":"number","legend":true,"format":"plain"}"#,
+    )?
+}
+
+test "a strip plot scatters each category with the seeded jitter" {
+    compiles_to(
+        r#"{"data":{"values":[{"month":"2026-02","units":30,"price":2.5,"team":"web"},{"month":"2026-01","units":10,"price":4,"team":"api"},{"month":"2026-03","units":20,"price":3,"team":"web"},{"month":"2026-01","units":5,"price":1,"team":"web"},{"month":"2026-02","units":8,"price":6,"team":"api"}]},"semantic_types":{"month":"YearMonth","units":"Quantity","price":"Price","team":"Category"},"chart_spec":{"chartType":"Strip Plot","encodings":{"x":{"field":"team"},"y":{"field":"units"},"color":{"field":"team"}}}}"#,
+        r#"{"kind":"scatter","orientation":"vertical","stacked":false,"title":"","subtitle":"","categoryAxisTitle":"team","valueAxisTitle":"units","series":[{"label":"web","points":[{"x":0.04938455398631494,"y":30},{"x":0.01189119830349985,"y":20},{"x":0.24896385695271375,"y":5}],"color":3580651},{"label":"api","points":[{"x":1.1192293407485026,"y":10},{"x":1.1518487217146198,"y":8}],"color":16737156}],"xScale":"number","legend":true,"format":"plain"}"#,
+    )?
+}
+
+test "a strip plot shades its points by a number" {
+    compiles_to(
+        r#"{"data":{"values":[{"team":"team 0","v":0,"shade":0},{"team":"team 1","v":1,"shade":3},{"team":"team 2","v":2,"shade":6},{"team":"team 0","v":3,"shade":9},{"team":"team 1","v":4,"shade":12},{"team":"team 2","v":5,"shade":15},{"team":"team 0","v":6,"shade":18},{"team":"team 1","v":0,"shade":21},{"team":"team 2","v":1,"shade":24},{"team":"team 0","v":2,"shade":27},{"team":"team 1","v":3,"shade":30},{"team":"team 2","v":4,"shade":33},{"team":"team 0","v":5,"shade":36},{"team":"team 1","v":6,"shade":39},{"team":"team 2","v":0,"shade":42},{"team":"team 0","v":1,"shade":45},{"team":"team 1","v":2,"shade":48},{"team":"team 2","v":3,"shade":51},{"team":"team 0","v":4,"shade":54},{"team":"team 1","v":5,"shade":57},{"team":"team 2","v":6,"shade":60},{"team":"team 0","v":0,"shade":63},{"team":"team 1","v":1,"shade":66},{"team":"team 2","v":2,"shade":69},{"team":"team 0","v":3,"shade":72},{"team":"team 1","v":4,"shade":75},{"team":"team 2","v":5,"shade":78},{"team":"team 0","v":6,"shade":81},{"team":"team 1","v":0,"shade":84},{"team":"team 2","v":1,"shade":87},{"team":"team 0","v":2,"shade":90},{"team":"team 1","v":3,"shade":93},{"team":"team 2","v":4,"shade":96},{"team":"team 0","v":5,"shade":99},{"team":"team 1","v":6,"shade":102},{"team":"team 2","v":0,"shade":105},{"team":"team 0","v":1,"shade":108},{"team":"team 1","v":2,"shade":111},{"team":"team 2","v":3,"shade":114},{"team":"team 0","v":4,"shade":117}]},"semantic_types":{"team":"Category","v":"Quantity","shade":"Quantity"},"chart_spec":{"chartType":"Strip Plot","encodings":{"x":{"field":"v"},"y":{"field":"team"},"color":{"field":"shade"}},"chartProperties":{"opacity":0.4}}}"#,
+        r#"{"kind":"scatter","orientation":"vertical","stacked":false,"title":"","subtitle":"","categoryAxisTitle":"v","valueAxisTitle":"team","series":[{"label":"Series 1","points":[{"x":0,"y":0.04938455398631494},{"x":1,"y":1.0118911983035},{"x":2,"y":2.248963856952714},{"x":3,"y":0.1192293407485026},{"x":4,"y":1.1518487217146198},{"x":5,"y":2.11366007347296},{"x":6,"y":0.012669682648344782},{"x":0,"y":0.7910940409130854},{"x":1,"y":1.7294370114940392},{"x":2,"y":-0.16421080821389836},{"x":3,"y":0.8724181712476622},{"x":4,"y":2.2982197287484163},{"x":5,"y":0.1262419225770244},{"x":6,"y":1.102829027363485},{"x":0,"y":1.917132043939611},{"x":1,"y":-0.1462024211167369},{"x":2,"y":0.7627432346636165},{"x":3,"y":2.2396752061972744},{"x":4,"y":0.2098944427957267},{"x":5,"y":1.2038516762218678},{"x":6,"y":1.9707272292444145},{"x":0,"y":-0.1312925576378091},{"x":1,"y":1.204947161909634},{"x":2,"y":1.7272933721669452},{"x":3,"y":0.15966119191593547},{"x":4,"y":1.2779054644414716},{"x":5,"y":2.1830076219900545},{"x":6,"y":-0.23097438809041604},{"x":0,"y":0.9022131145942086},{"x":1,"y":2.089734482946682},{"x":2,"y":-0.2664110898815147},{"x":3,"y":0.8614265859878746},{"x":4,"y":2.002975034854829},{"x":5,"y":0.1610253813029385},{"x":6,"y":0.8628295422358576},{"x":0,"y":2.0099713803781065},{"x":1,"y":-0.29834561347884386},{"x":2,"y":1.046371619098993},{"x":3,"y":2.0330871583582306},{"x":4,"y":0.09087867755018113}],"color":4456788}],"xScale":"number","legend":false,"format":"plain"}"#,
+    )?
+}
+
+test "a strip plot whose opacity holds a comma loses its colour" {
+    compiles_to(
+        r#"{"data":{"values":[{"team":"team 0","v":0,"shade":0},{"team":"team 1","v":1,"shade":3},{"team":"team 2","v":2,"shade":6},{"team":"team 0","v":3,"shade":9},{"team":"team 1","v":4,"shade":12},{"team":"team 2","v":5,"shade":15},{"team":"team 0","v":6,"shade":18},{"team":"team 1","v":0,"shade":21},{"team":"team 2","v":1,"shade":24},{"team":"team 0","v":2,"shade":27},{"team":"team 1","v":3,"shade":30},{"team":"team 2","v":4,"shade":33},{"team":"team 0","v":5,"shade":36},{"team":"team 1","v":6,"shade":39},{"team":"team 2","v":0,"shade":42},{"team":"team 0","v":1,"shade":45},{"team":"team 1","v":2,"shade":48},{"team":"team 2","v":3,"shade":51},{"team":"team 0","v":4,"shade":54},{"team":"team 1","v":5,"shade":57},{"team":"team 2","v":6,"shade":60},{"team":"team 0","v":0,"shade":63},{"team":"team 1","v":1,"shade":66},{"team":"team 2","v":2,"shade":69},{"team":"team 0","v":3,"shade":72},{"team":"team 1","v":4,"shade":75},{"team":"team 2","v":5,"shade":78},{"team":"team 0","v":6,"shade":81},{"team":"team 1","v":0,"shade":84},{"team":"team 2","v":1,"shade":87},{"team":"team 0","v":2,"shade":90},{"team":"team 1","v":3,"shade":93},{"team":"team 2","v":4,"shade":96},{"team":"team 0","v":5,"shade":99},{"team":"team 1","v":6,"shade":102},{"team":"team 2","v":0,"shade":105},{"team":"team 0","v":1,"shade":108},{"team":"team 1","v":2,"shade":111},{"team":"team 2","v":3,"shade":114},{"team":"team 0","v":4,"shade":117}]},"semantic_types":{"team":"Category","v":"Quantity","shade":"Quantity"},"chart_spec":{"chartType":"Strip Plot","encodings":{"x":{"field":"team"},"y":{"field":"v"},"color":{"field":"shade"}},"chartProperties":{"opacity":"0,5"}}}"#,
+        r#"{"kind":"scatter","orientation":"vertical","stacked":false,"title":"","subtitle":"","categoryAxisTitle":"team","valueAxisTitle":"v","series":[{"label":"Series 1","points":[{"x":0.04938455398631494,"y":0},{"x":1.0118911983035,"y":1},{"x":2.248963856952714,"y":2},{"x":0.1192293407485026,"y":3},{"x":1.1518487217146198,"y":4},{"x":2.11366007347296,"y":5},{"x":0.012669682648344782,"y":6},{"x":0.7910940409130854,"y":0},{"x":1.7294370114940392,"y":1},{"x":-0.16421080821389836,"y":2},{"x":0.8724181712476622,"y":3},{"x":2.2982197287484163,"y":4},{"x":0.1262419225770244,"y":5},{"x":1.102829027363485,"y":6},{"x":1.917132043939611,"y":0},{"x":-0.1462024211167369,"y":1},{"x":0.7627432346636165,"y":2},{"x":2.2396752061972744,"y":3},{"x":0.2098944427957267,"y":4},{"x":1.2038516762218678,"y":5},{"x":1.9707272292444145,"y":6},{"x":-0.1312925576378091,"y":0},{"x":1.204947161909634,"y":1},{"x":1.7272933721669452,"y":2},{"x":0.15966119191593547,"y":3},{"x":1.2779054644414716,"y":4},{"x":2.1830076219900545,"y":5},{"x":-0.23097438809041604,"y":6},{"x":0.9022131145942086,"y":0},{"x":2.089734482946682,"y":1},{"x":-0.2664110898815147,"y":2},{"x":0.8614265859878746,"y":3},{"x":2.002975034854829,"y":4},{"x":0.1610253813029385,"y":5},{"x":0.8628295422358576,"y":6},{"x":2.0099713803781065,"y":0},{"x":-0.29834561347884386,"y":1},{"x":1.046371619098993,"y":2},{"x":2.0330871583582306,"y":3},{"x":0.09087867755018113,"y":4}]}],"xScale":"number","legend":false,"format":"plain"}"#,
+    )?
+}
+
+test "a waterfall chart has a gap for each step" {
+    compiles_to(
+        r#"{"data":{"values":[{"month":"2026-02","units":30,"price":2.5,"team":"web"},{"month":"2026-01","units":10,"price":4,"team":"api"},{"month":"2026-03","units":20,"price":3,"team":"web"},{"month":"2026-01","units":5,"price":1,"team":"web"},{"month":"2026-02","units":8,"price":6,"team":"api"}]},"semantic_types":{"month":"YearMonth","units":"Quantity","price":"Price","team":"Category"},"chart_spec":{"chartType":"Waterfall Chart","encodings":{"x":{"field":"month"},"y":{"field":"units"}}}}"#,
+        r#"{"kind":"bar","orientation":"vertical","stacked":false,"title":"","subtitle":"","labels":["2026-02","2026-01","2026-03"],"categoryAxisTitle":"month","valueAxisTitle":"units","series":[{"label":"units","values":[null,null,null],"color":5533894}],"xScale":"number","legend":true,"format":"plain"}"#,
+    )?
+}
+
+test "a waterfall chart with a colour column takes the colour of its first step" {
+    compiles_to(
+        r#"{"data":{"values":[{"step":"a","v":-5,"kind":"x"},{"step":"b","v":4,"kind":null}]},"semantic_types":{"step":"Category","v":"Amount"},"chart_spec":{"chartType":"Waterfall Chart","encodings":{"x":{"field":"step"},"y":{"field":"v"},"color":{"field":"kind"}}}}"#,
+        r#"{"kind":"bar","orientation":"vertical","stacked":false,"title":"","subtitle":"","labels":["a","b"],"categoryAxisTitle":"step","valueAxisTitle":"v","series":[{"label":"v","values":[null,null],"color":15623782}],"xScale":"number","legend":true,"format":"plain"}"#,
+    )?
+}
+
+priv fn refuses(input: str, message: str) fails { std.json.Bad } {
+    let value = std.json.Value.parse(input)?
+    let text = try { let _ = compile(value)?; "" } catch { error => "$error" }
+    assert text.contains(message)
+}
+
+test "a range area chart needs the y2 that the app does not send" {
+    refuses(
+        r#"{"data":{"values":[{"month":"2026-02","units":30,"price":2.5,"team":"web"},{"month":"2026-01","units":10,"price":4,"team":"api"},{"month":"2026-03","units":20,"price":3,"team":"web"},{"month":"2026-01","units":5,"price":1,"team":"web"},{"month":"2026-02","units":8,"price":6,"team":"api"}]},"semantic_types":{"month":"YearMonth","units":"Quantity","price":"Price","team":"Category"},"chart_spec":{"chartType":"Range Area Chart","encodings":{"x":{"field":"month"},"y":{"field":"units"}}}}"#,
+        "the chart input has no chart_spec.encodings.y2",
+    )?
+}
+
+test "a range area chart with a colour needs y2 as well" {
+    refuses(
+        r#"{"data":{"values":[{"month":"2026-02","units":30,"price":2.5,"team":"web"},{"month":"2026-01","units":10,"price":4,"team":"api"},{"month":"2026-03","units":20,"price":3,"team":"web"},{"month":"2026-01","units":5,"price":1,"team":"web"},{"month":"2026-02","units":8,"price":6,"team":"api"}]},"semantic_types":{"month":"YearMonth","units":"Quantity","price":"Price","team":"Category"},"chart_spec":{"chartType":"Range Area Chart","encodings":{"x":{"field":"month"},"y":{"field":"price"},"color":{"field":"team"}}}}"#,
+        "the chart input has no chart_spec.encodings.y2",
+    )?
+}
+
+test "a gantt chart needs the x2 that the app does not send" {
+    refuses(
+        r#"{"data":{"values":[{"month":"2026-02","units":30,"price":2.5,"team":"web"},{"month":"2026-01","units":10,"price":4,"team":"api"},{"month":"2026-03","units":20,"price":3,"team":"web"},{"month":"2026-01","units":5,"price":1,"team":"web"},{"month":"2026-02","units":8,"price":6,"team":"api"}]},"semantic_types":{"month":"YearMonth","units":"Quantity","price":"Price","team":"Category"},"chart_spec":{"chartType":"Gantt Chart","encodings":{"x":{"field":"month"},"y":{"field":"team"}}}}"#,
+        "the chart input has no chart_spec.encodings.x2",
+    )?
+}
+
+test "a gantt chart with a colour needs x2 as well" {
+    refuses(
+        r#"{"data":{"values":[{"month":"2026-02","units":30,"price":2.5,"team":"web"},{"month":"2026-01","units":10,"price":4,"team":"api"},{"month":"2026-03","units":20,"price":3,"team":"web"},{"month":"2026-01","units":5,"price":1,"team":"web"},{"month":"2026-02","units":8,"price":6,"team":"api"}]},"semantic_types":{"month":"YearMonth","units":"Quantity","price":"Price","team":"Category"},"chart_spec":{"chartType":"Gantt Chart","encodings":{"x":{"field":"month"},"y":{"field":"team"},"color":{"field":"team"}}}}"#,
+        "the chart input has no chart_spec.encodings.x2",
+    )?
+}
+
+test "a bubble chart is refused" {
+    refuses(
+        r#"{"data":{"values":[{"month":"2026-02","units":30,"price":2.5,"team":"web"},{"month":"2026-01","units":10,"price":4,"team":"api"},{"month":"2026-03","units":20,"price":3,"team":"web"},{"month":"2026-01","units":5,"price":1,"team":"web"},{"month":"2026-02","units":8,"price":6,"team":"api"}]},"semantic_types":{"month":"YearMonth","units":"Quantity","price":"Price","team":"Category"},"chart_spec":{"chartType":"Bubble Chart","encodings":{"x":{"field":"units"},"y":{"field":"price"},"size":{"field":"units"}}}}"#,
+        "not supported: the chart type Bubble Chart",
+    )?
+}
+
+test "a radar chart is refused" {
+    refuses(
+        r#"{"data":{"values":[{"month":"2026-02","units":30,"price":2.5,"team":"web"},{"month":"2026-01","units":10,"price":4,"team":"api"},{"month":"2026-03","units":20,"price":3,"team":"web"},{"month":"2026-01","units":5,"price":1,"team":"web"},{"month":"2026-02","units":8,"price":6,"team":"api"}]},"semantic_types":{"month":"YearMonth","units":"Quantity","price":"Price","team":"Category"},"chart_spec":{"chartType":"Radar Chart","encodings":{"x":{"field":"team"},"y":{"field":"units"}}}}"#,
+        "not supported: the chart type Radar Chart",
+    )?
+}
+
+test "a rose chart is refused" {
+    refuses(
+        r#"{"data":{"values":[{"month":"2026-02","units":30,"price":2.5,"team":"web"},{"month":"2026-01","units":10,"price":4,"team":"api"},{"month":"2026-03","units":20,"price":3,"team":"web"},{"month":"2026-01","units":5,"price":1,"team":"web"},{"month":"2026-02","units":8,"price":6,"team":"api"}]},"semantic_types":{"month":"YearMonth","units":"Quantity","price":"Price","team":"Category"},"chart_spec":{"chartType":"Rose Chart","encodings":{"x":{"field":"team"},"y":{"field":"units"}}}}"#,
+        "not supported: the chart type Rose Chart",
+    )?
+}
+
+test "a histogram without a number is refused" {
+    refuses(
+        r#"{"data":{"values":[{"month":"2026-02","units":30,"price":2.5,"team":"web"},{"month":"2026-01","units":10,"price":4,"team":"api"},{"month":"2026-03","units":20,"price":3,"team":"web"},{"month":"2026-01","units":5,"price":1,"team":"web"},{"month":"2026-02","units":8,"price":6,"team":"api"}]},"semantic_types":{"month":"YearMonth","units":"Quantity","price":"Price","team":"Category"},"chart_spec":{"chartType":"Histogram","encodings":{"x":{"field":"team"}}}}"#,
+        "holds no numbers",
+    )?
+}
+
+test "a strip plot cannot shade a missing value" {
+    refuses(
+        r#"{"data":{"values":[{"a":"x","v":1,"c":1},{"a":"y","v":2,"c":null}]},"semantic_types":{"c":"Quantity","a":"Category","v":"Quantity"},"chart_spec":{"chartType":"Strip Plot","encodings":{"x":{"field":"a"},"y":{"field":"v"},"color":{"field":"c"}}}}"#,
+        "every row of the column that shades it",
+    )?
+}

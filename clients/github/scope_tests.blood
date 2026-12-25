@@ -1,0 +1,70 @@
+namespace client_github.scope
+
+test "an account wide search has no repository qualifiers" {
+    assert searches("is:pr is:open author:@me", .None)? == ["is:pr is:open author:@me sort:updated-desc"]
+}
+
+test "repositories become repo qualifiers once each" {
+    let repos: Vec<str> = ["acme/web", "ACME/Web", "acme/api"]
+    assert searches("is:pr is:open", .Some(repos))? == ["is:pr is:open repo:acme/web repo:acme/api sort:updated-desc"]
+}
+
+test "no repositories means no search" {
+    assert searches("is:pr is:open", .Some([]))?.is_empty()
+}
+
+test "long lists split into queries within the limit in order" {
+    let repos: Vec<str> = ["acme/repo-${n / 10}${n % 10}" for n in 0..30]
+    let queries = searches("is:pr is:open archived:false", .Some(repos.clone()))?
+    assert queries.len() > 1
+    let found: Vec<str> = []
+    for query in queries {
+        assert query.len() <= MAX_QUERY_LENGTH
+        assert query.starts_with("is:pr is:open")
+        assert query.ends_with("sort:updated-desc")
+        for word in query.split(" ") {
+            if word.starts_with("repo:") { found.push(word.strip_prefix("repo:")?) }
+        }
+    }
+    assert found == repos
+}
+
+test "names that could change the query are refused" {
+    let refused: Vec<str> = [
+        "acme/web repo:other/x", "acme/web\"", "acme", "acme/web/x", "acme/web OR is:issue", "",
+    ]
+    for bad in refused {
+        std.test.assert_eq(bad, (try searches("is:pr", .Some([bad.clone()]))) is .Err(_), true)
+    }
+}
+
+test "a name that cannot fit in a query is refused" {
+    let long = "acme/${"x".repeat(250)}"
+    assert (try searches("is:pr", .Some([long]))) is .Err(_)
+}
+
+priv fn item(key: str, updated: str) -> client_github.Item fails { client_github.Error } {
+    let at = client_github.ItemRef.parse(key)?
+    client_github.Item {
+        id: key.clone(), key: key.clone(), kind: .Pr, repo: "${at.repo}", number: at.number, title: key.clone(), url: "",
+        state: .Open, assignees: [], labels: [], comments: 0, created_at: updated.clone(), updated_at: updated.clone(),
+    }
+}
+
+test "chunk answers merge newest first and add their counts" {
+    let first = Found { total: 2, items: [item("a/x#1", "2026-01-03")?, item("a/x#2", "2026-01-01")?] }
+    let second = Found { total: 60, items: [item("b/y#7", "2026-01-02")?, item("a/x#1", "2026-01-03")?] }
+    let merged = merge([first, second])
+    assert merged.total == 62
+    let keys: Vec<str> = [item.key.clone() for item in merged.items]
+    assert keys == ["a/x#1", "b/y#7", "a/x#2"]
+    let many: Vec<client_github.Item> = []
+    for n in 1..=80 { many.push(item("a/x#$n", "2026-01-01")?) }
+    assert merge([Found { total: 80, items: many }]).items.len() == SECTION_ITEMS
+}
+
+test "search text is bounded and trimmed" {
+    assert check_search_text("  indra ")? == "indra"
+    assert (try check_search_text("x".repeat(257))) is .Err(_)
+    assert (try check_search_text("a\nb")) is .Err(_)
+}

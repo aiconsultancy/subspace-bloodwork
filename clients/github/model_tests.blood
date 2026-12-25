@@ -1,0 +1,69 @@
+namespace client_github
+
+test "emu logins lose the shortcode" {
+    assert short_login("Alex-J-Example_emu") == "Alex-J-Example"
+    assert short_login("ann") == "ann"
+    assert short_login("a_b_C1") == "a_b"
+    assert short_login("trailing_") == "trailing_"
+    assert User { login: "ann_x", name: .Some("  ") }.display_name() == "ann"
+}
+
+test "image types by extension" {
+    assert image_type("a/b.PNG") == .Some("image/png")
+    assert image_type("x.svg") == .Some("image/svg+xml")
+    assert image_type("x.rs") == .None
+    assert image_type("dir.png/file") == .None
+    assert image_type("noext") == .None
+}
+
+priv const ITEM_JSON: str = r#"{
+    "id": "PR_kwDO", "key": "octo/app#12", "kind": "pr", "repo": "octo/app",
+    "number": 12, "title": "Add the list", "url": "https://github.com/octo/app/pull/12",
+    "state": "draft", "author": {"login": "ann", "name": null},
+    "assignees": [], "labels": [{"name": "ui", "color": "a2eeef"}], "comments": 2,
+    "createdAt": "2026-09-01T10:00:00Z", "updatedAt": "2026-09-02T10:00:00Z",
+    "reviewDecision": "changes_requested", "checks": null,
+    "additions": 10, "deletions": 3, "headRef": "list", "baseRef": "main"
+}"#
+
+test "a pull request parses from the work api json" {
+    let item = std.json.decode<Item>(ITEM_JSON)?
+    assert item.kind == .Pr
+    assert item.state == .Draft
+    assert item.review_decision == .Some(.ChangesRequested)
+    assert item.checks == .None
+    assert item.labels[0].color == "a2eeef"
+}
+
+test "review events use the graphql names" {
+    assert ReviewEvent.Approve.name() == "APPROVE"
+    assert ReviewEvent.RequestChanges.name() == "REQUEST_CHANGES"
+    assert ReviewEvent.Comment.name() == "COMMENT"
+}
+
+test "only all open is limited to repositories" {
+    let scoped: Vec<str> = [section.id.clone() for section in SECTIONS if section.repos_only]
+    assert scoped == ["open"]
+}
+
+test "json never carries the facts of a live read" {
+    let live = ItemDetail {
+        item: std.json.decode<Item>(ITEM_JSON)?, body_html: "<p>x</p>", reviewers: [], check_runs: [], events: [],
+        viewer_can_review: true, viewer_can_comment: true, viewer_approved: true,
+        merge_target: .Some(MergeTarget { head_sha: "a", base_ref: "main", method: .Squash }),
+    }
+    let text = std.json.encode(live)
+    assert text.contains("\"key\":\"octo/app#12\"")
+    assert text.contains("\"bodyHtml\":\"<p>x</p>\"")
+    let saved = std.json.decode<ItemDetail>(text.replace("{\"id\"", "{\"viewerApproved\":true,\"mergeTarget\":{},\"id\""))?
+    assert saved == ItemDetail { merge_target: .None, viewer_approved: false, ..live }
+}
+
+test "open pull requests are kept once each by lower case name" {
+    let open = OpenPullRequests {}
+    let pr = OpenPr { repo: "Octo/App", number: 7, url: "u", draft: false }
+    open.insert(pr.clone())
+    open.insert(pr.clone())
+    assert open.repo("OCTO/app") == [pr]
+    assert open.repo("octo/other").is_empty()
+}

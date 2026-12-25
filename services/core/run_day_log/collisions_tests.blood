@@ -1,0 +1,44 @@
+namespace core.run_day_log
+
+priv fn assert_rejected_without_eviction(mut writer: Writer)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random }
+    fails { Error, std.sys.IoError, std.Malformed } {
+    let before = generation(LIVE)?
+    set_day("2026-01-02")?
+    assert append_fails(mut writer, "{\"new\":2}\n")
+    // A rejected date must not evict recorded history.
+    assert std.sys.Fs.stat(dated("2026-01-01"))?.kind is .File
+    let want: Vec<str> = ["2026-01-01"]
+    assert days()? == want
+    assert text(dated("2026-01-01"))? == "{\"old\":1}\n"
+    assert text(LIVE)? == "{\"old\":1}\n"
+    assert generation(LIVE)? == before
+}
+
+test "a dated directory collision is rejected before pruning history" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        fixture()?
+        let writer = open(100, 1)?
+        put(mut writer, "{\"old\":1}\n")?
+        let collision = dated("2026-01-02")
+        std.sys.Fs.create_dir(collision)?
+        std.sys.write_text("$collision/foreign", "untouched")?
+        assert_rejected_without_eviction(mut writer)?
+        assert std.sys.Fs.stat(collision)?.kind is .Dir
+        assert text("$collision/foreign")? == "untouched"
+    }
+}
+
+test "a dated symlink collision is rejected before pruning history" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        fixture()?
+        let writer = open(100, 1)?
+        put(mut writer, "{\"old\":1}\n")?
+        std.sys.write_text("/log/foreign", "untouched")?
+        let collision = dated("2026-01-02")
+        std.sys.Fs.symlink("/log/foreign", collision)?
+        assert_rejected_without_eviction(mut writer)?
+        assert std.sys.Fs.lstat(collision)?.kind is .Symlink
+        assert text("/log/foreign")? == "untouched"
+    }
+}

@@ -1,0 +1,77 @@
+namespace core.settings
+
+test "immediate edits preserve raw fields order enablement and secrets" {
+    provide { std.sys.MemFs, std.sys.Env.Test, core.former_ids.Installed.Live, core.config.ChatDefault.Live } {
+        std.sys.Fs.make_dir_all("/d")?
+        put(FILE, r#"{"webBoards":{"notes":{"url":"https://notes.example","settings":{"limit":7},"secrets":{"token":"test-only-not-working"},"sourceRecord":{"kind":"folder"}}},"boards":{"notes":false},"boardOrder":["notes"],"unknown":{"keep":true}}"#)?
+        let file = open(FILE)?
+        let .Some(entry) = file.web_board("notes") else {
+            assert false
+            return
+        }
+        let notes = object_from(entry) ?? object_new()
+        object_put(mut notes, "title", std.json.Value.Str("New notes"))
+        file.update_web_board("notes", .Some(object_value(notes)))?
+        file.update_web_board("wiki", .Some(parsed(r#"{"url":"https://wiki.example"}"#)?))?
+        let saved = json(FILE)?
+        assert holds(saved, "webBoards.notes.settings.limit", "7")?
+        assert holds(saved, "webBoards.notes.secrets.token", r#""test-only-not-working""#)?
+        assert holds(saved, "webBoards.notes.sourceRecord.kind", r#""folder""#)?
+        assert holds(saved, "boards.notes", "false")?
+        assert holds(saved, "boardOrder", r#"["notes"]"#)?
+        assert holds(saved, "unknown", r#"{"keep":true}"#)?
+        file.update_web_board("notes", .None)?
+        assert file.web_board("notes") is .None
+        assert file.web_board("wiki") is .Some(_)
+    }
+}
+
+test "invalid and stale immediate edits do not write" {
+    provide { std.sys.MemFs, std.sys.Env.Test, core.former_ids.Installed.Live, core.config.ChatDefault.Live } {
+        std.sys.Fs.make_dir_all("/d")?
+        put(FILE, "{}")?
+        let file = open(FILE)?
+        let remote = parsed(r#"{"url":"http://remote.example"}"#)?
+        assert (try file.update_web_board("bad", .Some(remote))) is .Err(_)
+        assert text_of(FILE)? == "{}"
+        put(FILE, r#"{"external":true}"#)?
+        let notes = parsed(r#"{"url":"https://notes.example"}"#)?
+        assert refused(try file.update_web_board("notes", .Some(notes))) == STALE
+        assert text_of(FILE)? == r#"{"external":true}"#
+    }
+}
+
+test "rebase keeps a dirty draft and save or cancel cannot undo immediate edits" {
+    provide { std.sys.MemFs, std.sys.Env.Test, core.former_ids.Installed.Live, core.config.ChatDefault.Live } {
+        std.sys.Fs.make_dir_all("/d")?
+        put(FILE, r#"{"repos":["owner/original"]}"#)?
+        let editor = open(FILE)?
+        let draft = editor.values()
+        draft.repos = ["owner/dirty"]
+        let manager = open(FILE)?
+        manager.update_web_board("notes", .Some(parsed(r#"{"url":"https://notes.example"}"#)?))?
+        editor.rebase_web_boards()?
+        editor.save(draft)?
+        assert open(FILE)?.web_board("notes") is .Some(_)
+        let dirty: Vec<str> = ["owner/dirty"]
+        assert open(FILE)?.values().repos == dirty
+        let cancel = open(FILE)?
+        manager = open(FILE)?
+        manager.update_web_board("notes", .None)?
+        cancel.rebase_web_boards()?
+        assert open(FILE)?.web_board("notes") is .None
+    }
+}
+
+test "rebase refuses unrelated external edits without accepting the new snapshot" {
+    provide { std.sys.MemFs, std.sys.Env.Test, core.former_ids.Installed.Live, core.config.ChatDefault.Live } {
+        std.sys.Fs.make_dir_all("/d")?
+        put(FILE, "{}")?
+        let editor = open(FILE)?
+        put(FILE, r#"{"unknown":7,"webBoards":{"notes":{"url":"https://notes.example"}}}"#)?
+        assert refused(try editor.rebase_web_boards()) == STALE
+        assert editor.web_board("notes") is .None
+        assert refused(try editor.save(editor.values())) == STALE
+    }
+}
+

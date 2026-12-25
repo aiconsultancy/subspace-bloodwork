@@ -1,0 +1,123 @@
+/// Settings a board declares at run time, such as from a web board's manifest. They live in the
+/// board's own config section: values under `settings` and credentials under `secrets`.
+namespace core.settings
+
+/// Changes to one board's own settings.
+@derive(Default)
+pub struct BoardFieldEdits {
+    /// The board's config section, such as `["webBoards", "notes"]`.
+    pub section: Vec<str> = []
+    /// A value to write, or `.None` to remove the key.
+    pub values: std.BTreeMap<str, Option<std.json.Value>> = std.BTreeMap.new<str, Option<std.json.Value>>()
+    pub secrets: std.BTreeMap<str, TokenEdit> = std.BTreeMap.new<str, TokenEdit>()
+    pub permissions: std.BTreeMap<str, bool> = std.BTreeMap.new<str, bool>()
+}
+
+priv fn child_of(root: Object, section: [str], name: str) -> Option<Object> {
+    let object = root.clone()
+    for key in section {
+        let .Some(value) = object_get(object, key) else { return .None }
+        let .Some(next) = object_from(value) else { return .None }
+        object = next.clone()
+    }
+    let .Some(value) = object_get(object, name) else { return .None }
+    object_from(value)
+}
+
+/// The saved values of the board at `section`.
+priv fn field_values(root: Object, section: [str]) -> Object {
+    child_of(root, section, "settings") ?? object_new()
+}
+
+/// Whether the board at `section` has a saved secret `key`. The value itself never leaves the
+/// settings file.
+priv fn field_secret_present(root: Object, section: [str], key: str) -> bool {
+    let .Some(secrets) = child_of(root, section, "secrets") else { return false }
+    object_get(secrets, key) is .Some(_)
+}
+
+priv fn field_secret_keys(root: Object, section: [str]) -> Vec<str> {
+    match child_of(root, section, "secrets") {
+        .Some(secrets) => secrets.keys.clone(),
+        .None => [],
+    }
+}
+
+priv fn field_permission(root: Object, section: [str], key: str) -> bool {
+    let .Some(permissions) = child_of(root, section, "permissions") else { return false }
+    object_get(permissions, key) == .Some(std.json.Value.Bool(true))
+}
+
+priv fn validate_board_fields(edits: Vec<BoardFieldEdits>) fails { Error } {
+    for edit in edits {
+        let blank = edit.secrets.entries_cloned().any({ entry => is_blank_replacement(entry.1) })
+        if blank || edit.section.is_empty() {
+            fail .Validation { field: "board settings", reason: "a replacement secret cannot be blank" }
+        }
+    }
+}
+
+priv fn is_blank_replacement(edit: TokenEdit) -> bool {
+    match edit {
+        .Replace(secret) => core.text.trim(secret.expose()).is_empty(),
+        .Keep => false,
+        .Clear => false,
+    }
+}
+
+/// Apply `edits` to the config file's `root`. A nested board section, such as `webBoards.notes`,
+/// must already exist: a board removed meanwhile is not recreated. A Space's own top-level section,
+/// such as `tsxSpaces`, is created on its first save.
+priv fn write_board_fields(mut root: Object, edits: Vec<BoardFieldEdits>) fails { Error } {
+    for edit in edits {
+        if edit.section.len() == 1 && object_get(root, edit.section[0]) is .None {
+            object_put(mut root, edit.section[0], object_value(object_new()))
+        }
+        edit_at(mut root, edit.section, edit)?
+    }
+}
+
+priv fn edit_at(mut object: Object, path: [str], edit: BoardFieldEdits) fails { Error } {
+    if path.is_empty() {
+        apply_changes(mut object, "settings", edit.values.entries_cloned())
+        let secrets: Vec<(str, Option<std.json.Value>)> = []
+        for (key, change) in edit.secrets.entries_cloned() {
+            match change {
+                .Keep => {},
+                .Replace(secret) => secrets.push((key.clone(), .Some(std.json.Value.Str(secret.expose().to_owned())))),
+                .Clear => secrets.push((key.clone(), .None)),
+            }
+        }
+        apply_changes(mut object, "secrets", secrets)
+        let permissions: Vec<(str, Option<std.json.Value>)> = []
+        for (key, on) in edit.permissions.entries_cloned() {
+            permissions.push((key.clone(), .Some(std.json.Value.Bool(on))))
+        }
+        apply_changes(mut object, "permissions", permissions)
+        return
+    }
+    let found: Option<Object> = match object_get(object, path[0]) {
+        .Some(value) => object_from(value),
+        .None => .None,
+    }
+    let .Some(child) = found else {
+        fail .Validation { field: "board settings", reason: "the board is no longer in the config file" }
+    }
+    edit_at(mut child, path[1..], edit)?
+    object_put(mut object, path[0], object_value(child))
+}
+
+/// Set or remove keys of `board.name`, leaving out the object once empty.
+priv fn apply_changes(mut board: Object, name: str, changes: Vec<(str, Option<std.json.Value>)>) {
+    let object = match object_take(mut board, name) {
+        .Some(value) => object_from(value) ?? object_new(),
+        .None => object_new(),
+    }
+    for (key, change) in changes {
+        match change {
+            .Some(value) => object_put(mut object, key, value),
+            .None => { let _ = object_take(mut object, key) },
+        }
+    }
+    if !object.keys.is_empty() { object_put(mut board, name, object_value(object)) }
+}

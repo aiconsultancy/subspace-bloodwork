@@ -1,0 +1,59 @@
+/// The GitHub client: accounts, sections, detail, writes and pull request diffs.
+///
+/// Every call runs as one account. `login` is a login from [[Credentials.accounts]]; when the token
+/// comes from the environment or the config file, that token is used whatever the login.
+namespace client_github
+
+/// A failed request. No variant holds a credential.
+@derive(Eq)
+pub enum Error {
+    /// There is no credential. The text says where to get one.
+    Credential(str)
+    /// GitHub answered with a failure status, or a check refused the input with 400.
+    Status { status: u16, message: str }
+    /// GitHub could not be reached.
+    Network(str)
+}
+
+impl Show for Error {
+    fn show(error: Self, mut s: str) {
+        match error {
+            .Credential(message) | .Network(message) => s.push(message),
+            .Status { message, .. } => s.push(message),
+        }
+    }
+}
+
+/// The HTTP status, when the error has one.
+pub fn Error.status(error: Error) -> Option<u16> {
+    match error {
+        .Status { status, .. } => .Some(status),
+        .Credential(_) | .Network(_) => .None,
+    }
+}
+
+/// An input that a check refused.
+pub fn Error.invalid(message: str) -> Error { .Status { status: 400, message: message.clone() } }
+
+/// How GitHub's GraphQL `NOT_FOUND` messages start, such as "Could not resolve to a Repository
+/// with the name ..".
+priv const GRAPHQL_NOT_FOUND: str = "Could not resolve to a"
+
+/// The message of a plain 403: GitHub refuses this account one resource.
+priv const ACCESS_REFUSED: str = "GitHub refused access (HTTP 403)."
+
+pub fn Error.access_refused() -> Error { .Status { status: 403, message: ACCESS_REFUSED } }
+
+/// Whether GitHub found nothing that this account can read: a 404, or the 400 of a GraphQL
+/// `NOT_FOUND`, which GitHub also answers for a repository that the account cannot see. Any other
+/// 400, such as a query that GitHub rejects, is not.
+pub fn Error.is_not_found(error: Error) -> bool {
+    match error {
+        .Status { status, message } => status == 404 || (status == 400 && message.starts_with(GRAPHQL_NOT_FOUND)),
+        .Credential(_) | .Network(_) => false,
+    }
+}
+
+/// Whether GitHub refused the account one resource, not a rate limit, a single sign-on requirement
+/// or a rejected credential. Work over many items can skip that item and go on.
+pub fn Error.is_access_refusal(error: Error) -> bool { error == Error.access_refused() }
