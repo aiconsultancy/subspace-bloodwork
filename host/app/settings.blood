@@ -1,0 +1,223 @@
+/// The Settings dialog: what it edits, and when it saves.
+///
+/// The theme and the row spacing show at once. Save writes the files. The other ways out ask first
+/// when a choice is not saved.
+namespace shell
+
+@derive(Eq, Show, Copy)
+pub enum Page { Appearance, Spaces, Keys }
+
+@derive(Eq, Show)
+pub struct Edit {
+    pub page: Page
+    /// The appearance to go back to when the person does not save.
+    pub theme_before: dashboard.Theme
+    pub density_before: dashboard.Density
+    /// Whether each Space is on after a save, by position in `App.infos`.
+    pub on: Vec<bool>
+    /// Why the last save was refused.
+    pub error: str = ""
+    /// Asks what to do with the choices that are not saved.
+    pub asking: bool = false
+}
+
+/// Whether Settings holds a choice that is not saved.
+pub fn App.unsaved<S, M>(a: App<S, M>) -> bool {
+    let .Settings { edit } = a.overlay else { return false }
+    a.theme != edit.theme_before || a.density != edit.density_before || edit.on != a.on
+}
+
+priv fn open_settings<S: dashboard.SpaceSet<M>, M: std.Clone + std.Storable>(mut a: App<S, M>, page: Page, mut cmds: ui.Cmds<Msg<M>>) {
+    if a.overlay is .Settings { edit } {
+        let next = edit.clone()
+        next.page = page
+        a.overlay = .Settings { edit: move next }
+    } else {
+        let edit = Edit { page, theme_before: a.theme, density_before: a.density, on: a.on.clone() }
+        open(mut a, .Settings { edit: move edit }, mut cmds)
+        a.requests.push(.Open)
+    }
+    cmds.focus(settings_page(page))
+}
+
+/// Closes Settings, or asks first when a choice is not saved. While it asks, this goes back to the
+/// dialog.
+priv fn leave_settings<S: dashboard.SpaceSet<M>, M: std.Clone + std.Storable>(mut a: App<S, M>, mut cmds: ui.Cmds<Msg<M>>) {
+    let .Settings { edit } = a.overlay else { return }
+    if !edit.asking && !a.unsaved() {
+        a.requests.push(.Close)
+        close(mut a, mut cmds)
+        return
+    }
+    let next = edit.clone()
+    next.asking = !edit.asking
+    cmds.focus(if next.asking { settings_button("save") } else { settings_page(next.page) })
+    a.overlay = .Settings { edit: move next }
+}
+
+/// Closes Settings and brings back the appearance from before it opened.
+priv fn discard_settings<S: dashboard.SpaceSet<M>, M: std.Clone + std.Storable>(mut a: App<S, M>, mut cmds: ui.Cmds<Msg<M>>) {
+    let .Settings { edit } = a.overlay else { return }
+    a.theme = edit.theme_before
+    a.density = edit.density_before
+    a.requests.push(.Close)
+    close(mut a, mut cmds)
+}
+
+/// Turns a Space on or off in the dialog. The last Space that is on stays on.
+priv fn switch_space<S, M>(mut a: App<S, M>, ix: u64) {
+    let .Settings { edit } = a.overlay else { return }
+    if !a.order.contains(ix) { return }
+    let next = edit.clone()
+    next.on[ix] = !next.on[ix]
+    if next.on.any({ on => on }) { a.overlay = .Settings { edit: move next } }
+}
+
+priv fn save_settings<S, M>(mut a: App<S, M>) {
+    let .Settings { edit } = a.overlay else { return }
+    let spaces: Vec<SpaceChoice> = []
+    for ix in a.order {
+        if edit.on[ix] != a.on[ix] { spaces.push(SpaceChoice { id: a.infos[ix].id.clone(), on: edit.on[ix], default_on: a.default_on[ix] }) }
+    }
+    a.requests.push(.Save { theme: a.theme, density: a.density, spaces: move spaces })
+}
+
+priv fn stored<S: dashboard.SpaceSet<M>, M: std.Clone + std.Storable>(mut a: App<S, M>, move reply: Reply, mut cmds: ui.Cmds<Msg<M>>) {
+    match move reply {
+        .CannotOpen { error } => {
+            if a.overlay is .Settings { edit } {
+                a.theme = edit.theme_before
+                a.density = edit.density_before
+                close(mut a, mut cmds)
+            }
+            add_toast(mut a, dashboard.Toast { text: move error, tone: .Error }, mut cmds)
+        }
+        .Saved => {
+            if a.overlay is .Settings { edit } {
+                let on = edit.on.clone()
+                show_spaces(mut a, move on, mut cmds)
+                close(mut a, mut cmds)
+            }
+            add_toast(mut a, dashboard.Toast { text: "Settings saved." }, mut cmds)
+        }
+        .Refused { error } => if a.overlay is .Settings { edit } {
+            let next = edit.clone()
+            next.error = move error
+            next.asking = false
+            cmds.focus(settings_button("save"))
+            a.overlay = .Settings { edit: move next }
+        }
+        .AppearanceRefused { error } => add_toast(mut a, dashboard.Toast { text: move error, tone: .Error }, mut cmds)
+    }
+}
+
+/// Shows the Spaces in `on`. When the active one goes off, the first that is on becomes active.
+priv fn show_spaces<S: dashboard.SpaceSet<M>, M: std.Clone + std.Storable>(mut a: App<S, M>, move on: Vec<bool>, mut cmds: ui.Cmds<Msg<M>>) {
+    a.on = move on
+    if a.on[a.active] { return }
+    tell(mut a, a.active, .Deactivate, mut cmds)
+    a.active = a.shown()[0]
+    tell(mut a, a.active, .Activate, mut cmds)
+}
+
+priv const PAGES: [Page; 3] = [.Appearance, .Spaces, .Keys]
+priv fn page_key(p: Page) -> str { match p { .Appearance => "appearance", .Spaces => "spaces", .Keys => "keys" } }
+priv fn page_title(p: Page) -> str { match p { .Appearance => "Appearance", .Spaces => "Spaces", .Keys => "Keyboard" } }
+
+priv fn settings_panel() -> ui.Id { root_id().child("settings").child("place").child("panel") }
+priv fn settings_page(p: Page) -> ui.Id { settings_panel().child("pages").child(page_key(p)).child("action") }
+/// A button in the foot of the dialog: `save`, `cancel` or `discard`.
+priv fn settings_button(key: str) -> ui.Id { settings_panel().child("foot").child(key) }
+
+priv fn settings_view<S: dashboard.SpaceSet<M>, M: std.Clone + std.Storable>(a: App<S, M>, edit: Edit, t: dashboard.Tokens, mut v: ui.View<Msg<M>>) {
+    modal(mut v, "settings", "Settings", 72.0, 660.0, t) { mut v =>
+        v.row("head", ui.Box { h: .Fixed { pt: 44.0 }, align: .Center, pad: ui.Insets { left: t.pad_x, top: 0.0, right: 8.0, bottom: 0.0 } }) { mut v =>
+            dashboard.heading(mut v, "title", "Settings", t)
+            v.space()
+            dashboard.icon_button(mut v, "close", "Close settings", .Cross, t.muted, t, .CloseOverlay)
+        }
+        dashboard.hairline(mut v, "line", t)
+        // The page list comes first in the panel, so Tab reaches it before the page.
+        v.row("pages", ui.Box { gap: 2.0, pad: ui.Insets.xy(t.pad_x - 8.0, 6.0) }) { mut v =>
+            for p in PAGES {
+                let on = p == edit.page
+                let b = ui.Box { w: .Hug, h: .Fixed { pt: 26.0 }, pad: ui.Insets.xy(8.0, 0.0) }
+                dashboard.press(mut v, page_key(p), page_title(p), b, dashboard.pick_look(t, on), if on { ui.SELECTED } else { 0 }, .OpenSettings { page: p }) { mut v =>
+                    dashboard.body_text(mut v, "label", page_title(p), if on { t.fg_strong } else { t.muted }, t)
+                }
+            }
+        }
+        dashboard.hairline(mut v, "pages-line", t)
+        v.col("page", ui.Box { min_h: 260.0, gap: 14.0, pad: ui.Insets.all(t.pad_x) }) { mut v =>
+            match edit.page {
+                .Appearance => appearance_page(a, t, mut v)
+                .Spaces => spaces_page(a, edit, t, mut v)
+                .Keys => keys_page(t, mut v)
+            }
+        }
+        dashboard.hairline(mut v, "foot-line", t)
+        if edit.error != "" {
+            v.col("error", ui.Box { pad: ui.Insets { left: t.pad_x, top: 10.0, right: t.pad_x, bottom: 0.0 } }) { mut v =>
+                dashboard.body_text(mut v, "text", edit.error, t.red, t)
+            }
+        }
+        v.row("foot", ui.Box { align: .Center, gap: 8.0, pad: ui.Insets.all(t.pad_x) }) { mut v =>
+            if edit.asking {
+                dashboard.body_text(mut v, "question", "Save your changes before leaving Settings?", t.fg, t)
+                v.space()
+                dashboard.button(mut v, "discard", "Exit without saving", .Neutral, t, .DiscardSettings)
+                dashboard.button(mut v, "save", "Save and exit", .Primary, t, .SaveSettings)
+            } else {
+                dashboard.caption(mut v, "note", if a.unsaved() { "Not saved yet" } else { "" }, t.muted, t)
+                v.space()
+                dashboard.button(mut v, "cancel", "Cancel", .Neutral, t, .CloseOverlay)
+                dashboard.button(mut v, "save", "Save", .Primary, t, .SaveSettings)
+            }
+        }
+    }
+}
+
+priv fn appearance_page<S, M: std.Clone + std.Storable>(a: App<S, M>, t: dashboard.Tokens, mut v: ui.View<Msg<M>>) {
+    v.row("theme", ui.Box { align: .Center }) { mut v =>
+        dashboard.body_text(mut v, "label", "Theme", t.fg, t)
+        v.space()
+        dashboard.choice(mut v, "choice", ["Serum (dark)", "Plasma (light)"], .Some(if a.theme is .Serum { 0 } else { 1 }), t) { i =>
+            .SetTheme { theme: dashboard.THEMES[i] }
+        }
+    }
+    v.row("density", ui.Box { align: .Center }) { mut v =>
+        dashboard.body_text(mut v, "label", "Row spacing", t.fg, t)
+        v.space()
+        dashboard.choice(mut v, "choice", ["Compact", "Regular"], .Some(if a.density is .Compact { 0 } else { 1 }), t) { i =>
+            .SetDensity { density: if i == 0 { .Compact } else { .Regular } }
+        }
+    }
+    dashboard.caption(mut v, "note", "A change shows at once. Save keeps it; Cancel brings back the previous appearance.", t.muted, t)
+}
+
+priv fn spaces_page<S, M: std.Clone + std.Storable>(a: App<S, M>, edit: Edit, t: dashboard.Tokens, mut v: ui.View<Msg<M>>) {
+    v.col("list", ui.Box { gap: 2.0 }) { mut v =>
+        let count = edit.on.filter({ on => on }).len()
+        for i in a.order {
+            let info = a.infos[i]
+            let last = edit.on[i] && count == 1
+            dashboard.toggle_row(mut v, info.id, info.title, .new(edit.on[i], last), t, .SwitchSpace { ix: i })
+            v.col("about-$i", ui.Box { pad: ui.Insets { left: 8.0, top: 0.0, right: 60.0, bottom: 6.0 } }) { mut v =>
+                dashboard.caption(mut v, "text", info.description, t.muted, t)
+            }
+        }
+    }
+    dashboard.caption(mut v, "note", "At least one Space stays on.", t.muted, t)
+}
+
+priv fn keys_page<M>(t: dashboard.Tokens, mut v: ui.View<Msg<M>>) {
+    v.col("list", ui.Box { gap: 6.0 }) { mut v =>
+        let rows = key_help()
+        for i in 0..rows.len() {
+            v.row_ix(i, ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+                v.row("key", ui.Box { w: .Fixed { pt: 200.0 } }) { mut v => dashboard.key_hint(mut v, "text", rows[i].0, t) }
+                dashboard.body_text(mut v, "what", rows[i].1, t.fg, t)
+            }
+        }
+    }
+}

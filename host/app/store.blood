@@ -1,0 +1,155 @@
+/// The files behind Settings. `config.json` holds the choice of Spaces, and `state.json` the
+/// appearance, as in the source.
+///
+/// The shell never shows or writes a token. A config file can hold one, so the open file stays in
+/// [[Store]], outside [[App]], and a save changes only the `boards` object.
+namespace shell
+
+pub const THEME_KEY: str = "appearance.theme"
+pub const DENSITY_KEY: str = "appearance.row-spacing"
+
+/// A Space that Settings turned on or off.
+@derive(Eq, Show)
+pub struct SpaceChoice {
+    pub id: str
+    pub on: bool
+    /// What the product decides when the file has no choice.
+    pub default_on: bool
+}
+
+/// What the shell asks of [[Store]]. [[run]] serves it after each turn, because `update` has no
+/// access to files.
+@derive(Eq, Show)
+pub enum Request {
+    /// Settings opened. A save is refused if the config file changes after this.
+    Open
+    /// Settings closed without a save.
+    Close
+    /// Save from Settings. `spaces` holds only the Spaces that changed.
+    Save { theme: dashboard.Theme, density: dashboard.Density, spaces: Vec<SpaceChoice> }
+    /// The palette changed the theme.
+    Appearance { theme: dashboard.Theme, density: dashboard.Density }
+}
+
+@derive(Eq, Show)
+pub enum Reply {
+    CannotOpen { error: str }
+    Saved
+    /// Nothing was lost: the choices are still in Settings.
+    Refused { error: str }
+    AppearanceRefused { error: str }
+}
+
+pub struct Store {
+    config: str
+    state: str
+    /// The config file as Settings opened it.
+    priv editing: Option<core.settings.File> = .None
+}
+
+pub fn Store.new(config: str, state: str) -> Store { Store { config: config.clone(), state: state.clone() } }
+
+/// The files of this product, or `.None` when the platform gives no directory for them.
+pub fn Store.system() -> Option<Store> needs { product.Naming, std.sys.Env } {
+    let .Some(config) = core.config.path() else { return .None }
+    let .Some(state) = core.state.path() else { return .None }
+    .Some(Store.new(config, state))
+}
+
+/// What the files hold at the start.
+pub struct Saved {
+    pub choices: Choices = Choices {}
+    pub theme: dashboard.Theme = .Serum
+    pub density: dashboard.Density = .Regular
+    /// What the files hold that the app cannot use. The shell shows them.
+    pub notices: Vec<str> = []
+}
+
+pub fn Store.load(store: Store) -> Saved needs { std.sys.Fs, std.sys.Env, core.former_ids.Installed, core.config.ChatDefault } {
+    let (config, notices) = core.config.load(store.config)
+    let state = core.state.State.load(store.state)
+    let saved = Saved { choices: Choices { order: config.board_order.clone(), enabled: config.boards.entries_cloned() } }
+    for notice in notices { saved.notices.push(config_notice("$notice")) }
+    let (theme, fell_back) = saved_theme_or_default(state.get(THEME_KEY), dashboard.THEMES, saved.theme)
+    if fell_back { saved.notices.push("saved theme is unavailable; using ${theme.title()}") }
+    saved.theme = theme
+    if state.get(DENSITY_KEY) is .Some(id) && dashboard.Density.from_id(id) is .Some(density) { saved.density = density }
+    saved
+}
+
+priv fn config_notice(notice: str) -> str { "Config: $notice" }
+
+/// The saved theme when it is one of `themes`, and whether a saved one was not.
+priv fn saved_theme_or_default(saved: Option<str>, themes: [dashboard.Theme], default: dashboard.Theme) -> (dashboard.Theme, bool) {
+    let .Some(id) = saved else { return (default, false) }
+    for t in themes { if t.id() == id { return (t, false) } }
+    (default, true)
+}
+
+/// Does `request`. A request that needs no answer gives `.None`.
+pub fn Store.serve(mut store: Store, move request: Request) -> Option<Reply>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, core.former_ids.Installed, core.config.ChatDefault } {
+    match move request {
+        .Open => match try core.settings.File.open(store.config) {
+            .Ok(file) => {
+                store.editing = .Some(file.clone())
+                .None
+            }
+            .Err(e) => .Some(.CannotOpen { error: "Cannot open settings: $e" })
+        }
+        .Close => {
+            store.editing = .None
+            .None
+        }
+        .Save { theme, density, spaces } => {
+            if !spaces.is_empty() {
+                if (try store.save_spaces(spaces)) is .Err(e) { return .Some(.Refused { error: "$e" }) }
+            }
+            match try save_appearance(store.state, theme, density) {
+                .Ok(_) => {
+                    store.editing = .None
+                    .Some(.Saved)
+                }
+                .Err(e) => .Some(.Refused { error: partial_save_message("Could not save appearance: $e", !spaces.is_empty()) })
+            }
+        }
+        .Appearance { theme, density } => match try save_appearance(store.state, theme, density) {
+            .Ok(_) => .None
+            .Err(e) => .Some(.AppearanceRefused { error: "Could not save appearance: $e" })
+        }
+    }
+}
+
+priv fn Store.save_spaces(mut store: Store, spaces: Vec<SpaceChoice>)
+    needs { std.sys.Fs, std.sys.Env, core.former_ids.Installed, core.config.ChatDefault } fails { core.settings.Error } {
+    let file = match store.editing {
+        .Some(open) => open.clone()
+        .None => core.settings.File.open(store.config)?
+    }
+    let boards = merge_board_values(file.values().boards, spaces)
+    file.save_board_choices(boards)?
+    store.editing = .Some(file.clone())
+}
+
+/// `saved` with `changed`. A choice that is the product's default leaves the file, and a choice that
+/// did not change stays as the file has it.
+priv fn merge_board_values(saved: std.BTreeMap<str, bool>, changed: Vec<SpaceChoice>) -> std.BTreeMap<str, bool> {
+    let values = saved.clone()
+    for c in changed {
+        if c.on == c.default_on { let _ = values.remove(c.id.clone()) } else { values.insert(c.id.clone(), c.on) }
+    }
+    values
+}
+
+/// Reads the state file again and sets the two keys, so the keys that another process wrote stay.
+priv fn save_appearance(file: str, theme: dashboard.Theme, density: dashboard.Density)
+    needs { std.sys.Fs, std.sys.Clock, core.former_ids.Installed } fails { std.sys.IoError } {
+    let state = core.state.State.load(file)
+    state.set(THEME_KEY, theme.id())
+    state.set(DENSITY_KEY, density.id())
+    state.save(file)?
+}
+
+priv fn partial_save_message(error: str, spaces_saved: bool) -> str {
+    if spaces_saved { "The choice of Spaces was saved. Appearance was not saved: $error" } else { error.clone() }
+}
