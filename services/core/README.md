@@ -7,7 +7,7 @@ request by itself.
 
 Ported so far: `Secret`, `text`, `features`, `keyed_request`, `task_state`,
 `search`, `palette`, `file_id`, `private_file`,
-`path`.
+`path`, `keychain`, `vault`.
 
 ## Differences from Rust
 
@@ -63,6 +63,7 @@ Ported so far: `Secret`, `text`, `features`, `keyed_request`, `task_state`,
   already has, which only the owner may do. Root passes for every file.
 - On Windows the permission functions fail closed: Blood cannot set an access
   control list.
+- `private_file.read` is an addition. It checks and reads through one descriptor.
 - `private_file.create` is an addition. It restricts a new file before the caller
   writes to it.
 
@@ -101,3 +102,40 @@ Four ported tests lost the assertions that have no counterpart:
   passed to the query.
 - `missing invalid or failed account queries use the platform default`: `errno`
   values.
+
+### keychain
+
+- **Blood has no binding for the macOS Keychain, Windows Credential Manager or the
+  Linux Secret Service.** The only production layer is `Keychain.Unavailable`,
+  which fails every operation. There is no file or environment fallback, so a
+  release build cannot save or load a secret until a binding exists.
+- `core.Keychain` is the store, a service. `keychain.Secrets` splits long secrets
+  for Windows, and takes the platform as a value. The stored format is that of the
+  Rust version, byte for byte.
+- `keychain.Error` has four cases in place of one. All of them show the Rust text.
+- `Keychain.find` takes a prefix and a service in place of a regular expression.
+- Account names are compared with the simple case mapping of each character. This
+  refuses some names that Rust accepts, such as one with `İ` in the marker.
+- The process has no lock around split operations. The service is not shareable. A
+  layer for more than one thread needs such a lock.
+- The buffers of split secrets are zeroed. A `str` and a `core.Secret` are not.
+
+Two tests are dropped:
+
+- `a_found_credential_is_named_by_its_target_or_left_out`: it tests attributes of
+  the Rust crate `keyring`.
+- `a_long_secret_round_trips_through_credential_manager`: it needs the Windows API.
+
+The ported tests "store errors never expose provider details" and "bytes the store
+cannot read as text are an item of bytes" run against the Blood layers. In Rust they
+test the conversion of `keyring` errors.
+
+### vault
+
+- `Vault` is a struct whose `home` is the keychain, a file or memory.
+  `Vault.system` takes `debug_build` and the file path, because Blood has no debug
+  flag.
+- The file vault refuses a file that is a link, that others can read, or that it
+  cannot read. Rust reads such a file, or treats it as empty.
+- The file vault cannot save on Windows, because Blood cannot limit a file to its
+  owner there.

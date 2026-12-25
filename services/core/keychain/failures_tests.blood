@@ -1,0 +1,160 @@
+/// Damaged items: never part of a secret, never another secret.
+namespace core.keychain
+
+/// Saves a secret of 3,000 `b`s in four chunks and answers its first chunk.
+priv fn split_store() -> Entry needs { core.Keychain, core.Keychain.Control, std.sys.Random } fails { Error } {
+    keep(windows(), ACCOUNT, times("b", 3_000))?
+    first_chunk()
+}
+
+/// Writes `pieces` as chunks with a manifest of `count` and `length` and the
+/// digest of the joined pieces, as a save would if it split them so.
+priv fn plant(pieces_: Vec<str>, count: u64, length: u64) needs { core.Keychain.Control } fails { Error } {
+    let generation = times("0123456789abcdef", 2)
+    let namespace_ = namespace_of(ACCOUNT)
+    let joined = ""
+    for index in 0..pieces_.len() {
+        insert("$namespace_$generation/$index", Item.text("$generation/$index/${pieces_[index]}"))?
+        joined.push(pieces_[index])
+    }
+    let digest_ = digest_of(generation, joined)
+    insert(ACCOUNT, manifest_bytes("$generation/${zero_padded(count, 3)}/${zero_padded(length, 9)}/$digest_"))?
+}
+
+test "a missing truncated empty or bytes chunk fails closed" {
+    provide { core.Keychain.Memory(true), CountingRandom } {
+        let chunk = split_store()?
+        let value = text_of(chunk.item.data)?
+        // The generation, a slash, the index and a slash.
+        let header = value[0..35]
+        let damaged: Vec<Item> = [
+            Item.text(value[0..value.len() - 1]),
+            Item.text(header),
+            Item.text(""),
+            Item.bytes(value),
+        ]
+        for damage in damaged {
+            insert(chunk.name, damage)?
+            assert (try held(windows(), ACCOUNT)) is .Err(.Damaged)
+        }
+        remove(chunk.name)
+        assert (try held(windows(), ACCOUNT)) is .Err(.Damaged)
+    }
+}
+
+test "a chunk with the same length but other content fails closed" {
+    provide { CountingRandom } {
+        provide { core.Keychain.Memory(true) } {
+            let chunk = split_store()?
+            let value = text_of(chunk.item.data)?
+            // A valid header with another payload of the same length.
+            insert(chunk.name, Item.text("${value[0..35]}c${value[36..]}"))?
+            assert (try held(windows(), ACCOUNT)) is .Err(.Damaged)
+
+            // A chunk of an earlier save of the same length, under this save's name.
+            let foreign = provide { core.Keychain.Memory(true) } {
+                split_store()?.item
+            }
+            insert(chunk.name, foreign)?
+            assert (try held(windows(), ACCOUNT)) is .Err(.Damaged)
+        }
+    }
+}
+
+test "a manifest cut short reads as bytes and fails closed" {
+    provide { core.Keychain.Memory(true), CountingRandom } {
+        let _ = split_store()?
+        let manifest = item_of(ACCOUNT)
+        assert manifest.kind is .Bytes
+        let bytes: [u8] = manifest.data
+        for end in 1..bytes.len() {
+            // Raw bytes, read back through the Windows rules.
+            insert(ACCOUNT, Item.bytes(bytes[0..end]))?
+            assert item_of(ACCOUNT).kind is .Bytes
+            assert (try held(windows(), ACCOUNT)) is .Err(.Damaged)
+        }
+    }
+}
+
+priv fn changed(generation: str, count: str, length: str, digest_: str) -> Item {
+    manifest_bytes("$generation/$count/$length/$digest_")
+}
+
+test "a damaged manifest fails closed" {
+    provide { core.Keychain.Memory(true), CountingRandom } {
+        let _ = split_store()?
+        let manifest = item_of(ACCOUNT)
+        let .Some(good) = fields(manifest) else {
+            assert false
+            return
+        }
+        let g = good.generation.clone()
+        let d = good.digest.clone()
+        let other = if d.starts_with("0") { "1${d[1..]}" } else { "0${d[1..]}" }
+        let bytes: [u8] = manifest.data
+        let short: [u8; 1] = [0xff]
+        let damaged: Vec<Item> = [
+            changed(g, "004", "000003000", other),
+            changed(g, "000", "000000000", d),
+            changed(g, "001", "000003000", d),
+            changed(g, zero_padded(CHUNK_LIMIT + 1, 3), "000003000", d),
+            changed(g, "004", "000000003", d),
+            changed(g, "004", "000002999", d),
+            changed(g, "4", "3000", d),
+            changed(g, "+04", "000003000", d),
+            changed(g, "004", "000003000", std.text.ascii_upper_str(d)),
+            changed(g, "004", "000003000", "$d/0"),
+            Item.bytes(bytes[2..]),
+            Item.bytes(short),
+        ]
+        for damage in damaged {
+            insert(ACCOUNT, damage)?
+            assert (try held(windows(), ACCOUNT)) is .Err(.Damaged)
+        }
+        insert(ACCOUNT, manifest)?
+        assert held(windows(), ACCOUNT)? == .Some(times("b", 3_000))
+    }
+}
+
+priv struct Layout {
+    pub cut: Vec<str>
+    pub count: u64
+    pub length: u64
+}
+
+test "a manifest of a layout no save makes fails closed" {
+    let full = times("a", PIECE_UNITS)
+    // A save makes these pieces of 2,000 `a`s, and the planted copy loads.
+    provide { core.Keychain.Memory(true) } {
+        plant([full.clone(), full.clone(), times("a", 80)], 3, 2_000)?
+        assert held(windows(), ACCOUNT)? == .Some(times("a", 2_000))
+    }
+    let impossible: Vec<Layout> = [
+        // A secret that fits in one credential.
+        Layout { cut: [times("a", 50), times("a", 50)], count: 2, length: 100 },
+        // Pieces that are not full, or longer than a save makes them.
+        Layout { cut: [times("a", 1_000), times("a", 1_000)], count: 2, length: 2_000 },
+        Layout { cut: [times("a", 900), times("a", 1_020), times("a", 80)], count: 3, length: 2_000 },
+        Layout { cut: [full.clone(), full.clone(), times("a", 79), "a"], count: 4, length: 2_000 },
+        // A count or a length that disagrees with the pieces.
+        Layout { cut: [full.clone(), full.clone()], count: 2, length: 2_000 },
+        Layout { cut: [full.clone(), full.clone(), times("a", 80)], count: 3, length: 1_999 },
+    ]
+    for layout in impossible {
+        provide { core.Keychain.Memory(true) } {
+            plant(layout.cut.clone(), layout.count, layout.length)?
+            assert (try held(windows(), ACCOUNT)) is .Err(.Damaged)
+        }
+    }
+}
+
+test "a secret beyond the chunk limit is refused and changes nothing" {
+    let longest = times("a", CHUNK_LIMIT * PIECE_UNITS)
+    provide { core.Keychain.Memory(true), CountingRandom } {
+        insert(ACCOUNT, Item.text("fixture-token"))?
+        assert (try keep(windows(), ACCOUNT, "${longest}a")) is .Err(.TooLarge)
+        assert names(SERVICE) == [ACCOUNT.clone()]
+        assert item_of(ACCOUNT) == Item.text("fixture-token")
+    }
+    assert round_trips_split(longest)?
+}

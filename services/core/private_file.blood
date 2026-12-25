@@ -34,8 +34,22 @@ pub fn is_owner_only(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoE
     if !(named.kind is .File) { return false }
     let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
     defer std.sys.Fs.close_quiet(move fd)
+    is_private(fd)?
+}
+
+/// The content of `path`, at most `max_bytes`, if [[is_owner_only]] holds for
+/// it; otherwise fails `Denied`. The check and the read use one descriptor, so the
+/// file cannot be exchanged between them.
+pub fn read(path: str, max_bytes: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    if !is_private(fd)? { fail std.sys.io(.Denied, path) }
+    std.sys.Fs.read_regular_bounded_fd(fd, max_bytes)?
+}
+
+priv fn is_private(fd: std.os.Fd) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
     let held = std.sys.Fs.stat_fd(fd)?
-    if held.inode != named.inode || held.dev != named.dev || !(held.kind is .File) { return false }
+    if !(held.kind is .File) { return false }
     if is_virtual(held) { return true }
     if std.os.target() is .Windows || (held.mode.to_u32() & 0o777) != MODE { return false }
     (try std.sys.set_file_mode(fd, MODE)) is .Ok

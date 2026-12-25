@@ -1,0 +1,112 @@
+/// The system credential store: the macOS Keychain, Windows Credential Manager
+/// or the Secret Service, one item for each service and account.
+///
+/// Blood has no binding for any of them, so the only production layer is
+/// [[Keychain.Unavailable]]. There is no file or environment fallback.
+///
+/// [[core.keychain.Secrets]] is what callers use: it splits a secret that one
+/// Windows credential cannot hold.
+namespace core
+
+pub service Keychain {
+    /// The item, or `.None` when there is none. An item that the store cannot
+    /// read as text is `.Bytes`.
+    fn read(service: str, account: str) -> Option<core.keychain.Item> fails { core.keychain.Error };
+    fn write(service: str, account: str, item: core.keychain.Item) fails { core.keychain.Error };
+    /// A missing item is not an error.
+    fn delete(service: str, account: str) fails { core.keychain.Error };
+    /// The target names, `<account>.<service>`, of the items whose account
+    /// starts with `prefix` under `service`, both compared without ASCII
+    /// case. A layer may answer more names; the caller checks each one.
+    fn find(prefix: str, service: str) -> Vec<str> fails { core.keychain.Error };
+}
+
+/// For a platform with no binding: every operation fails closed.
+pub layer Keychain.Unavailable: Keychain {
+    fn read(_service: str, _account: str) -> Option<core.keychain.Item> fails { core.keychain.Error } {
+        fail .Unavailable
+    }
+    fn write(_service: str, _account: str, _item: core.keychain.Item) fails { core.keychain.Error } {
+        fail .Unavailable
+    }
+    fn delete(_service: str, _account: str) fails { core.keychain.Error } {
+        fail .Unavailable
+    }
+    fn find(_prefix: str, _service: str) -> Vec<str> fails { core.keychain.Error } {
+        fail .Unavailable
+    }
+}
+
+namespace core.keychain
+
+/// Why the credential store did not do what was asked. Every kind shows the
+/// same text, which holds no name, no secret and no provider detail.
+@derive(Copy, Eq)
+pub enum Error {
+    /// The store is locked, absent or failed.
+    Unavailable
+    /// A stored split secret is not what a save writes.
+    Damaged
+    /// An account or service name that could alias a derived name.
+    Name
+    /// A secret or a name is longer than the store can hold.
+    TooLarge
+}
+
+impl std.Show for Error {
+    fn show(_error: Self, mut s: str) {
+        s.push("The credential store is unavailable. Unlock your system keychain and try again.")
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Kind {
+    Text
+    Bytes
+}
+
+/// What one stored item holds: UTF-8 text, or bytes that are not text. It has
+/// no `Show`, as it can hold a secret. [[Item.wipe]] zeroes it.
+@derive(Eq)
+pub struct Item {
+    pub kind: Kind
+    pub data: Vec<u8>
+}
+
+pub fn Item.text(text: str) -> Item { Item { kind: .Text, data: std.bytes.of_str(text) } }
+
+pub fn Item.bytes(data: [u8]) -> Item {
+    let copy: Vec<u8> = Vec.with_capacity<u8>(data.len())
+    copy.push_bytes(data)
+    Item { kind: .Bytes, data: copy }
+}
+
+pub fn Item.wipe(mut item: Item) { std.crypto.Wipe.wipe_in_place(mut item.data) }
+
+/// Where secrets are split: only Windows Credential Manager holds too little in
+/// one item.
+@derive(Copy, Eq)
+pub enum Platform {
+    Windows
+    Other
+}
+
+pub fn Platform.current() -> Platform {
+    if std.os.target() is .Windows { .Windows } else { .Other }
+}
+
+/// The secrets of one service name, one for each account. Use a stable product
+/// and channel name as the service to keep independent apps separate.
+///
+/// greybeard: there is no in-process lock. `core.Keychain` is not `shareable`, so
+/// two operations do not run on two threads. A layer that suspends within an
+/// operation, or a shareable service, needs a lock around these methods, so
+/// that a load never reads a manifest whose chunks a save deletes.
+pub struct Secrets {
+    pub service: str
+    pub platform: Platform
+}
+
+pub fn Secrets.new(move service: str) -> Secrets {
+    Secrets { service, platform: Platform.current() }
+}

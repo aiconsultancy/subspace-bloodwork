@@ -1,0 +1,113 @@
+/// Account and service names: refused when they could alias a derived name,
+/// bounded when they are long.
+namespace core.keychain
+
+test "an account that could alias a derived name is refused before any step" {
+    let refused: Vec<str> = [
+        "session\0",
+        "\0",
+        "subspace-keychain#",
+        "x-SubSpace-Keychain#y",
+        "SUBSPACE-KEYCHAIN#",
+        // The Kelvin sign is a K in lower case.
+        "subspace-\u{212a}eychain#",
+        "${namespace_of("session")}00/0",
+    ]
+    for account in refused {
+        provide { core.Keychain.Memory(true), CountingRandom } {
+            assert (try keep(windows(), account, times("a", 3_000))) is .Err(.Name)
+            assert (try keep(windows(), account, "short")) is .Err(.Name)
+            assert (try held(windows(), account)) is .Err(.Name)
+            assert (try windows().delete(account)) is .Err(.Name)
+            assert core.Keychain.Control.steps() == 0
+        }
+    }
+}
+
+test "every kind of caller account keeps a long secret" {
+    for account in ["session", "octocat-dev", "fleet-api:fleet-01.example"] {
+        provide { core.Keychain.Memory(true), CountingRandom } {
+            let secret = "$account-${times("a", 3_000)}"
+            keep(windows(), account, secret)?
+            assert held(windows(), account)? == .Some(secret.clone())
+            assert no_orphans(account)
+            windows().delete(account)?
+            assert names(SERVICE).is_empty()
+        }
+    }
+}
+
+test "derived names stay short for the longest account" {
+    provide { core.Keychain.Memory(true), CountingRandom } {
+        let account = times("a", ACCOUNT_BYTES)
+        keep(windows(), account, times("b", 3_000))?
+        assert held(windows(), account)? == .Some(times("b", 3_000))
+        for name in names(SERVICE) {
+            if name != account { assert name.len() <= 87 }
+        }
+    }
+}
+
+test "a longer account fails before any step" {
+    provide { core.Keychain.Memory(true), CountingRandom } {
+        let account = times("a", ACCOUNT_BYTES + 1)
+        assert (try keep(windows(), account, times("b", 3_000))) is .Err(.TooLarge)
+        assert core.Keychain.Control.steps() == 0
+        assert targets().is_empty()
+    }
+}
+
+test "a service too long for chunk names fails before any write" {
+    provide { core.Keychain.Memory(true), CountingRandom } {
+        // `session.` and the service fit; a derived name and the service do not.
+        let store = windows_at(times("s", TARGET_BYTES - ACCOUNT.len() - 1))
+        assert (try keep(store, ACCOUNT, times("b", 3_000))) is .Err(.TooLarge)
+        assert targets().is_empty()
+        keep(store, ACCOUNT, "fixture-short")?
+        assert held(store, ACCOUNT)? == .Some("fixture-short")
+    }
+}
+
+test "only ascii case is folded into the namespace" {
+    // Windows compares names without case, so ASCII case variants are one
+    // credential and share their chunks. Variants in the case of another letter
+    // do not, and are not supported for split secrets.
+    assert namespace_of("Session") == namespace_of("session")
+    assert namespace_of("Ésession") != namespace_of("ésession")
+    assert namespace_for(SERVICE, "Session", ACCOUNT_BYTES)? == namespace_of("session")
+    provide { core.Keychain.Memory(true), CountingRandom } {
+        insert("Session", Item.text("old"))?
+        keep(windows(), "Session", times("a", 3_000))?
+        let namespace_ = namespace_of("session")
+        let all = names(SERVICE)
+        for name in all {
+            if name != "Session" { assert name.starts_with(namespace_) }
+        }
+        assert all.len() == 5
+    }
+}
+
+test "each service has its own namespace" {
+    assert namespace_in("app.example", ACCOUNT) != namespace_in("x.app.example", ACCOUNT)
+    // The length prefix keeps the service and the account apart.
+    assert namespace_in("ab", "c") != namespace_in("a", "bc")
+}
+
+test "an account saved in one case loads and deletes in another" {
+    provide { core.Keychain.Memory(true), CountingRandom } {
+        keep(windows(), "Session", times("a", 3_000))?
+        assert held(windows(), "session")? == .Some(times("a", 3_000))
+        windows().delete("SESSION")?
+        assert targets().is_empty()
+    }
+}
+
+test "a service with a nul is refused before any step" {
+    provide { core.Keychain.Memory(true), CountingRandom } {
+        let store = windows_at("app\0example")
+        assert (try keep(store, ACCOUNT, times("a", 3_000))) is .Err(.Name)
+        assert (try held(store, ACCOUNT)) is .Err(.Name)
+        assert (try store.delete(ACCOUNT)) is .Err(.Name)
+        assert core.Keychain.Control.steps() == 0
+    }
+}
