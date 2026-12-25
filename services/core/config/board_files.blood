@@ -1,0 +1,58 @@
+/// Native boards' own settings files beside the config file:
+/// `<config directory>/<board id>/config.json`. The top-level object of each file is that board's
+/// settings. Like the config file, a board file may hold passwords, so one that other users can read
+/// or write is ignored.
+namespace core.config
+
+/// The settings file of board `id` beside the config file `config_file`:
+/// `<config directory>/<id>/config.json`, or, while the board has none, the first that exists under
+/// one of its former ids (see [[core.former_ids.Installed]]).
+pub fn board_file(config_file: str, id: str) -> str needs { std.sys.Fs, core.former_ids.Installed } {
+    let dir = (try std.path.parent(config_file)).ok() ?? ""
+    core.former_ids.board_file(dir, id, core.former_ids.Installed.renames())
+}
+
+/// The settings of each board in `ids` that has a file, with a notice for each file that cannot be
+/// used. A missing file or folder is no notice.
+priv fn load_board_files(
+    config_file: str,
+    ids: Vec<str>,
+) -> (std.BTreeMap<str, std.BTreeMap<str, std.json.Value>>, Vec<Notice>)
+    needs { std.sys.Fs, core.former_ids.Installed } {
+    let settings = std.BTreeMap.new<str, std.BTreeMap<str, std.json.Value>>()
+    let notices: Vec<Notice> = []
+    for id in ids {
+        let file = board_file(config_file, id)
+        match try read_board_file(file) {
+            .Ok(.Some(board)) => settings.insert(id.clone(), board.clone()),
+            .Ok(.None) => {},
+            .Err(notice) => notices.push(warning(file, notice.message)),
+        }
+    }
+    (settings, notices)
+}
+
+/// Why a file is ignored.
+priv struct Unusable { message: str }
+
+priv fn read_board_file(file: str) -> Option<std.BTreeMap<str, std.json.Value>> needs { std.sys.Fs } fails { Unusable } {
+    let text = try { std.sys.Fs.read_text(file)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { return .None }
+            fail Unusable { message: "cannot read the file: $kind" }
+        },
+        std.Malformed { .. } => fail Unusable { message: "cannot read the file: stream did not contain valid UTF-8" },
+    }
+    let value = try { std.json.Value.parse(text)? } catch {
+        e => fail Unusable { message: "invalid JSON ($e); using the defaults" },
+    }
+    let .Some(settings) = object_of(value) else {
+        fail Unusable { message: "expected a JSON object; using the defaults" }
+    }
+    if open_to_others(file) {
+        fail Unusable {
+            message: "other users can read or write this file, so Subspace ignores it; run `chmod 600 $file`",
+        }
+    }
+    .Some(settings)
+}

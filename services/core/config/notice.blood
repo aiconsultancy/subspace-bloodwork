@@ -1,0 +1,30 @@
+namespace core.config
+
+@derive(Copy, Eq, Show)
+pub enum NoticeKind {
+    Warning
+}
+
+/// A problem in the config file, shown to the user. `key` is the JSON path of the value, such as
+/// `web.search.endpoint`, or empty for the whole file.
+@derive(Eq)
+pub struct Notice {
+    pub kind: NoticeKind
+    pub file: str
+    pub key: str
+    pub message: str
+}
+
+impl std.Show for Notice {
+    fn show(n: Self, mut s: str) {
+        if n.key.is_empty() {
+            s.push("${n.file}: ${n.message}")
+        } else {
+            s.push("${n.file}: ${n.key}: ${n.message}")
+        }
+    }
+}
+
+priv fn warning(file: str, message: str) -> Notice {
+    Notice { kind: .Warning, file: file.clone(), key: "", message: message.clone() }
+}

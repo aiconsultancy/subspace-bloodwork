@@ -1,0 +1,122 @@
+namespace core.config
+
+/// `webBoards`: board id to `{"title", "url"}`, in id order. An unusable entry is left out with a
+/// notice; the other entries still load.
+priv fn parse_web_boards(mut parser: Parser, found: Option<std.BTreeMap<str, std.json.Value>>) -> Vec<WebBoard>
+    needs { std.sys.Env } {
+    let boards: Vec<WebBoard> = []
+    let .Some(section) = found else { return boards }
+    for (id, entry) in section.entries_cloned() {
+        try { boards.push(web_board(id, entry)?) } catch {
+            Unusable { message } => warn(mut parser, "webBoards.$id", message),
+        }
+    }
+    boards
+}
+
+priv fn web_board(id: str, value: std.json.Value) -> WebBoard needs { std.sys.Env } fails { Unusable } {
+    if !valid_web_board_id(id) {
+        fail Unusable { message: "expected an id of lower-case letters, digits and -, starting with a letter; ignored" }
+    }
+    let .Some(entry) = object_of(value) else {
+        fail Unusable { message: "expected an object with a url or a path; ignored" }
+    }
+    let title = board_title(id, entry.get_cloned("title"))?
+    let source = board_source(entry.get_cloned("url"), entry.get_cloned("path"))?
+    let settings = board_values(entry.get_cloned("settings"))?
+    let secrets = board_secrets(entry.get_cloned("secrets"))?
+    let permissions = board_grants(entry.get_cloned("permissions"))?
+    WebBoard { id: id.clone(), title, source, settings, secrets, permissions }
+}
+
+priv fn board_grants(found: Option<std.json.Value>) -> std.BTreeMap<str, bool> fails { Unusable } {
+    let grants = std.BTreeMap.new<str, bool>()
+    for (key, value) in optional_object(found, "permissions")?.entries_cloned() {
+        let .Some(on) = value.as_bool() else {
+            fail Unusable { message: "expected permissions.$key to be true or false; ignored" }
+        }
+        grants.insert(key.clone(), on)
+    }
+    grants
+}
+
+/// `settings`: key to string, number or Boolean.
+priv fn board_values(found: Option<std.json.Value>) -> std.BTreeMap<str, std.json.Value> fails { Unusable } {
+    let values = optional_object(found, "settings")?
+    for (key, value) in values.entries_cloned() {
+        if !(value.is_str() || value.is_number() || value.is_bool()) {
+            fail Unusable { message: "expected settings.$key to be a string, number or true or false; ignored" }
+        }
+    }
+    values
+}
+
+/// `secrets`: key to string.
+priv fn board_secrets(found: Option<std.json.Value>) -> std.BTreeMap<str, core.Secret> fails { Unusable } {
+    let secrets = std.BTreeMap.new<str, core.Secret>()
+    for (key, value) in optional_object(found, "secrets")?.entries_cloned() {
+        let .Some(secret) = value.as_str() else {
+            fail Unusable { message: "expected secrets.$key to be a string; ignored" }
+        }
+        secrets.insert(key.clone(), core.Secret.new(secret.clone()))
+    }
+    secrets
+}
+
+/// The entries of an optional object; none when it is absent.
+priv fn optional_object(found: Option<std.json.Value>, name: str) -> std.BTreeMap<str, std.json.Value>
+    fails { Unusable } {
+    let none = std.BTreeMap.new<str, std.json.Value>()
+    let .Some(value) = found else { return none }
+    if value.is_null() { return none }
+    let .Some(object) = object_of(value) else {
+        fail Unusable { message: "expected $name to be an object; ignored" }
+    }
+    object
+}
+
+priv fn board_source(url: Option<std.json.Value>, path: Option<std.json.Value>) -> WebBoardSource
+    needs { std.sys.Env } fails { Unusable } {
+    if url is .Some(value) && path is .None { return .Url(board_url(value)?) }
+    if path is .Some(value) && url is .None {
+        let home = std.sys.Env.var(if std.os.target() is .Windows { "USERPROFILE" } else { "HOME" })
+        return .Folder(board_folder(value, home)?)
+    }
+    fail Unusable { message: "expected either a url or a path; ignored" }
+}
+
+/// An absolute folder, or one under the home folder written as `~/…`.
+priv fn board_folder(value: std.json.Value, home_dir: Option<str>) -> str fails { Unusable } {
+    let text = core.text.trim(value.as_str() ?? "").clone()
+    if text.is_empty() { fail Unusable { message: "expected path to be a folder name; ignored" } }
+    let path = match home_dir {
+        .Some(home) => if text.starts_with("~/") { std.path.join(home, text[2..].clone()) } else { text.clone() },
+        .None => text.clone(),
+    }
+    if !std.path.OsPath.from_str(path).is_absolute() {
+        fail Unusable { message: "expected path to be an absolute folder, or one starting with ~/; ignored" }
+    }
+    path
+}
+
+priv fn board_title(id: str, found: Option<std.json.Value>) -> str fails { Unusable } {
+    let .Some(value) = found else { return id.clone() }
+    if value.is_null() { return id.clone() }
+    let .Some(title) = value.as_str() else { fail Unusable { message: "expected title to be a string; ignored" } }
+    let title = core.text.trim(title).clone()
+    let count: u64 = 0
+    for _ in title.chars() { count += 1 }
+    if count == 0 || count > MAX_WEB_BOARD_TITLE_CHARS {
+        fail Unusable { message: "expected a title of 1 to $MAX_WEB_BOARD_TITLE_CHARS characters; ignored" }
+    }
+    title
+}
+
+priv fn board_url(value: std.json.Value) -> str fails { Unusable } {
+    if value.as_str() is .Some(text) {
+        if (try std.url.parse(core.text.trim(text).clone())) is .Ok(url) {
+            if web_board_url_allowed(url) { return url.text.clone() }
+        }
+    }
+    fail Unusable { message: "expected url to be an https:// address, or http:// to localhost; ignored" }
+}

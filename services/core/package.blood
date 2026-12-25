@@ -1,6 +1,7 @@
 /// Subspace core: configuration, credentials, state, logs, paths and search.
 Package {
     name: "core"
+    deps: [Dep { name: "product" }]
     caps: []
     test_caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio]
 }

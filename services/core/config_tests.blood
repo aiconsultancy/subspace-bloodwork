@@ -1,0 +1,407 @@
+namespace core.config
+
+priv fn parsed(text: str) -> (Config, Vec<str>) {
+    provide { std.sys.Env.Test, ChatDefault.Live, core.former_ids.Installed.Live } {
+        let (config, notices) = parse(text, "/c/config.json")
+        (config, ["$notice" for notice in notices])
+    }
+}
+
+priv fn spec(id: str, stage: core.features.FeatureStage, default_enabled: bool, toggleable: bool) -> core.features.FeatureSpec {
+    core.features.FeatureSpec { id: id.clone(), title: "Title", description: "Description", stage, default_enabled, toggleable }
+}
+
+test "a full file parses" {
+    let (config, notices) = parsed(r#"{
+        "github": {"token": " gh "},
+        "chat": {"engine": "pi"},
+        "terminal": {"fontFamily": "Menlo"},
+        "boardOrder": ["github", "github-copilot-agents"],
+        "autoRefresh": false,
+        "repos": ["o/b", "O/A"],
+        "unknown": 1
+    }"#)
+    assert notices.is_empty()
+    assert config.github.token == .Some(core.Secret.new("gh"))
+    let repos: Vec<str> = ["o/b", "O/A"]
+    assert config.repos == repos
+    assert config.chat.engine == .Pi
+    assert config.terminal.get_cloned("fontFamily") == .Some(std.json.Value.Str("Menlo"))
+    let order: Vec<str> = ["github", "github-copilot-agents"]
+    assert config.board_order == order
+    assert !config.auto_refresh
+}
+
+test "invalid json gives the defaults and a notice with the path" {
+    let (config, notices) = parsed("{ nope")
+    assert config == Config.new()
+    assert notices.len() == 1
+    assert notices[0].starts_with("/c/config.json: invalid JSON")
+}
+
+test "invalid values keep their defaults and name their key" {
+    let (config, notices) = parsed(r#"{"github": [], "web": {"search": {"endpoint": "http://search"}}}"#)
+    assert config == Config.new()
+    let expected: Vec<str> = [
+        "/c/config.json: web.search.endpoint: must be a plain https URL (no credentials, query or fragment)",
+        "/c/config.json: github: expected an object; using the defaults",
+    ]
+    assert notices == expected
+}
+
+test "chat engine defaults to off and preserves explicit choices" {
+    assert parsed("{}").0.chat.engine == .Off
+    let engines: Vec<ChatEngine> = [.Off, .Copilot, .Pi, .Acp]
+    for engine in engines {
+        let (config, notices) = parsed("""
+            {"chat":{"engine":${std.json.encode(engine)}}}
+            """)
+        assert config.chat.engine == engine
+        assert notices.is_empty()
+    }
+    assert ChatEngine.Copilot.label() == "Copilot"
+    assert ChatEngine.Pi.label() == "Pi"
+}
+
+test "the first configured default engine wins and an explicit choice beats it" {
+    provide { std.sys.Env.Test, ChatDefault.Live, core.former_ids.Installed.Live } {
+        assert ChatDefault.configure(.Copilot)
+        assert !ChatDefault.configure(.Pi)
+        assert parse("{}", "c").0.chat.engine == .Copilot
+        assert parse("{ nope", "c").0.chat.engine == .Copilot
+        assert parse(r#"{"chat":{"engine":"off"}}"#, "c").0.chat.engine == .Off
+    }
+}
+
+test "web research is disabled by default and parses safe boundaries" {
+    let defaults = parsed("{}").0
+    assert defaults.web.allowed_hosts.is_empty()
+    assert defaults.web.search.provider == .None
+
+    let (config, notices) = parsed(r#"{"web":{"allowedHosts":["example.com","*.example.org"],"silentAllowedHosts":["docs.example.org"],"search":{"provider":"fixture","endpoint":"https://search.example.com/api"}}}"#)
+    assert notices.is_empty()
+    let allowed: Vec<str> = ["example.com", "*.example.org"]
+    let silent: Vec<str> = ["docs.example.org"]
+    assert config.web.allowed_hosts == allowed
+    assert config.web.silent_allowed_hosts == silent
+    assert config.web.search.provider == .Some("fixture")
+    assert config.web.search.endpoint == .Some("https://search.example.com/api")
+}
+
+test "unusable web hosts are named by index" {
+    let (config, notices) = parsed(r#"{"web":{"allowedHosts":["A.example.com","a.example.com",".x","x.","a..b","*","*.*.x","x:1",3]}}"#)
+    let allowed: Vec<str> = ["a.example.com"]
+    assert config.web.allowed_hosts == allowed
+    assert notices.len() == 7
+    assert notices[0] == "/c/config.json: web.allowedHosts[2]: expected an exact host or one leading *. label; ignored"
+}
+
+test "service urls are reduced to their origin and path" {
+    assert service_url("https://Service.Example.com:443/api//") == .Some("https://service.example.com/api")
+    assert service_url("https://service.example.com") == .Some("https://service.example.com")
+    assert service_url("https://service.example.com:8443/") == .Some("https://service.example.com:8443")
+    let bad: Vec<str> = [
+        "", "service.example.com", "http://service.example.com", "https://user@service.example.com",
+        "https://user:pw@service.example.com", "https://service.example.com/?a=1", "https://service.example.com/#top",
+    ]
+    for value in bad { assert service_url(value) == .None }
+}
+
+test "the terminal object is kept as written and a non object is a notice" {
+    let (config, notices) = parsed(r#"{"terminal":{"fontSize":13,"other":true}}"#)
+    assert config.terminal.get_cloned("fontSize") == .Some(std.json.Value.from_u64(13))
+    assert config.terminal.get_cloned("other") == .Some(std.json.Value.Bool(true))
+    assert notices.is_empty()
+    let (config, notices) = parsed(r#"{"terminal":"bottom"}"#)
+    assert config.terminal.is_empty()
+    assert notices.len() == 1
+}
+
+test "board order and auto refresh have safe defaults and parse" {
+    let defaults = parsed("{}").0
+    assert defaults.auto_refresh
+    assert defaults.board_order.is_empty()
+
+    let (config, notices) = parsed(r#"{"boardOrder":["irc",7,"irc","github"],"autoRefresh":false}"#)
+    assert notices.is_empty()
+    let order: Vec<str> = ["irc", "irc", "github"]
+    assert config.board_order == order
+    assert !config.auto_refresh
+}
+
+test "malformed chat settings warn and leave chat off" {
+    let (config, notices) = parsed(r#"{"chat":{"engine":"other"}}"#)
+    assert config.chat.engine == .Off
+    let expected: Vec<str> = [
+        r#"/c/config.json: chat.engine: expected "off", "copilot", "pi" or "acp", got "other"; using the default"#,
+    ]
+    assert notices == expected
+
+    let (config, notices) = parsed(r#"{"chat":[]}"#)
+    assert config.chat.engine == .Off
+    let expected: Vec<str> = ["/c/config.json: chat: expected an object; using the defaults"]
+    assert notices == expected
+}
+
+test "empty tokens count as unset" {
+    let texts: Vec<str> = [r#"{"github": {"token": ""}}"#, r#"{"github": {"token": null}}"#]
+    for text in texts {
+        let (config, notices) = parsed(text)
+        assert notices.is_empty()
+        assert config.github.token == .None
+    }
+}
+
+test "repos follow the my repos rules" {
+    let (config, notices) = parsed(r#"{"repos": ["Org/One", "org/one", "bad", 5, "org/two"]}"#)
+    let repos: Vec<str> = ["Org/One", "org/two"]
+    assert config.repos == repos
+    let keys: Vec<str> = []
+    for notice in notices {
+        let parts: Vec<str> = notice.split(": ")
+        keys.push(parts[1].clone())
+    }
+    let expected: Vec<str> = ["repos[2]", "repos[3]"]
+    assert keys == expected
+}
+
+test "repo pattern" {
+    assert is_repo("example-org/example.app_1")
+    let bad: Vec<str> = ["", "a", "a/", "/b", "a/b/c", "a b/c", "a/b?"]
+    for value in bad { assert !is_repo(value) }
+}
+
+priv fn set_mode(path: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, mode)?
+}
+
+// The real disk: an in-memory file system has no permissions.
+@target(os: "linux")
+test "tokens in a file others can read are ignored" {
+    provide { std.sys.Host, ChatDefault.Live, core.former_ids.Installed.Live } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let file = dir.join("config.json")?
+        std.sys.write_text(file, r#"{"github": {"token": "gh"}, "repos": ["o/a"]}"#)?
+
+        set_mode(file, 0o644)?
+        let (config, notices) = load(file)
+        assert config.github.token == .None
+        let repos: Vec<str> = ["o/a"]
+        assert config.repos == repos
+        assert notices.len() == 1
+        assert "${notices[0]}".contains("chmod 600")
+        assert notices[0].file == file
+
+        set_mode(file, 0o600)?
+        let (config, notices) = load(file)
+        assert notices.is_empty()
+        assert config.github.token is .Some(_)
+    }
+}
+
+test "every board is enabled until the file turns one off" {
+    let (config, notices) = parsed(r#"{"boards": {"irc": false, "github": true}}"#)
+    assert notices.is_empty()
+    assert !config.board_enabled("irc")
+    assert config.board_enabled("github")
+    // An unnamed board is active.
+    assert config.board_enabled("actions")
+    assert Config.new().board_enabled("irc")
+}
+
+test "board defaults apply only when the file has no explicit choice" {
+    let (config, notices) = parsed(r#"{"boards": {"irc": true}}"#)
+    assert notices.is_empty()
+    assert !config.board_enabled_or("actions", false)
+    assert config.board_enabled_or("actions", true)
+    assert config.board_enabled_or("irc", false)
+}
+
+test "an unusable board entry keeps the product default and warns" {
+    let (config, notices) = parsed(r#"{"boards": {"irc": "false", "github": 0, "actions": null, " ": true,
+        "github-copilot-agents": false}}"#)
+    // A string is not coerced.
+    assert config.board_enabled("irc")
+    assert config.board_enabled("github")
+    // Null leaves the board active.
+    assert config.board_enabled("actions")
+    assert !config.board_enabled("github-copilot-agents")
+    assert !config.board_enabled_or("irc", false)
+    assert config.board_enabled_or("irc", true)
+    assert !config.board_enabled_or("github", false)
+    assert config.board_enabled_or("github", true)
+    assert !config.board_enabled_or("actions", false)
+    assert config.board_enabled_or("actions", true)
+    notices.sort()
+    let expected: Vec<str> = [
+        "/c/config.json: boards.actions: expected true or false, got null; the product default applies",
+        "/c/config.json: boards.github: expected true or false, got 0; the product default applies",
+        r#"/c/config.json: boards.irc: expected true or false, got "false"; the product default applies"#,
+        "/c/config.json: boards: expected a board id; ignored",
+    ]
+    assert notices == expected
+}
+
+test "a notice repeats at most eighty characters of a value" {
+    let long = "é".repeat(100)
+    let (_, notices) = parsed("""
+        {"autoRefresh":"$long"}
+        """)
+    let expected = "é".repeat(79)
+    assert notices[0] == """
+        /c/config.json: autoRefresh: expected true or false, got "$expected; using true
+        """
+}
+
+test "feature policy preserves choices through graduation and removal" {
+    let config = Config.new()
+    config.features.insert("app.preview", false)
+    let experimental = spec("app.preview", .Experimental, true, true)
+    let stable = spec("app.preview", .Stable, true, true)
+    let removed = spec("app.preview", .Removed, true, true)
+
+    assert !config.feature_enabled(experimental)
+    assert !config.feature_enabled(stable)
+    assert !config.feature_enabled(removed)
+    assert config.features.get_cloned("app.preview") == .Some(false)
+}
+
+test "feature defaults and owners are isolated" {
+    let config = Config.new()
+    config.features.insert("app.preview", true)
+    config.features.insert("board.github.preview", false)
+    config.features.insert("board.irc.preview", true)
+    let app = spec("app.preview", .Experimental, false, true)
+    let board = spec("board.github.preview", .Experimental, false, true)
+    let stable_fixed = spec("board.irc.fixed", .Stable, true, false)
+    let irc = spec("board.irc.preview", .Experimental, false, true)
+    config.features.insert("board.irc.fixed", false)
+    config.boards.insert("github", false)
+
+    assert config.feature_enabled(app)
+    assert !config.feature_enabled(board)
+    assert config.feature_enabled(irc)
+    assert config.feature_enabled(stable_fixed)
+    assert !Config.new().feature_enabled(app)
+    assert config.features.get_cloned("board.github.preview") == .Some(false)
+    assert config.features.get_cloned("board.irc.preview") == .Some(true)
+}
+
+test "disabling a board suspends but does not delete its feature choices" {
+    let feature = spec("board.github.preview", .Experimental, false, true)
+    let malformed = spec("board.github", .Experimental, false, true)
+    let config = Config.new()
+    config.features.insert("board.github.preview", true)
+    config.features.insert("board.github", true)
+    config.boards.insert("github", false)
+
+    assert !config.feature_enabled(feature)
+    assert !config.feature_enabled(malformed)
+    assert config.features.get_cloned("board.github.preview") == .Some(true)
+
+    let _ = config.boards.remove("github")
+    assert config.feature_enabled(feature)
+    assert !config.feature_enabled(malformed)
+}
+
+test "malformed feature entries warn and valid unknown flags survive" {
+    let (config, notices) = parsed(r#"{"features":{"app.pi-chat":true,"board.future.deep.option":false,"bad":true,"app.wrong":"yes","board..empty":false}}"#)
+
+    assert config.features.len() == 2
+    assert config.features.get_cloned("app.pi-chat") == .Some(true)
+    assert config.features.get_cloned("board.future.deep.option") == .Some(false)
+    assert notices.len() == 3
+    assert notices.any({ notice => notice.contains("features.bad") })
+    assert notices.any({ notice => notice.contains("features.app.wrong") })
+    assert notices.any({ notice => notice.contains("board..empty") })
+
+    let (config, notices) = parsed(r#"{"features":[]}"#)
+    assert config.features.is_empty()
+    let expected: Vec<str> = ["/c/config.json: features: expected an object; using the defaults"]
+    assert notices == expected
+}
+
+test "a boards value that is not an object keeps every board" {
+    let (config, notices) = parsed(r#"{"boards": ["irc"]}"#)
+    assert config.boards.is_empty()
+    assert config.board_enabled("irc")
+    let expected: Vec<str> = ["/c/config.json: boards: expected an object; using the defaults"]
+    assert notices == expected
+}
+
+test "a missing file gives the defaults without a notice" {
+    provide { std.sys.MemFs, std.sys.Env.Test, ChatDefault.Live, core.former_ids.Installed.Live } {
+        let (config, notices) = load("/d/config.json")
+        assert config == Config.new()
+        assert notices.is_empty()
+    }
+}
+
+test "an unreadable config file is one notice" {
+    provide { std.sys.MemFs, std.sys.Env.Test, ChatDefault.Live, core.former_ids.Installed.Live } {
+        std.sys.Fs.make_dir_all("/d/config.json")?
+        let (config, notices) = load("/d/config.json")
+        assert config == Config.new()
+        assert notices.len() == 1
+        assert notices[0].message.starts_with("cannot read the file: ")
+    }
+}
+
+test "board settings load without their declared secrets" {
+    provide { std.sys.MemFs, std.sys.Env.Test, ChatDefault.Live, core.former_ids.Installed.Live } {
+        std.sys.Fs.make_dir_all("/d/irc")?
+        std.sys.write_text("/d/irc/config.json", r#"{"server":"irc.example.com","password":"test-only"}"#)?
+        let boards: Vec<BoardSecrets> = [BoardSecrets { id: "irc", keys: ["password"] }]
+        let (config, notices) = load_with_boards("/d/config.json", boards)
+        assert notices.is_empty()
+        let .Some(irc) = config.board_settings.get_cloned("irc") else {
+            assert false
+            return
+        }
+        assert irc.contains("server")
+        assert !irc.contains("password")
+    }
+}
+
+@target(os: "linux")
+test "the config file follows the platform config directory" {
+    provide { product.Naming.Live(.Stable), std.sys.Env.Test } {
+        assert place() == "the config file"
+        std.sys.Env.TestControl.set("HOME", "/home/me")
+        assert path() == .Some("/home/me/.config/subspace/config.json")
+        std.sys.Env.TestControl.set("XDG_CONFIG_HOME", "/cfg")
+        assert place() == "/cfg/subspace/config.json"
+    }
+}
+
+test "archive limit rejects invalid config values without echoing them" {
+    let values: Vec<str> = ["0", "1025", "-1", "1.5", r#""test-only-not-a-number""#, "null"]
+    for value in values {
+        let (_, notices) = parsed("""
+            {"github":{"packageDownloadLimitMiB":$value}}
+            """)
+        // Invalid download limits are not silently accepted.
+        assert notices.any({ notice => notice.contains(": github.packageDownloadLimitMiB: ") })
+        assert !notices.any({ notice => notice.contains("test-only-not-a-number") })
+    }
+}
+
+test "archive limit defaults and inclusive bounds are parsed" {
+    let (config, notices) = parsed("{}")
+    assert notices.is_empty()
+    assert config.github.package_download_limit_mib == 300
+    let limits: Vec<u64> = [1, 300, 1024]
+    for limit in limits {
+        let (config, notices) = parsed("""
+            {"github":{"packageDownloadLimitMiB":$limit}}
+            """)
+        assert notices.is_empty()
+        assert config.github.package_download_limit_mib == limit
+    }
+    let (config, notices) = parsed(r#"{"github":{"packageDownloadLimitMiB":1025}}"#)
+    assert notices.len() == 1
+    assert config.github.package_download_limit_mib == 300
+}

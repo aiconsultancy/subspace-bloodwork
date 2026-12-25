@@ -1,0 +1,45 @@
+/// Owner-only JSON writes and their stable cross-process lock.
+namespace core.state
+
+priv const OWNER_ONLY_DIR_MODE: u32 = 0o700
+
+/// Writes `value` as pretty JSON and syncs the replacement's directory. If that sync fails, the
+/// replacement may already be visible.
+pub fn write_private_json<T: std.Json>(file: str, value: T) needs { std.sys.Fs } fails { std.sys.IoError } {
+    make_private_parent(file)?
+    write_atomic(file, std.json.encode_pretty(value))?
+}
+
+/// Locks a stable sibling of `file`, because the JSON file itself is replaced. The lock is released
+/// when the returned descriptor is closed.
+pub fn lock_private_json(file: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "$file.lock"
+    make_private_parent(path)?
+    reject_non_file(path)?
+    let fd = core.private_file.create(path)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.lock(fd, .Exclusive)?
+    fd
+}
+
+priv fn reject_non_file(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    match try std.sys.Fs.lstat(path) {
+        .Ok(stat) => {
+            if !(stat.kind is .File) { fail std.sys.io(.Invalid, "Invalid JSON lock file.") }
+        },
+        .Err(error) => { if !(error.kind is .NotFound) { fail error.clone() } },
+    }
+}
+
+priv fn make_private_parent(file: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = (try std.path.parent(file)).ok() ?? return
+    make_private_dirs(dir)?
+}
+
+priv fn make_private_dirs(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if dir.is_empty() || std.sys.Fs.exists(dir)? { return }
+    if (try std.path.parent(dir)) is .Ok(above) { make_private_dirs(above)? }
+    if (try std.sys.Fs.create_dir_mode(dir, OWNER_ONLY_DIR_MODE)) is .Err(error) {
+        if !(error.kind is .Exists) { fail error.clone() }
+    }
+}

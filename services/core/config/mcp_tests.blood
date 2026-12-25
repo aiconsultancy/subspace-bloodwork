@@ -1,0 +1,59 @@
+namespace core.config
+
+priv fn parse_text(text: str) -> (Config, Vec<Notice>) {
+    provide { std.sys.Env.Test, ChatDefault.Live, core.former_ids.Installed.Live } {
+        parse(text, "config.json")
+    }
+}
+
+test "parser defaults warns and keeps safe policy" {
+    assert parse_text("{}").0.mcp == McpSettings.new()
+    let (config, notices) = parse_text(r#"{"mcp":{"enabled":true,"bind":"::1","port":7400,"requireToken":true,"groups":{"application":false,"future":true}}}"#)
+    assert notices.is_empty()
+    assert config.mcp.enabled
+    assert "${config.mcp.address()}" == "[::1]:7400"
+    assert !config.mcp.group_enabled("application")
+    let texts: Vec<str> = [
+        r#"{"mcp":{"bind":"localhost"}}"#,
+        r#"{"mcp":{"port":70000}}"#,
+        r#"{"mcp":{"port":0}}"#,
+        r#"{"mcp":{"bind":"0.0.0.0","enabled":true}}"#,
+    ]
+    for text in texts {
+        let (config, notices) = parse_text(text)
+        assert !notices.is_empty()
+        assert (try config.mcp.validate()) is .Ok(_)
+        assert !config.mcp.enabled
+    }
+}
+
+test "defaults are local off and groups are on" {
+    let settings = McpSettings.new()
+    assert !settings.enabled
+    assert !settings.require_token
+    assert settings.group_enabled("application")
+    assert "${settings.address()}" == "127.0.0.1:7331"
+    assert (try settings.validate()) is .Ok(_)
+}
+
+priv fn refused_field(bind: str, port: str, require_token: bool) -> str {
+    try {
+        let _ = McpSettings.validate_fields(bind, port, require_token)?
+        ""
+    } catch {
+        McpFieldError { field, .. } => field.clone(),
+    }
+}
+
+test "draft fields reject bad addresses ports and unsafe policy" {
+    let binds: Vec<str> = ["127.0.0.1", "::1"]
+    let ports: Vec<str> = ["1", "65535"]
+    for bind in binds {
+        for port in ports { assert refused_field(bind, port, false) == "" }
+    }
+    let bad: Vec<str> = ["0", "65536", "70000", "-1", "1.5", ""]
+    for port in bad { assert refused_field("::1", port, false) == "mcp.port" }
+    assert refused_field("localhost", "7331", true) == "mcp.bind"
+    assert refused_field("0.0.0.0", "7331", false) == "mcp.requireToken"
+    assert refused_field("0.0.0.0", "7331", true) == ""
+}

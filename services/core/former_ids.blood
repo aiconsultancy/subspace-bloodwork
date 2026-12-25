@@ -1,0 +1,234 @@
+/// Saved data under a Space's former ids. A product that renames a Space lists the old id in the
+/// Space's `former_ids`; whatever was saved under it is read as the Space's own. The rename happens
+/// in memory, on what was just read, each time: the config parser, the Settings editor and the
+/// state loader apply it, and the per-Space settings file is looked up under a former id when the
+/// Space has none of its own. Nothing is written for it: the files lose their old keys only when
+/// the app next saves them.
+///
+/// Where both ids hold a value, the Space's own wins and the old one is dropped from memory. The
+/// loaders read the former ids the start-up funnel installs with [[Installed.install]], once,
+/// before the first load. Anything parsed before then sees no former ids.
+///
+/// A map of renames is from a former Space id to the Space's id.
+namespace core.former_ids
+
+/// The former ids of this process. Provide [[Installed.Live]] once, in `main`.
+pub shareable service Installed {
+    /// The installed former ids; none before [[Installed.install]].
+    fn renames() -> std.BTreeMap<str, str>
+    /// Makes every later config, Settings and state read in this process map `renames`.
+    fn install(renames: std.BTreeMap<str, str>)
+}
+
+pub layer Installed.Live: Installed {
+    let held: Shared<Mutex<std.BTreeMap<str, str>>> = no_renames()
+
+    fn renames() -> std.BTreeMap<str, str> { held.with_mutex { mut h => h.clone() } }
+    fn install(renames: std.BTreeMap<str, str>) {
+        let next = renames.clone()
+        held.with_mutex { mut h => h = next.clone() }
+    }
+}
+
+priv fn no_renames() -> Shared<Mutex<std.BTreeMap<str, str>>> {
+    Shared.new_mutex<std.BTreeMap<str, str>>(std.BTreeMap.new<str, str>())
+}
+
+/// The former ids `product` declares, each with its Space's id.
+pub fn declared(product: product.Product) -> std.BTreeMap<str, str> {
+    let renames = std.BTreeMap.new<str, str>()
+    for board in product.boards {
+        for former in board.former_ids {
+            renames.insert(former.as_str().to_owned(), board.id.as_str().to_owned())
+        }
+    }
+    renames
+}
+
+/// How a saved key names a Space.
+priv enum Shape {
+    /// The whole key is the id, such as `mcp.groups.<id>`.
+    Whole
+    /// The whole key, without surrounding white space, is the id, as the parser reads `boards`.
+    Trimmed
+    /// `<prefix><id>.<rest>`, such as `board.<id>.<feature>`.
+    Prefixed { prefix: str }
+}
+
+/// The state file's key shapes, in the order they are tried. The namespaces besides a Space's own
+/// (`board`, `notifications`, and `app` for [[ACTIVE_SPACE]]) are among [[product.SAVED_NAMES]],
+/// which no former id may be.
+priv fn state_shapes() -> Vec<Shape> {
+    [.Prefixed(""), .Prefixed("board."), .Prefixed("notifications.")]
+}
+
+/// The state key that holds the active Space's id.
+priv const ACTIVE_SPACE: str = "app.dashboard"
+
+/// The state key of the GitHub account: the Framework owns it inside a namespace a Space also
+/// uses. It never moves, and nothing moves onto it.
+priv const GITHUB_ACCOUNT_KEY: str = "github.activeAccount"
+
+/// `key` as `shape` compares it.
+priv fn normal(key: str, shape: Shape) -> str {
+    match shape {
+        .Trimmed => core.text.trim(key).clone(),
+        .Whole | .Prefixed(_) => key.clone(),
+    }
+}
+
+/// `key` under the Space's id when its shape names a former id.
+priv fn renamed(key: str, renames: std.BTreeMap<str, str>, shape: Shape) -> Option<str> {
+    match shape {
+        .Whole | .Trimmed => renames.get_cloned(normal(key, shape)),
+        .Prefixed(prefix) => {
+            let unprefixed = std.text.strip_prefix(key, prefix) ?? return .None
+            let parts = std.text.split_once(unprefixed, ".") ?? return .None
+            let .Some(to) = renames.get_cloned(parts.before.clone()) else { return .None }
+            .Some("$prefix$to.${parts.after}")
+        },
+    }
+}
+
+/// Each of `keys` that names a former id, with the key it moves to. `owned` keys stay where they
+/// are, and nothing moves onto them.
+priv fn moves(
+    keys: Vec<str>,
+    renames: std.BTreeMap<str, str>,
+    shapes: Vec<Shape>,
+    owned: Vec<str>,
+) -> Vec<(str, str)> {
+    let found: Vec<(str, str)> = []
+    for key in keys {
+        for shape in shapes {
+            if renamed(key, renames, shape) is .Some(to) {
+                if !owned.contains(key) && !owned.contains(to) { found.push((key.clone(), to.clone())) }
+                break
+            }
+        }
+    }
+    found
+}
+
+/// The state file's keys that name a former id, with their new keys. The Framework's own keys stay
+/// where they are.
+pub fn state_moves(keys: Vec<str>, renames: std.BTreeMap<str, str>) -> Vec<(str, str)> {
+    let owned: Vec<str> = [GITHUB_ACCOUNT_KEY]
+    moves(keys, renames, state_shapes(), owned)
+}
+
+/// The Space id the state file's `key` should hold instead of `value`.
+pub fn renamed_value(key: str, value: str, renames: std.BTreeMap<str, str>) -> Option<str> {
+    if key != ACTIVE_SPACE { return .None }
+    renames.get_cloned(value.clone())
+}
+
+/// Moves each of `object`'s keys of `shape` that names a former id, unless a key that `shape` reads
+/// as the Space's own exists, which wins. True when anything changed.
+priv fn rename_keys(
+    mut object: std.BTreeMap<str, std.json.Value>,
+    renames: std.BTreeMap<str, str>,
+    shape: Shape,
+    owned: Vec<str>,
+) -> bool {
+    let shapes: Vec<Shape> = [shape.clone()]
+    let found = moves(object.keys_cloned(), renames, shapes, owned)
+    for (from, to) in found {
+        if object.remove(from.clone()) is .Some(value) {
+            if !object.keys_cloned().any({ key => normal(key, shape) == to }) {
+                object.insert(to.clone(), value.clone())
+            }
+        }
+    }
+    !found.is_empty()
+}
+
+/// Renames the keys of the object at `path` under `root`, when every step is an object.
+priv fn rename_at(
+    mut root: std.BTreeMap<str, std.json.Value>,
+    path: [str],
+    renames: std.BTreeMap<str, str>,
+    shape: Shape,
+    owned: Vec<str>,
+) -> bool {
+    let name = path[0].clone()
+    let .Some(value) = root.get_cloned(name.clone()) else { return false }
+    let .Some(object) = core.config.object_of(value) else { return false }
+    let changed = if path.len() == 1 {
+        rename_keys(mut object, renames, shape, owned)
+    } else {
+        rename_at(mut object, path[1..], renames, shape, owned)
+    }
+    if changed { root.insert(move name, core.config.value_of(object)) }
+    changed
+}
+
+/// Renames `boardOrder`'s former ids. An entry whose Space is already listed is dropped, so no
+/// Space is listed twice.
+priv fn rename_order(mut root: std.BTreeMap<str, std.json.Value>, renames: std.BTreeMap<str, str>) -> bool {
+    let .Some(value) = root.get_cloned("boardOrder") else { return false }
+    let .List(order) = value else { return false }
+    let listed = std.BTreeSet.new<str>()
+    for i in 0..order.len() {
+        if order.get(i).as_str() is .Some(id) { let _ = listed.insert(id.clone()) }
+    }
+    let added = std.BTreeSet.new<str>()
+    let next: Vec<std.json.Value> = []
+    for i in 0..order.len() {
+        let entry = order.get(i).clone()
+        let to = match entry.as_str() { .Some(id) => renames.get_cloned(id.clone()), .None => Option<str>.None }
+        match to {
+            .Some(to) => {
+                if !listed.contains(to) && added.insert(to.clone()) { next.push(std.json.Value.Str(to.clone())) }
+            },
+            .None => next.push(entry.clone()),
+        }
+    }
+    let renamed_order = std.json.Value.List { items: next.items }
+    let changed = renamed_order != value
+    root.insert("boardOrder", move renamed_order)
+    changed
+}
+
+/// Renames the former ids in the config file's `root`: `boards`, `boardOrder`, `board.<id>.*`
+/// features, `mcp.groups` and `commands.aliases`. The Application's shared MCP group is beside the
+/// boards' own, so it never moves and nothing moves onto it. True when anything changed.
+pub fn rename_config(
+    mut root: std.BTreeMap<str, std.json.Value>,
+    renames: std.BTreeMap<str, str>,
+) -> bool {
+    let none: Vec<str> = []
+    let application: Vec<str> = [product.MCP_APPLICATION_GROUP]
+    let changed = rename_order(mut root, renames)
+    if rename_at(mut root, ["boards"], renames, .Trimmed, none) { changed = true }
+    if rename_at(mut root, ["features"], renames, .Prefixed("board."), none) { changed = true }
+    if rename_at(mut root, ["mcp", "groups"], renames, .Whole, application) { changed = true }
+    if rename_at(mut root, ["commands", "aliases"], renames, .Whole, none) { changed = true }
+    changed
+}
+
+/// Space `id`'s settings file in `dir`: its own unless that is known not to exist, then the first of
+/// its former ids' that exists, else its own. A file that cannot be looked up, such as one in a
+/// folder the user cannot search, stays the Space's, so its reader reports the error.
+pub fn board_file(dir: str, id: str, renames: std.BTreeMap<str, str>) -> str needs { std.sys.Fs } {
+    let own = settings_of(dir, id)
+    if !is_absent(own) { return own }
+    for (former, to) in renames.entries_cloned() {
+        if to == id {
+            let file = settings_of(dir, former)
+            if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(file))) is .Ok(_) { return file }
+        }
+    }
+    own
+}
+
+priv fn settings_of(dir: str, id: str) -> str {
+    std.path.join(std.path.join(dir, id), "config.json")
+}
+
+priv fn is_absent(file: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(file)) {
+        .Ok(_) => false,
+        .Err(error) => error.kind is .NotFound,
+    }
+}

@@ -7,7 +7,8 @@ request by itself.
 
 Ported so far: `Secret`, `text`, `features`, `keyed_request`, `task_state`,
 `search`, `palette`, `file_id`, `private_file`,
-`path`, `keychain`, `vault`.
+`path`, `keychain`, `vault`,
+`former_ids`, `state`, `config`.
 
 ## Differences from Rust
 
@@ -139,3 +140,25 @@ test the conversion of `keyring` errors.
   cannot read. Rust reads such a file, or treats it as empty.
 - The file vault cannot save on Windows, because Blood cannot limit a file to its
   owner there.
+
+### former_ids, state and config
+
+- The installed former IDs and the default chat engine are the services
+  `former_ids.Installed` and `config.ChatDefault`. In Rust they are process
+  globals. `main` provides the `Live` layer of each, and `product.Naming.Live`.
+- `state.read_versioned_json` returns `.None` for a missing file, where Rust returns
+  the default value. It fails with `VersionError` for bad content or an unknown
+  version.
+- A state value that is nested deeper than 127 levels makes the file unusable. The
+  file is copied aside before the next save.
+- A state save and `write_atomic` also sync the directory.
+- On Windows `write_atomic`, `write_private_json` and `lock_private_json` fail,
+  because Blood cannot set an access control list.
+- The copy of an unusable state file needs hard links. Without them the save fails.
+- The state and config paths are `.None` when `HOME` (`USERPROFILE` on Windows) is not
+  set, or when the path is not UTF-8.
+- In `config.json`, an escape of half a surrogate pair becomes U+FFFD, and a number
+  such as `1e999` is accepted. Rust refuses the whole file.
+- The detail in `invalid JSON (...)` differs from Rust, and a notice repeats a number
+  as the file has it.
+- `McpSettings` has no JSON codec.

@@ -1,0 +1,42 @@
+namespace core.config
+
+priv fn parsed_acp(text: str) -> (Config, Vec<str>) {
+    provide { std.sys.Env.Test, ChatDefault.Live, core.former_ids.Installed.Live } {
+        let (config, notices) = parse(text, "/c/config.json")
+        (config, ["$notice" for notice in notices])
+    }
+}
+
+test "acp defaults to the opencode preset without overrides" {
+    let (config, notices) = parsed_acp(r#"{"chat":{"engine":"acp"}}"#)
+    assert notices.is_empty()
+    assert config.chat.engine == .Acp
+    assert config.chat.acp.agent == .OpenCode
+    assert config.chat.acp.command == .None
+    assert config.chat.acp.args == .None
+    assert config.chat.acp.env.is_empty()
+}
+
+test "a custom agent reads its command arguments and environment" {
+    let (config, notices) = parsed_acp(r#"{"chat":{"engine":"acp","acp":{"agent":"custom","command":" my-agent ","args":["--acp","-v"],"env":{"AGENT_MODE":"quiet"}}}}"#)
+    assert notices.is_empty()
+    let acp = config.chat.acp.clone()
+    assert acp.agent == .Custom
+    assert acp.command == .Some("my-agent")
+    let args: Vec<str> = ["--acp", "-v"]
+    assert acp.args == .Some(args)
+    assert acp.env.get_cloned("AGENT_MODE") == .Some("quiet")
+}
+
+test "unusable acp values warn and keep the preset" {
+    let (config, notices) = parsed_acp(r#"{"chat":{"acp":{"agent":"cursor","args":["ok",7],"env":{"bad name":"x","1X":"y","GOOD":"z","N":3}}}}"#)
+    assert config.chat.acp.agent == .OpenCode
+    assert config.chat.acp.args == .None
+    assert config.chat.acp.env.len() == 1
+    assert notices.len() == 5
+    assert notices[0].contains("chat.acp.agent")
+    assert notices[1].contains("chat.acp.args")
+    let (config, notices) = parsed_acp(r#"{"chat":{"acp":{"args":"--acp","env":[]}}}"#)
+    assert config.chat.acp.args == .None
+    assert notices.len() == 2
+}

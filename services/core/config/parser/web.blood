@@ -1,0 +1,48 @@
+namespace core.config
+
+priv fn parse_web(mut parser: Parser, found: Option<std.BTreeMap<str, std.json.Value>>) -> WebConfig {
+    let search: Option<std.BTreeMap<str, std.json.Value>> = match found {
+        .Some(web) => section(mut parser, web, "search"),
+        .None => .None,
+    }
+    let allowed_hosts = hosts(mut parser, member(found, "allowedHosts"), "web.allowedHosts")
+    let silent_allowed_hosts = hosts(mut parser, member(found, "silentAllowedHosts"), "web.silentAllowedHosts")
+    let provider = string_at(mut parser, search, "web.search", "provider")
+    let endpoint: Option<str> = match string_at(mut parser, search, "web.search", "endpoint") {
+        .Some(value) => {
+            let url = service_url(value)
+            if url is .None {
+                warn(mut parser, "web.search.endpoint", "must be a plain https URL (no credentials, query or fragment)")
+            }
+            url
+        },
+        .None => .None,
+    }
+    WebConfig { allowed_hosts, silent_allowed_hosts, search: WebSearchConfig { provider, endpoint } }
+}
+
+priv fn hosts(mut parser: Parser, value: Option<std.json.Value>, key: str) -> Vec<str> {
+    let entries = array_at(mut parser, value, key)
+    let hosts: Vec<str> = []
+    for index in 0..entries.len() {
+        let host = core.text.trim(entries[index].as_str() ?? "").clone()
+        if !valid_host_rule(host) {
+            warn(mut parser, "$key[$index]", "expected an exact host or one leading *. label; ignored")
+            continue
+        }
+        let host = std.text.ascii_lower_str(host)
+        if !hosts.contains(host) { hosts.push(host.clone()) }
+    }
+    hosts
+}
+
+priv fn valid_host_rule(value: str) -> bool {
+    let host = if value.starts_with("*.") { value[2..].clone() } else { value.clone() }
+    let labels: Vec<str> = host.split(".")
+    labels.all { label => is_host_label(label) }
+}
+
+priv fn is_host_label(label: str) -> bool {
+    let bytes: [u8] = label
+    !bytes.is_empty() && bytes.all { b => std.text.is_ascii_alnum(b) || b == '-' }
+}

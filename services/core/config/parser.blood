@@ -1,0 +1,158 @@
+namespace core.config
+
+priv struct Parser {
+    file: str
+    notices: Vec<Notice>
+}
+
+priv fn warn(mut parser: Parser, key: str, message: str) {
+    parser.notices.push(Notice { kind: .Warning, file: parser.file.clone(), key: key.clone(), message: message.clone() })
+}
+
+priv fn parse_config(mut parser: Parser, text: str, renames: std.BTreeMap<str, str>) -> Config
+    needs { std.sys.Env, ChatDefault } {
+    let config = product_defaults()
+    let value = try { std.json.Value.parse(text)? } catch {
+        e => {
+            warn(mut parser, "", "invalid JSON ($e); using the defaults")
+            return config
+        },
+    }
+    let .Some(root) = object_of(value) else {
+        warn(mut parser, "", "expected a JSON object; using the defaults")
+        return config
+    }
+    let _ = core.former_ids.rename_config(mut root, renames)
+
+    let chat = section(mut parser, root, "chat")
+    config.chat.engine = chat_engine(mut parser, chat)
+    config.chat.acp = parse_acp(mut parser, chat)
+    let mcp = section(mut parser, root, "mcp")
+    config.mcp = parse_mcp(mut parser, mcp)
+    let web = section(mut parser, root, "web")
+    config.web = parse_web(mut parser, web)
+    config.terminal = section(mut parser, root, "terminal") ?? std.BTreeMap.new<str, std.json.Value>()
+    config.board_order = board_order(mut parser, root.get_cloned("boardOrder"))
+    config.auto_refresh = auto_refresh(mut parser, root.get_cloned("autoRefresh"))
+
+    config.github = parse_github(mut parser, root)
+    config.repos = tracked_repos(mut parser, root.get_cloned("repos"))
+    config.boards = parse_boards(mut parser, root.get_cloned("boards"))
+    config.features = parse_features(mut parser, root.get_cloned("features"))
+    let web_boards = section(mut parser, root, "webBoards")
+    config.web_boards = parse_web_boards(mut parser, web_boards)
+    config
+}
+
+/// The entries of an object that may be absent or null.
+priv fn entries(mut parser: Parser, found: Option<std.json.Value>, key: str) -> std.BTreeMap<str, std.json.Value> {
+    let none = std.BTreeMap.new<str, std.json.Value>()
+    let .Some(value) = found else { return none }
+    if value.is_null() { return none }
+    let .Some(object) = object_of(value) else {
+        warn(mut parser, key, "expected an object; using the defaults")
+        return none
+    }
+    object
+}
+
+/// `boards`: board id to Boolean. An unusable entry leaves the product default in effect, so a typo
+/// never changes a board without a notice.
+priv fn parse_boards(mut parser: Parser, found: Option<std.json.Value>) -> std.BTreeMap<str, bool> {
+    let boards = std.BTreeMap.new<str, bool>()
+    for (id, value) in entries(mut parser, found, "boards").entries_cloned() {
+        let id = core.text.trim(id).clone()
+        if id.is_empty() {
+            warn(mut parser, "boards", "expected a board id; ignored")
+        } else if value.as_bool() is .Some(enabled) {
+            boards.insert(id.clone(), enabled)
+        } else {
+            warn(mut parser, "boards.$id", "expected true or false, got ${show_value(value)}; the product default applies")
+        }
+    }
+    boards
+}
+
+priv fn parse_features(mut parser: Parser, found: Option<std.json.Value>) -> std.BTreeMap<str, bool> {
+    let features = std.BTreeMap.new<str, bool>()
+    for (id, value) in entries(mut parser, found, "features").entries_cloned() {
+        match value.as_bool() {
+            .Some(enabled) => {
+                if core.features.valid_id(id) {
+                    features.insert(id.clone(), enabled)
+                } else {
+                    warn(mut parser, "features.$id", "expected a namespaced feature id, got ${std.json.encode(id)}; ignored")
+                }
+            },
+            .None => warn(mut parser, "features.$id", "expected true or false, got ${show_value(value)}; ignored"),
+        }
+    }
+    features
+}
+
+/// The object at `name` in `root`, or `.None` with a notice under `name` when it is something else.
+priv fn section(
+    mut parser: Parser,
+    root: std.BTreeMap<str, std.json.Value>,
+    name: str,
+) -> Option<std.BTreeMap<str, std.json.Value>> {
+    let .Some(value) = root.get_cloned(name.clone()) else { return .None }
+    if value.is_null() { return .None }
+    let object = object_of(value)
+    if object is .None { warn(mut parser, name, "expected an object; using the defaults") }
+    object
+}
+
+priv fn member(section: Option<std.BTreeMap<str, std.json.Value>>, name: str) -> Option<std.json.Value> {
+    let .Some(object) = section else { return .None }
+    object.get_cloned(name.clone())
+}
+
+/// The trimmed, non-empty string `name` of `section`, whose JSON path is `prefix`.
+priv fn string_at(
+    mut parser: Parser,
+    section: Option<std.BTreeMap<str, std.json.Value>>,
+    prefix: str,
+    name: str,
+) -> Option<str> {
+    let .Some(value) = member(section, name) else { return .None }
+    if value.is_null() { return .None }
+    let .Some(text) = value.as_str() else {
+        warn(mut parser, "$prefix.$name", "expected a string; ignored")
+        return .None
+    }
+    let text = core.text.trim(text).clone()
+    if text.is_empty() { .None } else { .Some(text) }
+}
+
+priv fn array_at(mut parser: Parser, found: Option<std.json.Value>, key: str) -> Vec<std.json.Value> {
+    let items: Vec<std.json.Value> = []
+    let .Some(value) = found else { return items }
+    if value.is_null() { return items }
+    let .Some(list) = list_of(value) else {
+        warn(mut parser, key, "expected an array; ignored")
+        return items
+    }
+    list
+}
+
+priv fn list_of(value: std.json.Value) -> Option<Vec<std.json.Value>> {
+    let .List(list) = value else { return .None }
+    let items: Vec<std.json.Value> = []
+    for i in 0..list.len() { items.push(list.get(i).clone()) }
+    .Some(items)
+}
+
+priv fn tracked_repos(mut parser: Parser, repos: Option<std.json.Value>) -> Vec<str> {
+    let tracked: Vec<str> = []
+    let entries = array_at(mut parser, repos, "repos")
+    for index in 0..entries.len() {
+        let repo = entries[index].as_str()
+        if repo is .Some(repo) && is_repo(repo) {
+            if !tracked.any({ known => std.text.eq_ignore_ascii_case(known, repo) }) { tracked.push(repo.clone()) }
+        } else {
+            warn(mut parser, "repos[$index]", "ignored invalid repo ${show_value(entries[index])}")
+        }
+    }
+    tracked
+}
