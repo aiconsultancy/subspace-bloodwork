@@ -1,0 +1,99 @@
+/// The requests of this folder. None of them follows a redirect on its own.
+namespace client_github.packages
+
+priv const PAGE_SIZE: u64 = 100
+priv const MAX_PAGES: u64 = 10
+priv const JSON_BYTES: u64 = 4 * 1024 * 1024
+priv const MAX_REDIRECTS: u64 = 5
+priv const OCTET_STREAM: str = "application/octet-stream"
+
+/// The hosts that GitHub sends a download to.
+priv const DOWNLOAD_HOSTS: [str; 4] = [
+    "api.github.com", "codeload.github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com",
+]
+
+/// Sends `call` once with the bound credential.
+priv fn send_bound(bound: client_github.BoundRead, call: client_github.internal.Call, stage: Stage) -> client_github.internal.Partial
+    needs { http.Client }
+    fails { core.http.Error } {
+    client_github.internal.attempt(call, .Some(bound.credential.authorization())) catch { cause => fail unreached(stage, cause) }
+}
+
+priv fn read_json<T: std.Json>(
+    bound: client_github.BoundRead,
+    segments: [str],
+    query: [(str, str)],
+    stage: Stage,
+    max_bytes: u64 = JSON_BYTES,
+) -> T needs { http.Client } fails { core.http.Error } {
+    let call = client_github.internal.Call {
+        max_bytes
+        ..client_github.internal.Call.get(client_github.internal.rest_url(bound.api_url, segments, query)?)
+    }
+    let answer = send_bound(bound, call, stage)?
+    if !core.http.status.is_success(answer.status) { fail rejected(stage, answer.status) }
+    match answer.end {
+        .Complete => std.json.decode_bytes<T>(answer.body.view_of()) ?? fail malformed(stage),
+        .Cut => fail too_large(stage),
+        .Broken => fail unreadable(stage),
+    }
+}
+
+/// Every row of a list. It fails above 1,000 rows and does not return a part.
+priv fn read_pages<T: std.Json>(bound: client_github.BoundRead, segments: [str], query: [(str, str)], stage: Stage) -> Vec<T>
+    needs { http.Client }
+    fails { core.http.Error } {
+    let rows: Vec<T> = []
+    for page in 1..=MAX_PAGES {
+        let paged = query.to_vec()
+        paged.push(("per_page", "$PAGE_SIZE"))
+        paged.push(("page", "$page"))
+        let found = read_json<Vec<T>>(bound, segments, paged, stage)?
+        let is_last = found.len() < PAGE_SIZE
+        rows.append_move(found)
+        if is_last { return rows }
+    }
+    fail client_github.invalid("GitHub discovery exceeds 1,000 results. Select a narrower source.")
+}
+
+priv fn bad_redirect() -> core.http.Error {
+    .Network("GitHub returned an invalid package download redirect or exceeded the redirect limit.")
+}
+
+/// Refuses a redirect to a host that GitHub does not use for downloads, unless it is the origin of
+/// the first request.
+priv fn check_redirect(initial: std.url.Url, next: std.url.Url) fails { core.http.Error } {
+    let is_known = DOWNLOAD_HOSTS.any({ host => host == next.host }) || next.origin() == initial.origin()
+    if next.scheme != "https" || !next.userinfo.is_empty() || next.fragment.is_some() || next.port.is_some() || !is_known {
+        fail client_github.internal.failed(core.http.status.FORBIDDEN, "GitHub returned an unapproved download redirect.")
+    }
+}
+
+/// Downloads an archive. Only the first request carries the credential: no redirect does, even when
+/// it leads back to the same origin. The address of a redirect can be signed, so it never reaches an
+/// error.
+priv fn download(bound: client_github.BoundRead, segments: [str], accept: str, limit: DownloadLimit, archive: Archive) -> Vec<u8>
+    needs { http.Client }
+    fails { core.http.Error } {
+    let stage: Stage = .Download
+    let call = client_github.internal.Call {
+        max_bytes: limit_bytes(limit)
+        excess: .Refuse
+        ..client_github.internal.Call.get(client_github.internal.rest_url(bound.api_url, segments, [])?, accept)
+    }
+    let initial = std.url.parse(call.url) ?? fail bad_redirect()
+    let current = initial.clone()
+    let answer = send_bound(bound, call, stage)?
+    for _ in 0..MAX_REDIRECTS {
+        if core.http.status.is_success(answer.status) { return archive_bytes(move answer, limit, archive)? }
+        if answer.status < 300 || answer.status >= 400 { fail rejected(stage, answer.status) }
+        let .Some(location) = answer.headers.get("location") else { fail bad_redirect() }
+        current = current.resolve(location) ?? fail bad_redirect()
+        check_redirect(initial, current)?
+        let next = client_github.internal.Call {
+            max_bytes: limit_bytes(limit), excess: .Refuse, ..client_github.internal.Call.get(current.href(), OCTET_STREAM)
+        }
+        answer = client_github.internal.attempt(next, .None) catch { cause => fail unreached(stage, cause) }
+    }
+    fail bad_redirect()
+}

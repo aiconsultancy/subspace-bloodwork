@@ -29,6 +29,16 @@ pub struct Call {
     pub redirects: u64 = MAX_REDIRECTS
     /// For the call with all its redirects.
     pub timeout_ms: u64 = core.http.TIMEOUT_MS
+    pub excess: Excess = .Cut
+}
+
+/// What a partial read does with a body that GitHub declares larger than the call allows.
+@derive(Copy, Eq)
+pub enum Excess {
+    /// Reads the start.
+    Cut
+    /// Reads nothing. The answer is [[BodyEnd.Cut]] with an empty body.
+    Refuse
 }
 
 pub fn Call.get(url: str, accept: str = JSON, version: str = API_VERSION) -> Call {
@@ -213,27 +223,31 @@ pub fn exchange_partial(credential: core.credentials.Credential, call: Call) -> 
     needs { http.Client, std.sys.Clock }
     fails { core.http.Error } {
     let started = std.sys.Clock.now()
-    let first = request(call, call.url, .Some(credential.authorization()), call.timeout_ms) ?? fail unreachable()
-    let current = read_partial(first, call.max_bytes)?
+    let current = attempt(call, .Some(credential.authorization())) ?? fail unreachable()
     let url = call.url.clone()
     let hops: u64 = 0
     while call.method == .Get && call.redirects > 0 && http.is_redirect(current.status) {
         if hops == call.redirects { fail unreachable() }
         hops += 1
         url = redirect_target(url, current.headers)?
-        let next = request(call, url, .None, time_left(call, started)?) ?? fail unreachable()
-        current = read_partial(next, call.max_bytes)?
+        current = attempt(Call { url: url.clone(), timeout_ms: time_left(call, started)?, ..call.clone() }, .None) ?? fail unreachable()
     }
     current
 }
 
-priv fn read_partial(move request: http.ClientRequest, max_bytes: u64) -> Partial needs { http.Client } fails { core.http.Error } {
+/// Sends `call` once and follows no redirect. The error can hold the address: do not show it.
+pub fn attempt(call: Call, authorization: Option<core.Secret>) -> Partial needs { http.Client } fails { http.ClientError } {
+    let ready = request(call, call.url, authorization, call.timeout_ms) catch {
+        err => fail http.ClientError.Request { method: call.method, url: "", kind: .InvalidHeader(err) },
+    }
     // One byte more shows that there is more.
-    let limit = max_bytes + 1
-    let opened = http.Client.open(request.with_max_response_bytes(limit)) ?? fail unreachable()
+    let limit = call.max_bytes + 1
+    let opened = http.Client.open(ready.with_max_response_bytes(limit))?
     let (status, headers, handle) = http.OpenedResponse.into_parts(move opened)
     defer http.Client.close_body_quiet(move handle)
     let body: Vec<u8> = []
+    let declared = std.num.parse_u64(headers.get("content-length") ?? "") ?? 0
+    if call.excess == .Refuse && declared > call.max_bytes { return Partial { status, headers, body, end: .Cut } }
     let end: BodyEnd = .Complete
     loop {
         let read = try http.Client.read_body(mut handle, std.num.min(CHUNK_BYTES, limit - body.len()))
@@ -243,7 +257,7 @@ priv fn read_partial(move request: http.ClientRequest, max_bytes: u64) -> Partia
         }
         body.push_bytes(chunk.data.view_of())
         if body.len() == limit {
-            body.truncate(max_bytes)
+            body.truncate(call.max_bytes)
             end = .Cut
             break
         }
