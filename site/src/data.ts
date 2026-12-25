@@ -211,6 +211,7 @@ export function changedAreas(files: string[]): string[] {
     files.map((file) => {
       const [first = ""] = file.split("/");
       if (file === ".github/workflows/pages.yml") return "site";
+      if (file.startsWith(".agents/abilities/")) return "abilities";
       return first in areas ? first : "workspace";
     }),
   );
@@ -316,7 +317,7 @@ export interface Ability {
   path: string;
 }
 
-export async function readAbilities(folder = join(root, "abilities")): Promise<Ability[]> {
+export async function readAbilities(folder = join(root, ".agents/abilities")): Promise<Ability[]> {
   const files = await Array.fromAsync(new Glob("*/contract.ts").scan({ cwd: folder, dot: true })).catch(() => []);
   return Promise.all(
     files.sort().map(async (file) => {
@@ -325,7 +326,7 @@ export async function readAbilities(folder = join(root, "abilities")): Promise<A
       return {
         name: file.split("/")[0]!,
         description: description.replace(/\\(.)/g, "$1").replace(/\s+/g, " "),
-        path: `abilities/${file.split("/")[0]}`,
+        path: `.agents/abilities/${file.split("/")[0]}`,
       };
     }),
   );

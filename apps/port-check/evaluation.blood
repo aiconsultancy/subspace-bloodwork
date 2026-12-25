@@ -202,7 +202,7 @@ priv fn Evaluation.addresses(evaluation: Evaluation) -> Vec<str> {
         for item in tool.adoption { add_addresses(item.evidence, mut out) }
         for item in tool.usage {
             // A misspelt name would show as one more ability.
-            out.push("abilities/${item.ability}/contract.ts")
+            out.push(".agents/abilities/${item.ability}/contract.ts")
             add_addresses(item.evidence, mut out)
         }
     }

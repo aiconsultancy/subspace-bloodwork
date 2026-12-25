@@ -24,7 +24,7 @@ the crate name without `subspace-`. The namespace is the same with `_` for `-`:
 | `host/` | The app shell |
 | `spaces/` | Spaces, one folder each |
 | `apps/` | Programs and repository tools |
-| `abilities/` | Files for suco; not Blood packages |
+| `.agents/abilities/` | Abilities for suco; not Blood packages |
 | `site/`, `docs/` | GitHub Pages source; documentation |
 
 `workspace.blood` finds each package by folder. Do not edit it to add one.

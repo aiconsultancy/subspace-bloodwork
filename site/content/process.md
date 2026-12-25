@@ -16,7 +16,7 @@ The agents port the Rust framework at commit `411dc5ea`. Later changes in Subspa
 
 This port is also a test of Suco. The [evaluation](../evaluation/#suco) shows what works and what does not.
 
-Abilities for this repository go in the `abilities` folder. The merged ones are:
+Abilities for this repository go in the `.agents/abilities` folder. The merged ones are:
 
 {{abilities}}
 

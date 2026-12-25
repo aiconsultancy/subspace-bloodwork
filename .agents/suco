@@ -1,19 +1,28 @@
 #!/bin/sh
 # Runs suco for this repository, without its plugin: `.agents/suco list`.
-# It takes the copy in $SUCO_PORT, which has its own home folder, or else the `suco` on
-# your PATH. docs/suco.md has the set-up.
-port=${SUCO_PORT:-/tmp/opencode/suco-port}
-for main in "$port/suco/packages/cli/src/main.ts" "$port/suco/src/main.ts"; do
-  if [ -x "$main" ]; then
-    # The programs that an ability starts keep your cache.
-    XDG_CACHE_HOME=${XDG_CACHE_HOME:-$HOME/.cache}
-    PATH=$HOME/.blood/bin:$PATH
-    SUCO_DATA=${SUCO_DATA:-$port/data}
-    HOME=$port/home
-    export XDG_CACHE_HOME PATH SUCO_DATA HOME
-    exec "$main" "$@"
+# It takes the copy in $SUCO_PORT, or else the `suco` on your PATH. docs/suco.md has the
+# set-up. The copy has its own home folder, because suco loads abilities from there. The
+# programs that an ability starts, such as git, gh and cargo, keep your own settings.
+port=${SUCO_PORT:-/tmp/opencode/suco-bloodwork}
+main=$port/suco/packages/cli/src/main.ts
+if [ -x "$main" ]; then
+  XDG_CACHE_HOME=${XDG_CACHE_HOME:-$HOME/.cache}
+  XDG_CONFIG_HOME=${XDG_CONFIG_HOME:-$HOME/.config}
+  XDG_DATA_HOME=${XDG_DATA_HOME:-$HOME/.local/share}
+  CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}
+  RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}
+  if [ -z "${GIT_CONFIG_GLOBAL:-}" ] && [ -f "$HOME/.gitconfig" ]; then
+    export GIT_CONFIG_GLOBAL="$HOME/.gitconfig"
   fi
-done
+  PATH=$HOME/.blood/bin:$PATH
+  # What suco itself keeps: runs, and which abilities of a project you trust.
+  SUCO_DATA=${SUCO_DATA:-$port/data}
+  XDG_STATE_HOME=$port/home/.local/state
+  HOME=$port/home
+  export XDG_CACHE_HOME XDG_CONFIG_HOME XDG_DATA_HOME CARGO_HOME RUSTUP_HOME PATH
+  export SUCO_DATA XDG_STATE_HOME HOME
+  exec "$main" "$@"
+fi
 if ! command -v suco >/dev/null; then
   echo "suco is not set up here. See docs/suco.md, \"Set up\"." >&2
   exit 127

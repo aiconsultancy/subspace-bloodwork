@@ -99,15 +99,15 @@ test "measured use needs a finding, evidence and one entry for each ability" {
 test "measured use names an ability of the repository" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("repo/docs")?
-        std.sys.Fs.make_dir_all("repo/abilities/gate")?
+        std.sys.Fs.make_dir_all("repo/.agents/abilities/gate")?
         std.sys.write_text("repo/docs/tool.md", "")?
         std.sys.write_text("repo/docs/log.md", "")?
-        std.sys.write_text("repo/abilities/gate/contract.ts", "")?
+        std.sys.write_text("repo/.agents/abilities/gate/contract.ts", "")?
         let used = evaluation([])
         used.tools[0].usage.push(measured())
         assert used.link_problems("repo")? == []
         used.tools[0].usage[0].ability = "gates"
-        assert used.link_problems("repo")? == ["abilities/gates/contract.ts: no such file in this repository"]
+        assert used.link_problems("repo")? == [".agents/abilities/gates/contract.ts: no such file in this repository"]
     }
 }
 
