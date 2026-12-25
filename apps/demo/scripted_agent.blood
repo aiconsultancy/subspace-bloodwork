@@ -1,0 +1,219 @@
+/// A scripted agent that speaks the Agent Client Protocol on standard input and output. It runs no
+/// command, reads no file and uses no network. `demo --agent scripted` starts it.
+///
+/// The first word of a message chooses what it does. See docs/chat.md.
+namespace demo
+
+/// The state of the script. The lines from the app come from another task.
+priv struct Script {
+    next_id: u64 = 100
+    cancelled: bool = false
+    /// The app closed the input.
+    ended: bool = false
+}
+
+priv const ANSWER: str = """
+    ## What the test shows
+
+    This answer comes from a **scripted agent**. It streams *Markdown* in small pieces, as a real agent does.
+
+    1. A list item with `inline code` in it
+    2. An item with a [link](https://example.org/notes)
+       - and a nested item
+
+    ```rust
+    fn main() {
+        println!("a code block keeps its lines");
+    }
+    ```
+
+    | Assay | State |
+    | --- | --- |
+    | T-101 | Done |
+    | T-104 | Failed |
+
+    > A quote, and then the end of the answer.
+    """
+
+/// Runs the scripted agent until its input closes.
+pub fn scripted_agent() needs { std.sys.Stdio, std.tasks.Tasks, std.sys.Clock } {
+    let input = std.sync.Channel.new<str>(64)
+    scope {
+        let reader = fork { read_lines(input) }
+        let script = Script {}
+        script.serve(input)
+        input.close()
+        reader.join_ok()
+    }
+    std.sync.Channel.release(move input)
+}
+
+priv fn read_lines(lines: std.sync.Channel<str>) needs { std.sys.Stdio } {
+    let pending = std.bytes.Bytes.new()
+    loop {
+        let got: Option<u64> = try std.sys.Stdio.read_in(mut pending)
+        let .Some(count) = got else { break }
+        if count == 0 { break }
+        loop {
+            let at = std.bytes.find_byte(pending.view_of(), 0, pending.len(), '\n')
+            if at >= pending.len() { break }
+            let line = std.text.from_utf8_lossy(pending.view_of()[0..at])
+            let rest = pending.view_of()[at + 1..].to_vec()
+            pending.clear()
+            pending.push_bytes(rest)
+            if lines.send(line) is .Err(_) { return }
+        }
+    }
+    lines.close()
+}
+
+priv fn say(record: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$record\n") ?? () }
+
+priv fn Script.receive(mut s: Script, input: std.sync.Channel<str>) -> std.json.Value {
+    let line: Option<str> = try input.recv()
+    match line {
+        .Some(text) => std.json.Value.parse(text) ?? .Null
+        .None => {
+            s.ended = true
+            .Null
+        }
+    }
+}
+
+/// Reads what waits, without waiting for more. Only a cancel can come during a turn.
+priv fn Script.look(mut s: Script, input: std.sync.Channel<str>) {
+    while true {
+        let line: Option<str> = input.try_recv().ok()
+        let .Some(text) = line else { return }
+        if member(std.json.Value.parse(text) ?? .Null, "method") == "session/cancel" { s.cancelled = true }
+    }
+}
+
+priv fn member(value: std.json.Value, name: str) -> str {
+    match value.get_view(name) { .Some(found) => found.as_str() ?? "", .None => "" }
+}
+
+priv fn id_of(value: std.json.Value) -> str {
+    match value.get_view("id") { .Some(found) => found.to_owned().encode(), .None => "null" }
+}
+
+priv fn pause(ms: u64) { let _ = std.sync.WaitFlag.new().wait_timeout(ms * 1_000_000) }
+
+priv fn Script.serve(mut s: Script, input: std.sync.Channel<str>) needs { std.sys.Stdio, std.sys.Clock } {
+    while !s.ended {
+        let record = s.receive(input)
+        let id = id_of(record)
+        match member(record, "method") {
+            "initialize" => say("{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{},\"authMethods\":[]}}")
+            "session/new" => say("{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"sessionId\":\"scripted-1\"}}")
+            "session/prompt" => {
+                s.cancelled = false
+                s.turn(input, prompt_text(record))
+                if s.ended { return }
+                let reason = if s.cancelled { "cancelled" } else { "end_turn" }
+                say("{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"stopReason\":\"$reason\"}}")
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn prompt_text(record: std.json.Value) -> str {
+    let .Some(params) = record.get_view("params") else { return "" }
+    let .Some(prompt) = params.get_view("prompt") else { return "" }
+    let .List { items } = prompt.to_owned() else { return "" }
+    if items.len() == 0 { "" } else { member(items.get(items.len() - 1), "text") }
+}
+
+priv fn update(body: str) needs { std.sys.Stdio } {
+    say("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"scripted-1\",\"update\":$body}}")
+}
+
+priv fn chunk(kind: str, text: str) needs { std.sys.Stdio } {
+    update("{\"sessionUpdate\":\"$kind\",\"content\":{\"type\":\"text\",\"text\":${std.json.encode(text)}}}")
+}
+
+priv fn Script.turn(mut s: Script, input: std.sync.Channel<str>, text: str) needs { std.sys.Stdio, std.sys.Clock } {
+    let words: Vec<str> = text.split(" ")
+    match words[0] {
+        "stream" => s.stream(input, number(words, 1, 200), number(words, 2, 0))
+        "write" => s.ask(input, "Write notes.md", "{\"path\":\"notes.md\",\"text\":\"Ferritin, sample B\"}", "Edited notes.md")
+        "long" => s.ask(input, "Run a command", "{\"command\":\"${"echo padding && ".repeat(12)}rm -r build\"}", "")
+        "hidden" => s.ask(input, "Run a command", "{\"command\":${std.json.encode("ls \u{202e}gnp.x\nrm -r build")}}", "")
+        "fail" => {
+            update("{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"f1\",\"title\":\"Read missing.md\",\"status\":\"in_progress\",\"rawInput\":{\"path\":\"missing.md\"}}")
+            pause(300)
+            update("{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"f1\",\"status\":\"failed\",\"content\":[{\"type\":\"content\",\"content\":{\"type\":\"text\",\"text\":\"missing.md does not exist.\"}}]}")
+            chunk("agent_message_chunk", "I could not read the file.")
+        }
+        "wait" => while !s.cancelled && !s.ended {
+            pause(20)
+            s.look(input)
+        }
+        "ignore" => while !s.ended { pause(50) }
+        "crash" => {
+            std.sys.Stdio.eprintln("scripted-agent: this crash is a part of the script")
+            s.ended = true
+        }
+        _ => {
+            chunk("agent_thought_chunk", "The person wants to see an answer. ")
+            pause(200)
+            s.pieces(input, ANSWER, 12, 25)
+        }
+    }
+}
+
+priv fn number(words: Vec<str>, at: u64, default: u64) -> u64 {
+    if at >= words.len() { return default }
+    let n: Option<u64> = try std.num.parse_u64(words[at])
+    n ?? default
+}
+
+/// Sends `text` in pieces of `size` characters.
+priv fn Script.pieces(mut s: Script, input: std.sync.Channel<str>, text: str, size: u64, ms: u64) needs { std.sys.Stdio } {
+    let piece = ""
+    let count: u64 = 0
+    for ch in text.chars() {
+        piece.push(std.text.from_scalar(ch))
+        count += 1
+        if count < size { continue }
+        chunk("agent_message_chunk", piece)
+        piece = ""
+        count = 0
+        if ms > 0 { pause(ms) }
+        s.look(input)
+        if s.cancelled { return }
+    }
+    if piece != "" { chunk("agent_message_chunk", piece) }
+}
+
+/// Streams `kib` KiB of prose, lists and code. `ms` is the pause between two pieces.
+priv fn Script.stream(mut s: Script, input: std.sync.Channel<str>, kib: u64, ms: u64) needs { std.sys.Stdio } {
+    let sent: u64 = 0
+    let part: u64 = 0
+    while sent < kib * 1024 && !s.cancelled && !s.ended {
+        part += 1
+        let text = "### Part $part\n\nThe reading of sample B is higher than the reading of sample A, so the run needs a second look before anybody uses the result. This paragraph has a normal length and some `code` in it.\n\n- the first point of part $part\n- the second point, which is a little longer than the first one\n\n```text\nassay T-10$part ferritin 41.7\nassay T-10$part haematocrit 0.44\n```\n\n"
+        sent += text.len()
+        s.pieces(input, text, 24, ms)
+    }
+}
+
+/// Asks for permission, and does nothing when it gets it: it only says so.
+priv fn Script.ask(mut s: Script, input: std.sync.Channel<str>, title: str, arguments: str, result: str) needs { std.sys.Stdio } {
+    s.next_id += 1
+    let call = "c${s.next_id}"
+    let head = "\"toolCallId\":\"$call\",\"title\":${std.json.encode(title)},\"rawInput\":$arguments"
+    update("{\"sessionUpdate\":\"tool_call\",\"status\":\"pending\",$head}")
+    say("{\"jsonrpc\":\"2.0\",\"id\":${s.next_id},\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"scripted-1\",\"toolCall\":{$head},\"options\":[{\"optionId\":\"yes\",\"kind\":\"allow_once\",\"name\":\"Allow\"},{\"optionId\":\"no\",\"kind\":\"reject_once\",\"name\":\"Deny\"}]}}")
+    let answer = ""
+    while answer == "" && !s.ended {
+        let record = s.receive(input)
+        if member(record, "method") == "session/cancel" { s.cancelled = true; return }
+        if id_of(record) == "${s.next_id}" { answer = record.encode() }
+    }
+    let allowed = answer.contains("\"optionId\":\"yes\"")
+    let shown = if allowed { result } else { "The person denied it." }
+    update("{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"$call\",\"status\":\"${if allowed { "completed" } else { "failed" }}\",\"content\":[{\"type\":\"content\",\"content\":{\"type\":\"text\",\"text\":${std.json.encode(shown)}}}]}")
+    chunk("agent_message_chunk", if allowed { "Done: you allowed it. The script changed nothing." } else { "I did not do it, because you denied it." })
+}

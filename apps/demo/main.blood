@@ -87,16 +87,30 @@ priv fn saved_app() -> (shell.App<Spaces, SpaceMsg>, shell.Store, core.config.Co
     (move app, store, config)
 }
 
+/// The app with the scripted agent of this program. No choice is saved.
+priv fn scripted_app() -> (shell.App<Spaces, SpaceMsg>, shell.Store, core.config.Config) needs { std.sys.Process } fails { Refused } {
+    let program: Option<str> = try std.sys.Process.self_path()
+    let .Some(command) = program else { fail Refused { text: "cannot find this program" } }
+    let config = core.config.Config.new()
+    config.chat.engine = .Acp
+    config.features.insert(core.features.ACP_CHAT.id.clone(), true)
+    config.chat.acp.agent = .Custom
+    config.chat.acp.command = .Some(command)
+    config.chat.acp.args = .Some(["scripted-agent"])
+    (app_with(shell.Choices {}, config)?, shell.Store.memory(), config)
+}
+
 /// What an agent sees as the version of this app.
 priv const VERSION: str = "0.1.0"
 
 priv const HELP: str = """
     Usage: demo capture [--out DIR] [--scale 1|2] [SCENE...]
-           demo [--space ID] [--item ID] [--theme serum|plasma] [--open palette|settings]
+           demo [--agent scripted] [--space ID] [--item ID] [--theme serum|plasma] [--open palette|settings]
                 [--headless-render FILE --frames N]
 
     Shows the Subspace Bloodwork shell with test data. Settings are saved in the
     bloodwork-demo folder of the user's configuration and state directories.
+    --agent scripted, as the first option, connects the chat to a test agent that runs no command.
     """
 
 /// Applies the command line to `app`.
@@ -144,35 +158,41 @@ pub struct Refused { pub text: str }
 
 pub fn main() -> u8 {
     provide {
-        std.sys.Host, product.Naming.Live(.Stable), core.former_ids.Installed.Live, core.config.ChatDefault.Live,
+        std.sys.Host, ui.WindowHost, product.Naming.Live(.Stable), core.former_ids.Installed.Live, core.config.ChatDefault.Live,
         std.tasks.Tasks = std.tasks.PoolTasks, std.Log.Null, agent.AgentProcesses.Live, agent.ChatApprovals.Live, agent_tools.ChatToolServer.None,
     } {
-        let args = std.os.args()
-        if args.contains("--help") || args.contains("-h") {
-            std.sys.Stdio.write_out(HELP) ?? ()
-            return 0
-        }
-        try {
-            if !args.is_empty() && args[0] == "capture" {
-                provide { ui.WindowHost } { capture_command(args[1..].to_vec())? }
+        // The engine reads the environment on its own task, which needs a copy that does not change.
+        provide { std.sys.Env.Snapshot } {
+            let args = std.os.args()
+            if args.contains("--help") || args.contains("-h") {
+                std.sys.Stdio.write_out(HELP) ?? ()
                 return 0
             }
-            try { product.Naming.configure_data_name(descriptor().id)? } catch { e => fail Refused { text: "$e" } }
-            let (app, store, config) = saved_app()?
-            apply_args(mut app, args)?
-            let code = chat.with_line(agent.AcpSetup { config, version: VERSION }) { line =>
-                // Only this task draws; the engine never reaches the window.
-                provide { ui.WindowHost } {
+            try {
+                if !args.is_empty() && args[0] == "capture" {
+                    capture_command(args[1..].to_vec())?
+                    return 0
+                }
+                if !args.is_empty() && args[0] == "scripted-agent" {
+                    scripted_agent()
+                    return 0
+                }
+                let scripted = args.len() >= 2 && args[0] == "--agent" && args[1] == "scripted"
+                let id = descriptor().id
+                try { product.Naming.configure_data_name(if scripted { "$id-scripted" } else { id })? } catch { e => fail Refused { text: "$e" } }
+                let (app, store, config) = if scripted { scripted_app()? } else { saved_app()? }
+                apply_args(mut app, if scripted { args[2..].to_vec() } else { args })?
+                let code = chat.with_line(agent.AcpSetup { config, version: VERSION }) { line =>
                     shell.run_attended(move app, move store) { mut spaces =>
                         let (msgs, again_ms) = line.attend(mut spaces.chat)
                         shell.Attention { msgs: [SpaceMsg.Chat(m.clone()) for m in msgs], again_ms }
                     }
                 }
+                if code == 2 { std.sys.Stdio.eprintln("demo: could not open a window. See docs/ui-setup.md.") }
+                code
+            } catch {
+                Refused { text } => { std.sys.Stdio.eprintln("demo: $text"); 2 }
             }
-            if code == 2 { std.sys.Stdio.eprintln("demo: could not open a window. See docs/ui-setup.md.") }
-            code
-        } catch {
-            Refused { text } => { std.sys.Stdio.eprintln("demo: $text"); 2 }
         }
     }
 }
