@@ -1,0 +1,17 @@
+namespace core.http
+
+test "plain https urls" {
+    assert (try plain_https_url("https://Service.Example.com:443/api//")) == .Ok("https://service.example.com/api")
+    assert (try plain_https_url("https://service.example.com")) == .Ok("https://service.example.com")
+    assert (try plain_https_url("https://service.example.com:8443/")) == .Ok("https://service.example.com:8443")
+    let bad: Vec<str> = [
+        "", "service.example.com", "http://service.example.com", "https://user@service.example.com",
+        "https://user:pw@service.example.com", "https://service.example.com/?a=1", "https://service.example.com/#top",
+    ]
+    for value in bad { assert (try plain_https_url(value)) is .Err(_) }
+}
+
+test "a backslash is read as a path separator so the host does not change" {
+    assert (try plain_https_url(r"https://service.example.com\@other.example.com")) == .Ok("https://service.example.com/@other.example.com")
+    assert (try plain_https_url("https:///")) is .Err(_)
+}

@@ -5,12 +5,8 @@ Port of the Rust crate `subspace-core`, module by module: `core::text` in Rust i
 the namespace `core.text` here. The package has no user interface and sends no
 request by itself.
 
-Ported so far: `Secret`, `text`, `features`, `keyed_request`, `task_state`,
-`search`, `palette`, `file_id`, `private_file`,
-`path`, `keychain`, `vault`,
-`former_ids`, `state`, `config`, `log`, `run_day_log`,
-`settings`, `copilot_agent_tasks`, `copilot_task_queue`,
-`diagnostics`, `mcp_token`.
+All modules are ported. `executable_tests` is a helper for tests and is part of
+`core.path`.
 
 ## Differences from Rust
 
@@ -244,3 +240,36 @@ test the conversion of `keyring` errors.
 - `read` returns `mcp_token.Error`. It refuses a file larger than 64 KiB, and checks and
   reads the file through one descriptor.
 - On Windows a token cannot be written, because Blood cannot limit a file to its owner.
+
+### http
+
+- This package sends nothing. It has the limits, the error type, the statuses, the
+  retry after HTTP 401 and `RequestLine`, the log record of a request.
+- Rust shares one `ureq` agent. A client here sends through `http.Client` of Blood's
+  `http` package, and `main` provides its layer. A dependency on that package would make
+  every package that uses `core` ask for network access. The parts of the agent are
+  therefore the task of `main`:
+  - No layer writes a `RequestLine` for each request yet.
+  - `HTTPS_PROXY` and `NO_PROXY` have no replacement yet.
+- `RequestLine.new` keeps the host and the path of a URL only.
+- Dropped: `the_shared_agent_builds_once` checks that the `ureq` agent is one object.
+
+### credentials
+
+- `Credentials` has the public fields `signed_in` and `sign_in_offered` in place of the
+  `with_*` methods. `Credentials.system` takes `debug_build`, because Blood has no debug
+  flag.
+- The environment is `std.sys.Env`, and the command-line runner is the service
+  `credentials.Runner`.
+- `Credentials` and `SignedInAccounts` have no lock, so one owner holds each value. An
+  app that shares one keeps it in a `Shared<Mutex<Credentials>>` in a layer.
+- `Runner.System` does not save the path of a tool that it finds.
+- A child process does not get environment variables that are not UTF-8. A tool is
+  stopped with its process group.
+- `GhSignIn` stops `gh` after 20 minutes. `cancel` is an addition.
+- The config folder of `gh` needs `HOME` (`USERPROFILE` on Windows) when no other
+  variable names it. Rust also asks the user database.
+- `CredentialError` is `credentials.Error`.
+- The tests run small scripts in place of `gh`. The real `gh` was not run.
+- Dropped: `request_and_output_debug_never_expose_arguments_or_output`. There is no type
+  for the request, and `Captured` has no `Show`, so neither can be printed.

@@ -10,11 +10,13 @@ priv fn parse_web(mut parser: Parser, found: Option<std.BTreeMap<str, std.json.V
     let provider = string_at(mut parser, search, "web.search", "provider")
     let endpoint: Option<str> = match string_at(mut parser, search, "web.search", "endpoint") {
         .Some(value) => {
-            let url = service_url(value)
-            if url is .None {
-                warn(mut parser, "web.search.endpoint", "must be a plain https URL (no credentials, query or fragment)")
+            match try core.http.plain_https_url(value) {
+                .Ok(url) => .Some(url.clone()),
+                .Err(error) => {
+                    warn(mut parser, "web.search.endpoint", "$error")
+                    .None
+                },
             }
-            url
         },
         .None => .None,
     }

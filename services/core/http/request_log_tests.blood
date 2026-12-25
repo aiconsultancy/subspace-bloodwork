@@ -1,0 +1,31 @@
+namespace core.http
+
+priv fn line(move outcome: Outcome) -> RequestLine {
+    RequestLine {
+        method: "POST",
+        host: "management.azure.com",
+        path: "/subscriptions/x/providers/Microsoft.CostManagement/query",
+        outcome,
+        millis: 843,
+    }
+}
+
+test "a request line names the method host path status and time" {
+    let ok = line(.Status(200))
+    assert ok.message() == "POST management.azure.com /subscriptions/x/providers/Microsoft.CostManagement/query 200 843ms"
+    assert ok.level() == .Debug
+    assert ok.status_text() == "200"
+    let limited = line(.Status(429))
+    assert limited.level() == .Warn
+    let failed = line(.Failed("connection refused"))
+    assert failed.level() == .Warn
+    assert failed.message().ends_with("failed: connection refused 843ms")
+    assert failed.status_text() == "0"
+}
+
+test "a logged url has no query fragment or credentials" {
+    let logged = RequestLine.new("GET", "https://api.example.com/a?token=fixture-secret#frag", .Status(200), 1)
+    assert logged.message() == "GET api.example.com /a 200 1ms"
+    let refused = RequestLine.new("GET", "https://user:fixture-secret@api.example.com/a", .Status(200), 1)
+    assert !refused.message().contains("fixture-secret")
+}

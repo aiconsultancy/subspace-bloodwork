@@ -1,0 +1,26 @@
+namespace core.http
+
+/// The supplied service URL was not a plain HTTPS origin and path.
+@derive(Copy, Eq)
+pub struct InvalidUrl {}
+
+impl std.Show for InvalidUrl {
+    fn show(_error: Self, mut out: str) {
+        out.push("must be a plain https URL (no credentials, query or fragment)")
+    }
+}
+
+/// Checks a service base URL: `https`, no credentials, query or fragment.
+/// Returns the origin and path without a trailing slash.
+pub fn plain_https_url(value: str) -> str fails { InvalidUrl } {
+    let url = try { std.url.parse(value)? } catch { _ => fail InvalidUrl {} }
+    if url.scheme != "https" || !url.userinfo.is_empty() || url.query is .Some(_) || url.fragment is .Some(_) {
+        fail InvalidUrl {}
+    }
+    let port = match url.port { .Some(port) => ":$port", .None => "" }
+    let end = loop (end: u64 = url.path.len()) {
+        if end == 0 || url.path.byte(end - 1) != '/' { break end }
+        continue(end - 1)
+    }
+    "https://${url.host}$port${url.path[0..end]}"
+}
