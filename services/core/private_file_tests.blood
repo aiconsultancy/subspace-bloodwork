@@ -66,3 +66,18 @@ test "a file in memory belongs to its process" {
         assert is_owner_only("/token")?
     }
 }
+
+test "read refuses a file that others can read" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("token")?
+        std.sys.write_text(path, "value")?
+        change_mode(path, 0o640)?
+        assert (try read(path, 100)) is .Err(std.sys.IoError { kind: .Denied, .. })
+        set_owner_only(path)?
+        assert read(path, 100)?.to_str()? == "value"
+        std.sys.Fs.symlink(path, dir.join("link")?)?
+        assert (try read(dir.join("link")?, 100)) is .Err
+    }
+}

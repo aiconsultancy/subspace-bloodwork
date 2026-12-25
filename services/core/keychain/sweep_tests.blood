@@ -1,0 +1,116 @@
+/// The sweep after a delete: best effort, and only ever this account's chunks
+/// under this service.
+namespace core.keychain
+
+/// Saves a long secret under [[ACCOUNT]] and answers its generation.
+priv fn long_store() -> str needs { core.Keychain, core.Keychain.Control, std.sys.Random } fails { Error } {
+    keep(windows(), ACCOUNT, long("a"))?
+    if fields(item_of(ACCOUNT)) is .Some(f) { f.generation.clone() } else { "" }
+}
+
+test "a delete touches nothing of another service or another account" {
+    provide { core.Keychain.Memory(true), CountingRandom } {
+        let generation = long_store()?
+        let other = windows_at("x.app.example")
+        keep(other, ACCOUNT, long("b"))?
+        keep(windows(), "other", long("c"))?
+        let namespace_ = namespace_of(ACCOUNT)
+        let foreign: Vec<str> = [
+            // Credentials no save writes, whose names resemble this account's chunks.
+            "$namespace_$generation/00.$SERVICE",
+            "$namespace_$generation/0.$SERVICE.extra",
+            "x$namespace_$generation/0.$SERVICE",
+            "$namespace_$generation/0/1.$SERVICE",
+            "$namespace_$generation/0.example",
+            "${namespace_in("x.app.example", ACCOUNT)}$generation/0.$SERVICE",
+        ]
+        for target in foreign { insert_target(target, Item.text("fixture-foreign"))? }
+        let before = targets()
+        windows().delete(ACCOUNT)?
+        let after = targets()
+        let removed: Vec<str> = []
+        for target in before {
+            if !after.contains(target) { removed.push(target.clone()) }
+        }
+        let ours: Vec<str> = ["$ACCOUNT.$SERVICE"]
+        for index in 0..5 { ours.push("$namespace_$generation/$index.$SERVICE") }
+        ours.sort()
+        assert removed == ours
+        for target in foreign { assert after.contains(target) }
+        assert held(other, ACCOUNT)? == .Some(long("b"))
+        assert held(windows(), "other")? == .Some(long("c"))
+    }
+}
+
+test "a delete succeeds when the search fails" {
+    // Delete the account's item, read it again, then search.
+    for secret in ["fixture-short", long("a")] {
+        provide { core.Keychain.Memory(true), CountingRandom } {
+            keep(windows(), ACCOUNT, secret)?
+            core.Keychain.Control.fail_step(3, .Error)
+            windows().delete(ACCOUNT)?
+            assert held(windows(), ACCOUNT)? == .None
+            // The chunks wait for the next sign-out.
+            windows().delete(ACCOUNT)?
+            assert names(SERVICE).is_empty()
+        }
+    }
+}
+
+test "a delete skips what it cannot parse read or delete and sweeps the rest" {
+    // After the account's item, its second read and the search, each chunk is
+    // read and then deleted: fail the first chunk's read, then its delete.
+    let failing_steps: Vec<u64> = [4, 5]
+    for step in failing_steps {
+        provide { core.Keychain.Memory(true), CountingRandom } {
+            let generation = long_store()?
+            let namespace_ = namespace_of(ACCOUNT)
+            let strays: Vec<str> = [
+                "",
+                "garbage",
+                "$namespace_$generation/x.$SERVICE",
+                "$namespace_$generation/9.$SERVICE",
+            ]
+            for stray in strays { core.Keychain.Control.stray(stray) }
+            core.Keychain.Control.fail_step(step, .Error)
+            windows().delete(ACCOUNT)?
+            assert names(SERVICE).len() == 1
+            assert held(windows(), ACCOUNT)? == .None
+            windows().delete(ACCOUNT)?
+            assert names(SERVICE).is_empty()
+        }
+    }
+}
+
+test "a credential under a chunks name but without its header survives" {
+    provide { core.Keychain.Memory(true), CountingRandom } {
+        let _ = long_store()?
+        // The exact name a chunk of another generation would have.
+        let name = "${namespace_of(ACCOUNT)}${times("f", 32)}/0"
+        insert(name, Item.text("fixture-foreign"))?
+        windows().delete(ACCOUNT)?
+        assert names(SERVICE) == [name.clone()]
+    }
+}
+
+test "a secret saved under one spelling of the service is swept under another" {
+    provide { core.Keychain.Memory(true), CountingRandom } {
+        keep(windows_at("App.Example"), ACCOUNT, long("a"))?
+        let other = windows_at("app.example")
+        assert held(other, ACCOUNT)? == .Some(long("a"))
+        other.delete(ACCOUNT)?
+        assert targets().is_empty()
+    }
+}
+
+test "a delete keeps the chunks of a secret saved after it began" {
+    provide { core.Keychain.Memory(true), CountingRandom } {
+        let _ = long_store()?
+        // Another process saves just before the sweep reads the account's item.
+        provide { Interloper(2, .Save(long("b"))) } {
+            windows().delete(ACCOUNT)?
+        }
+        assert held(windows(), ACCOUNT)? == .Some(long("b"))
+        assert names(SERVICE).len() == 1 + 5
+    }
+}

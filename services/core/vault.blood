@@ -1,0 +1,166 @@
+/// Where Subspace keeps its saved secrets. Release builds use the system
+/// keychain. Debug builds use an owner-only JSON file beside the state file
+/// instead, unless [[core.vault.USE_KEYCHAIN_ENV]] is set: a debug build is ad
+/// hoc signed, so each rebuild is a new app to the keychain, which asks for
+/// access again or refuses without asking. Capture and test builds never touch
+/// the real keychain either.
+///
+/// Secrets by account name.
+namespace core
+
+/// Where a vault keeps its secrets.
+pub enum VaultHome {
+    Keychain(core.keychain.Secrets)
+    /// An owner-only JSON object of account names and secrets. `.None` is a
+    /// vault with no file: it reads nothing and cannot save.
+    File(Option<str>)
+    /// Kept in memory for this run only, as tests need.
+    Memory
+}
+
+pub struct Vault {
+    pub home: VaultHome
+    priv held: std.BTreeMap<str, Secret> = std.BTreeMap.new()
+}
+
+/// The build's vault: the keychain under `service`, or in a debug build the
+/// owner-only `file`, which belongs beside the state file. Blood has no debug
+/// flag, so the program says whether it is a debug build.
+pub fn Vault.system(debug_build: bool, move service: str, move file: Option<str>) -> Vault
+    needs { std.sys.Env }
+{
+    if debug_build && std.sys.Env.var_bytes(core.vault.USE_KEYCHAIN_ENV).is_none() {
+        Vault { home: .File(file) }
+    } else {
+        Vault { home: .Keychain(core.keychain.Secrets.new(service)) }
+    }
+}
+
+/// An owner-only JSON file of secrets, as debug builds and tests use.
+pub fn Vault.file(move path: str) -> Vault { Vault { home: .File(.Some(path)) } }
+
+pub fn Vault.memory() -> Vault { Vault { home: .Memory } }
+
+pub fn Vault.load(vault: Vault, account: str) -> Option<Secret>
+    needs { Keychain, std.sys.Fs, std.sys.Random } fails { core.vault.Error }
+{
+    match vault.home {
+        .Keychain(secrets) => match try secrets.load(account) {
+            .Ok(found) => found.clone(),
+            .Err(_) => fail core.vault.Error {},
+        },
+        .File(path) => match core.vault.read_file(path)?.get_cloned(account.clone()) {
+            .Some(value) => .Some(Secret.new(value)),
+            .None => .None,
+        },
+        .Memory => vault.held.get_cloned(account.clone()),
+    }
+}
+
+pub fn Vault.save(mut vault: Vault, account: str, secret: Secret)
+    needs { Keychain, std.sys.Fs, std.sys.Random } fails { core.vault.Error }
+{
+    match vault.home {
+        .Keychain(secrets) => if (try secrets.save(account, secret)) is .Err(_) { fail core.vault.Error {} },
+        .File(path) => {
+            let stored = core.vault.read_file(path)?
+            stored.insert(account.clone(), secret.expose().to_owned())
+            core.vault.write_file(path, stored)?
+        },
+        .Memory => vault.held.insert(account.clone(), secret.clone()),
+    }
+}
+
+pub fn Vault.delete(mut vault: Vault, account: str)
+    needs { Keychain, std.sys.Fs, std.sys.Random } fails { core.vault.Error }
+{
+    match vault.home {
+        .Keychain(secrets) => if (try secrets.delete(account)) is .Err(_) { fail core.vault.Error {} },
+        .File(path) => {
+            let stored = core.vault.read_file(path)?
+            let _ = stored.remove(account.clone())
+            core.vault.write_file(path, stored)?
+        },
+        .Memory => { let _ = vault.held.remove(account.clone()) },
+    }
+}
+
+namespace core.vault
+
+/// Debug builds only: set to keep secrets in the system keychain, as a release
+/// build does.
+pub const USE_KEYCHAIN_ENV: str = "SUBSPACE_DEVELOPMENT_USE_KEYCHAIN"
+
+/// The vault could not read or save a secret. No provider details.
+@derive(Copy, Eq, Show)
+pub struct Error {}
+
+/// More than any set of saved secrets needs.
+priv const MAX_FILE_BYTES: u64 = 16_777_216
+
+/// The secrets in the file at `path`. A missing file, or one that is not an
+/// object of strings, holds none. A file that is not owner-only, is a link, or
+/// cannot be read is refused: a save would otherwise replace it.
+priv fn read_file(path: Option<str>) -> std.BTreeMap<str, str>
+    needs { std.sys.Fs, std.sys.Random } fails { Error }
+{
+    let secrets: std.BTreeMap<str, str> = std.BTreeMap.new()
+    let .Some(file) = path else { return secrets }
+    let data = try {
+        core.private_file.read(file, MAX_FILE_BYTES)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { return secrets }
+            fail Error {}
+        },
+    }
+    let stored = try { std.json.decode_secure_map_bytes<str>(data.view_of())? } catch {
+        std.json.Bad { .. } => {
+            data.zeroize()
+            return secrets
+        },
+        // No randomness to key the map: reading "no secrets" would lose them.
+        std.sys.IoError { .. } => fail Error {},
+    }
+    data.zeroize()
+    for key in stored.keys_view() {
+        if stored.get_view(key) is .Some(value) { secrets.insert(key.clone(), value.to_owned()) }
+    }
+    secrets
+}
+
+/// Replaces the file atomically with one that only its owner can read, as
+/// indented JSON with the accounts in order.
+priv fn write_file(path: Option<str>, secrets: std.BTreeMap<str, str>)
+    needs { std.sys.Fs } fails { Error }
+{
+    let .Some(file) = path else { fail Error {} }
+    // Blood cannot set a Windows access control list.
+    if std.os.target() is .Windows { fail Error {} }
+    let text = std.bytes.Bytes.new()
+    text.push_str("{")
+    let first = true
+    secrets.for_each { account, secret =>
+        text.push_str(if first { "\n  " } else { ",\n  " })
+        first = false
+        text.push_str(std.json.encode(account.clone()))
+        text.push_str(": ")
+        text.push_str(std.json.encode(secret.clone()))
+    }
+    text.push_str(if first { "}" } else { "\n}" })
+    let written = try replace(file, text.view_of())
+    text.zeroize()
+    try { written? } catch { std.sys.IoError { .. } => fail Error {} }
+}
+
+priv fn replace(file: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let folder = std.path.parent(file) ?? ""
+    if !folder.is_empty() { std.sys.Fs.make_dir_all(folder)? }
+    let staged = std.sys.AtomicFile.create(file, core.private_file.MODE)?
+    if (try staged.write_all(data)) is .Err(error) {
+        staged.abort()
+        fail error
+    }
+    staged.commit()?
+    core.private_file.set_owner_only(file)?
+}

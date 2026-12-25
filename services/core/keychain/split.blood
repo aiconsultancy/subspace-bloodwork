@@ -1,0 +1,234 @@
+/// Secrets longer than one stored item can hold, split across several items.
+///
+/// The account's own item is the one commit point, for this build and every
+/// earlier one. Text there is always the secret itself, verbatim, as every
+/// earlier build wrote it; a longer secret is chunks under derived names and,
+/// in the account's item, a manifest in bytes that no text write can produce
+/// (`format.blood` has the layout).
+///
+/// A save reads the account's item, writes the new chunks, writes the account's
+/// item, the commit, and then deletes the chunks of the one generation it read.
+/// It never searches the store, so of two saves at once the one that commits
+/// last stays readable and the other's chunks are left over. A delete deletes
+/// the account's item, the commit, and then sweeps, best effort, every chunk of
+/// the account under this service. A load fails, rather than return anything
+/// else, unless the chunks are exactly the pieces a save makes of a secret with
+/// the manifest's length and digest.
+namespace core.keychain
+
+priv struct Chunk {
+    pub name: str
+    pub value: Vec<u8>
+}
+
+/// What a save writes: its chunks by name, then the account's item, which is
+/// the secret itself unless there is a manifest.
+priv struct Plan {
+    pub chunks: Vec<Chunk> = []
+    pub manifest: Option<Vec<u8>> = .None
+}
+
+/// The secret under `account`, or `.None` when there is none.
+pub fn Secrets.load(secrets: Secrets, account: str) -> Option<core.Secret>
+    needs { core.Keychain } fails { Error }
+{
+    match secrets.platform {
+        .Other => load_one(secrets.service, account)?,
+        .Windows => load_split(secrets.service, account)?,
+    }
+}
+
+pub fn Secrets.save(secrets: Secrets, account: str, secret: core.Secret)
+    needs { core.Keychain, std.sys.Random } fails { Error }
+{
+    match secrets.platform {
+        .Other => write_text(secrets.service, account, secret.expose())?,
+        .Windows => save_split(secrets.service, account, secret.expose())?,
+    }
+}
+
+/// Deletes the secret and its chunks; missing ones are not an error.
+pub fn Secrets.delete(secrets: Secrets, account: str) needs { core.Keychain } fails { Error } {
+    match secrets.platform {
+        .Other => core.Keychain.delete(secrets.service, account)?,
+        .Windows => delete_split(secrets.service, account)?,
+    }
+}
+
+priv fn write_text(service: str, account: str, text: str) needs { core.Keychain } fails { Error } {
+    let item = Item.text(text)
+    let written = try core.Keychain.write(service, account, item)
+    item.wipe()
+    written?
+}
+
+priv fn load_one(service: str, account: str) -> Option<core.Secret>
+    needs { core.Keychain } fails { Error }
+{
+    let .Some(item) = core.Keychain.read(service, account)? else { return .None }
+    match item.kind {
+        .Text => {
+            let secret = try secret_from(item.data)
+            item.wipe()
+            .Some(secret?)
+        },
+        .Bytes => {
+            item.wipe()
+            fail .Damaged
+        },
+    }
+}
+
+priv fn secret_from(data: [u8]) -> core.Secret fails { Error } {
+    let text = try { std.text.from_utf8_slice(data)? } catch { std.Malformed { .. } => fail .Damaged }
+    core.Secret.new(move text)
+}
+
+priv fn load_split(service: str, account: str) -> Option<core.Secret>
+    needs { core.Keychain } fails { Error }
+{
+    let prefix = namespace_for(service, account, WINDOWS_ACCOUNT_BYTES)?
+    let .Some(item) = core.Keychain.read(service, account)? else { return .None }
+    let secret = try decode(service, prefix, item)
+    item.wipe()
+    .Some(secret?)
+}
+
+/// Reading the previous item is best effort: one that cannot be read is
+/// replaced, as earlier builds did, and its chunks are left over.
+priv fn save_split(service: str, account: str, secret: str)
+    needs { core.Keychain, std.sys.Random } fails { Error }
+{
+    let prefix = namespace_for(service, account, WINDOWS_ACCOUNT_BYTES)?
+    let previous = live_chunks(service, account, prefix)
+    let plan = plan_for(service, prefix, secret)?
+    let written = try write_plan(service, account, secret, plan)
+    plan.wipe()
+    if written is .Err(error) {
+        abandon(service, account, prefix, plan)
+        fail error
+    }
+    forget(service, previous)
+}
+
+/// Once the account's item is gone the secret is gone, so nothing after that
+/// commit can fail the delete. A delete that reports a failure has succeeded if
+/// the item is gone after all.
+priv fn delete_split(service: str, account: str) needs { core.Keychain } fails { Error } {
+    let prefix = namespace_for(service, account, WINDOWS_ACCOUNT_BYTES)?
+    if (try core.Keychain.delete(service, account)) is .Err {
+        absent(service, account)?
+    }
+    sweep(service, account, prefix)
+}
+
+priv fn plan_for(service: str, prefix: str, secret: str) -> Plan
+    needs { std.sys.Random } fails { Error }
+{
+    if fits(secret, WINDOWS_ITEM_UNITS) { return Plan {} }
+    let generation = generation()?
+    room(service, WINDOWS_TARGET_BYTES)?
+    let ranges = pieces(secret, WINDOWS_PIECE_UNITS)?
+    let bytes: [u8] = secret
+    let chunks: Vec<Chunk> = []
+    for index in 0..ranges.len() {
+        let range = ranges[index]
+        let header = chunk_header(generation, index)
+        let value: Vec<u8> = Vec.with_capacity<u8>(header.len() + range.to - range.from)
+        value.push_bytes(header)
+        value.push_bytes(bytes[range.from..range.to])
+        chunks.push(Chunk { name: chunk_name(prefix, generation, index), value })
+    }
+    let digest = digest(generation, secret)
+    Plan { chunks, manifest: .Some(manifest(generation, ranges.len(), secret.len(), digest)) }
+}
+
+/// Zeroes the chunk values; the names stay.
+priv fn Plan.wipe(mut plan: Plan) {
+    for chunk in mut plan.chunks { std.crypto.Wipe.wipe_in_place(mut chunk.value) }
+}
+
+/// Writes the chunks and then the account's item. The plan's values are intact
+/// until this returns.
+priv fn write_plan(service: str, account: str, secret: str, plan: Plan)
+    needs { core.Keychain } fails { Error }
+{
+    for chunk in plan.chunks {
+        let item = Item { kind: .Text, data: chunk.value.clone() }
+        let written = try core.Keychain.write(service, chunk.name, item)
+        item.wipe()
+        written?
+    }
+    match plan.manifest {
+        .None => write_text(service, account, secret)?,
+        .Some(bytes) => core.Keychain.write(service, account, Item.bytes(bytes))?,
+    }
+}
+
+/// Deletes a failed save's chunks, unless the account's item names them: a
+/// commit that reported a failure may still have landed. When the item cannot be
+/// read the chunks stay, left over at worst.
+priv fn abandon(service: str, account: str, prefix: str, plan: Plan) needs { core.Keychain } {
+    let written: Vec<str> = plan.chunks.map { c => c.name.clone() }
+    // An item that cannot be read may name them all.
+    let live = match try core.Keychain.read(service, account) {
+        .Ok(item) => chunk_names(prefix, item),
+        .Err(_) => written.clone(),
+    }
+    forget(service, unnamed(written, live))
+}
+
+/// Deletes, best effort, every chunk of the account under this service that its
+/// item does not name now and that holds a chunk's header for its name.
+priv fn sweep(service: str, account: str, prefix: str) needs { core.Keychain } {
+    let live = live_chunks(service, account, prefix)
+    let found = (try core.Keychain.find(prefix, service)).ok() ?? []
+    for target in found {
+        let .Some(chunk) = chunk_of(target, prefix, service) else { continue }
+        if live.contains(chunk.name) || !owned(service, chunk) { continue }
+        discard(service, chunk.name)
+    }
+}
+
+priv fn unnamed(names: Vec<str>, live: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for name in names {
+        if !live.contains(name) { out.push(name.clone()) }
+    }
+    out
+}
+
+/// Deletes the named items, ignoring failures: nothing reads them.
+priv fn forget(service: str, names: Vec<str>) needs { core.Keychain } {
+    for name in names { discard(service, name) }
+}
+
+/// A delete whose failure only leaves a chunk that nothing reads.
+priv fn discard(service: str, name: str) needs { core.Keychain } {
+    let _gone = (try core.Keychain.delete(service, name)).is_ok()
+}
+
+/// The chunks the account's item names now; none when it cannot be read.
+priv fn live_chunks(service: str, account: str, prefix: str) -> Vec<str> needs { core.Keychain } {
+    chunk_names(prefix, core.Keychain.read(service, account) ?? .None)
+}
+
+/// The chunks `item` names, if it is a manifest. Wipes the item.
+priv fn chunk_names(prefix: str, move item: Option<Item>) -> Vec<str> {
+    let names: Vec<str> = []
+    let .Some(held) = item else { return names }
+    let manifest: Option<Manifest> = if held.kind is .Bytes { read_manifest(held.data) } else { .None }
+    held.wipe()
+    if manifest is .Some(m) {
+        for index in 0..m.count { names.push(chunk_name(prefix, m.generation, index)) }
+    }
+    names
+}
+
+/// Fails unless a delete that reported a failure removed the item anyway.
+priv fn absent(service: str, account: str) needs { core.Keychain } fails { Error } {
+    if core.Keychain.read(service, account)? is .Some(item) {
+        item.wipe()
+        fail .Unavailable
+    }
+}

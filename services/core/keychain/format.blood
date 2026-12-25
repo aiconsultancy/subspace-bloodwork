@@ -1,0 +1,217 @@
+/// The stored format of a split secret.
+///
+/// The manifest, in the account's own item, is the bytes `0xFF 0xDF`, then
+/// `subspace-keychain/chunks/v2/<generation>/<count>/<length>/<digest>`, 141
+/// bytes in all. `0xFF` never occurs in UTF-8, and read as UTF-16LE the first
+/// code unit is `0xDFFF`, a low surrogate with nothing before it, so no
+/// non-empty prefix of the bytes is text in either encoding; the odd length alone
+/// makes Windows hand them back as bytes. (Zero bytes read back as the empty
+/// password, as they always have.) The generation is 32 random hexadecimal
+/// digits, new for every save; `count` (3 digits) and `length` (9 digits, the
+/// secret's UTF-8 length) are zero-padded; the digest is the SHA-256 of the
+/// generation followed by the secret, in hexadecimal.
+///
+/// Chunk `index` is the text `<generation>/<index>/` and its piece of the
+/// secret, under the derived account name
+/// `subspace-keychain#<scope hash>/<generation>/<index>`. The scope hash is the
+/// first 32 hexadecimal digits of the SHA-256 of
+/// `<service length>:<service><account>`, both with ASCII letters in lower case,
+/// as Windows compares names without case; other letters keep their case, so
+/// names that differ only in the case of a non-ASCII letter do not share chunks.
+/// Derived names are at most 87 bytes, whatever the account. An account
+/// containing a NUL or the marker, in any case, or a service containing a NUL,
+/// is refused.
+namespace core.keychain
+
+/// Windows Credential Manager holds at most 2,560 bytes in one credential
+/// (`CRED_MAX_CREDENTIAL_BLOB_SIZE`) and earlier builds store a password there
+/// as UTF-16, so 1,280 code units. A load accepts only the pieces this and
+/// [[WINDOWS_PIECE_UNITS]] cut, so changing either needs a new version in
+/// [[MANIFEST_PREFIX]].
+priv const WINDOWS_ITEM_UNITS: u64 = 1_280
+/// A chunk's piece of the secret: with its header of at most 37 units, a chunk
+/// stays more than a fifth under [[WINDOWS_ITEM_UNITS]].
+priv const WINDOWS_PIECE_UNITS: u64 = 960
+/// `CRED_MAX_USERNAME_LENGTH`, applied to the account in bytes.
+priv const WINDOWS_ACCOUNT_BYTES: u64 = 513
+/// `CRED_MAX_GENERIC_TARGET_NAME_LENGTH`, applied to `<account>.<service>` in
+/// bytes.
+priv const WINDOWS_TARGET_BYTES: u64 = 32_767
+
+/// Starts every derived account name; no caller's account may contain it.
+priv const MARKER: str = "subspace-keychain#"
+/// The first bytes of a manifest: not UTF-8, and not UTF-16 either.
+priv const MANIFEST_TAG: [u8; 2] = [0xFF, 0xDF]
+priv const MANIFEST_PREFIX: str = "subspace-keychain/chunks/v2/"
+priv const ACCOUNT_DIGITS: u64 = 32
+priv const GENERATION_DIGITS: u64 = 32
+priv const COUNT_DIGITS: u64 = 3
+priv const LENGTH_DIGITS: u64 = 9
+priv const DIGEST_DIGITS: u64 = 64
+/// A secret that needs only one chunk fits in one item.
+priv const MIN_CHUNKS: u64 = 2
+/// The most chunks one secret may use: 240 KiB of ASCII in Windows chunks.
+priv const MAX_CHUNKS: u64 = 256
+/// The longest derived name: the marker, the scope hash, the generation, two
+/// slashes and an index of at most 3 digits.
+priv const MAX_DERIVED_BYTES: u64 = 18 + ACCOUNT_DIGITS + GENERATION_DIGITS + 5
+
+/// A manifest's fields, read back.
+priv struct Manifest {
+    pub generation: str
+    pub count: u64
+    pub length: u64
+    pub digest: str
+}
+
+/// Bytes `from..to` of a secret.
+@derive(Copy)
+priv struct Piece {
+    pub from: u64
+    pub to: u64
+}
+
+/// The prefix of the account's derived names under `service`, unless the
+/// account is longer than `longest` bytes or could be mistaken for one.
+priv fn namespace_for(service: str, account: str, longest: u64) -> str fails { Error } {
+    let lower = std.text.lower(account)
+    let upper = std.text.lower(std.text.upper(account))
+    if account.contains("\0") || service.contains("\0") || lower.contains(MARKER) || upper.contains(MARKER) {
+        fail .Name
+    }
+    if account.len() > longest { fail .TooLarge }
+    let folded = "${service.len()}:${std.text.ascii_lower_str(service)}${std.text.ascii_lower_str(account)}"
+    let hash = std.enc.hex_str(std.crypto.sha256(folded))
+    "${MARKER}${hash[0..ACCOUNT_DIGITS]}/"
+}
+
+/// Fails unless every derived target name, `<chunk>.<service>`, fits in
+/// `longest` bytes.
+priv fn room(service: str, longest: u64) fails { Error } {
+    if MAX_DERIVED_BYTES + 1 + service.len() > longest { fail .TooLarge }
+}
+
+priv fn utf16_units(c: u32) -> u64 { if c >= 0x10000 { 2 } else { 1 } }
+
+priv fn fits(secret: str, units: u64) -> bool {
+    let length: u64 = 0
+    for c in secret.chars() { length += utf16_units(c) }
+    length <= units
+}
+
+/// `secret` in pieces of at most `units` UTF-16 code units, split between
+/// characters. Fails when it needs more than [[MAX_CHUNKS]].
+priv fn pieces(secret: str, units: u64) -> Vec<Piece> fails { Error } {
+    let out: Vec<Piece> = []
+    let start: u64 = 0
+    let length: u64 = 0
+    for (at, c) in secret.char_indices() {
+        if length + utf16_units(c) > units {
+            out.push(Piece { from: start, to: at })
+            start = at
+            length = 0
+        }
+        length += utf16_units(c)
+    }
+    out.push(Piece { from: start, to: secret.len() })
+    if out.len() > MAX_CHUNKS { fail .TooLarge }
+    out
+}
+
+priv fn hex_field(field: str, digits: u64) -> bool {
+    let bytes: [u8] = field
+    bytes.len() == digits && bytes.all { b => std.text.is_ascii_digit(b) || (b >= 'a' && b <= 'f') }
+}
+
+priv fn number_field(field: str, digits: u64) -> Option<u64> {
+    let bytes: [u8] = field
+    if bytes.len() != digits || !bytes.all({ b => std.text.is_ascii_digit(b) }) { return .None }
+    (try std.num.parse_u64(field)).ok()
+}
+
+priv fn read_manifest(bytes: [u8]) -> Option<Manifest> {
+    if bytes.len() < 2 || bytes[0] != MANIFEST_TAG[0] || bytes[1] != MANIFEST_TAG[1] { return .None }
+    let text = (try std.text.from_utf8_slice(bytes[2..])).ok()?
+    let fields = text.strip_prefix(MANIFEST_PREFIX) ?? return .None
+    let parts = fields.split("/")
+    if parts.len() != 4 { return .None }
+    let count = number_field(parts[1], COUNT_DIGITS)?
+    if count < MIN_CHUNKS || count > MAX_CHUNKS { return .None }
+    let length = number_field(parts[2], LENGTH_DIGITS)?
+    // Every piece holds at least one byte.
+    if length < count { return .None }
+    if !hex_field(parts[0], GENERATION_DIGITS) || !hex_field(parts[3], DIGEST_DIGITS) { return .None }
+    .Some(Manifest { generation: parts[0].clone(), count, length, digest: parts[3].clone() })
+}
+
+priv fn zero_padded(value: u64, digits: u64) -> str {
+    let text = "$value"
+    let out = ""
+    for _ in text.len()..digits { out.push("0") }
+    out.push(text)
+    out
+}
+
+priv fn manifest(generation: str, count: u64, length: u64, digest: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(MANIFEST_TAG)
+    out.push_bytes("${MANIFEST_PREFIX}$generation/${zero_padded(count, COUNT_DIGITS)}/${zero_padded(length, LENGTH_DIGITS)}/$digest")
+    out
+}
+
+priv fn digest(generation: str, secret: [u8]) -> str {
+    let hash = std.crypto.Sha256.new()
+    hash.update(generation)
+    hash.update(secret)
+    let out: [u8; 32] = [0u8; 32]
+    hash.finish_into_wipe(mut out)
+    std.enc.hex_str(out)
+}
+
+/// 32 random hexadecimal digits. Fails closed when there is no randomness.
+priv fn generation() -> str needs { std.sys.Random } fails { Error } {
+    let bytes = try { std.sys.Random.bytes(16)? } catch { std.os.Errno { .. } => fail .Unavailable }
+    if bytes.len() != 16 { fail .Unavailable }
+    std.enc.hex_str(bytes)
+}
+
+priv fn chunk_name(prefix: str, generation: str, index: u64) -> str { "$prefix$generation/$index" }
+
+priv fn chunk_header(generation: str, index: u64) -> str { "$generation/$index/" }
+
+/// A chunk that a search found.
+priv struct Found {
+    pub name: str
+    pub header: str
+}
+
+/// The account name of a found `target`, and the header its content must start
+/// with, if the target is exactly, ignoring ASCII case as Windows does, the
+/// target name of one of the namespace's chunks under `service`.
+priv fn chunk_of(target: str, prefix: str, service: str) -> Option<Found> {
+    let folded = std.text.ascii_lower_str(target)
+    let under = std.text.ascii_lower_str(service)
+    let tail = folded.strip_prefix(prefix) ?? return .None
+    let dotted = tail.strip_suffix(under) ?? return .None
+    let rest = dotted.strip_suffix(".") ?? return .None
+    let parts = rest.split_once("/") ?? return .None
+    let index = (try std.num.parse_u64(parts.after)).ok()?
+    if index >= MAX_CHUNKS || !hex_field(parts.before, GENERATION_DIGITS) { return .None }
+    let name = chunk_name(prefix, parts.before, index)
+    if "$name.$under" != folded { return .None }
+    .Some(Found { name, header: chunk_header(parts.before, index) })
+}
+
+priv fn starts_with_bytes(data: [u8], prefix: [u8]) -> bool {
+    data.len() >= prefix.len() && std.crypto.ct_eq_fixed(data[0..prefix.len()], prefix)
+}
+
+/// Whether the item under a found name is a chunk with its header.
+priv fn owned(service: str, chunk: Found) -> bool needs { core.Keychain } {
+    let found = core.Keychain.read(service, chunk.name) ?? .None
+    let .Some(held) = found else { return false }
+    let header: [u8] = chunk.header
+    let ours = held.kind is .Text && starts_with_bytes(held.data, header)
+    held.wipe()
+    ours
+}
