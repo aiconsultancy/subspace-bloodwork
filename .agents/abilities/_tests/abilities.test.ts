@@ -436,9 +436,11 @@ test("port-status gives the state of a crate", async () => {
   rmSync(join(port, "parity.json"));
 
   const { runs } = run("inspect-runs", { ability: "port-status" });
-  // The last one was of a deferred crate, which needs no gate.
-  expect(JSON.stringify(runs[0])).not.toContain("blood-gate");
-  expect(JSON.stringify(runs[1])).toContain("blood-gate");
+  // The last five, and the newest at the end: two without the gate, two with it, and
+  // the one of the deferred crate, which needs no gate.
+  expect(
+    runs.map((one: object) => JSON.stringify(one).includes("blood-gate")),
+  ).toEqual([false, false, true, true, false]);
 });
 
 test.skipIf(FRAMEWORK === "")(
