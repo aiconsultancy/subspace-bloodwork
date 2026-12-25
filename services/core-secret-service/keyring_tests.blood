@@ -105,6 +105,23 @@ test "a locked keyring asks and opens with the right password" {
     }
 }
 
+// Longer than the limit for the connection.
+@tag("slow")
+@timeout(ms: 60000)
+test "a person has time to answer the prompt" {
+    provide { std.sys.Host, TestProcess } {
+        let .Some(session) = start_session(["real", "delay=12000", "right"])? else { return }
+        defer stop(move session)
+        provide { std.sys.Env.Fixed(session_env(session.address)?), LibSecret, Live } {
+            save("ann", "first")?
+            assert ask(mut session, "lock")? == "locked"
+            let started = std.sys.Clock.now()
+            assert load("ann")? == .Some("first")
+            assert std.sys.Clock.now() - started > 11_000_000_000
+        }
+    }
+}
+
 test "a cancelled prompt is an error of its own and changes nothing" {
     provide { std.sys.Host, TestProcess } {
         let answers: Vec<str> = ["real", "cancel", "cancel", "cancel", "cancel", "wrong", "cancel", "right"]
