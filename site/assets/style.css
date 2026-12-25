@@ -9,7 +9,8 @@
   --muted: light-dark(#475855, #9fb1ae);
   --line: light-dark(#b7c5c0, #2b4143);
   --edge: light-dark(#6d817c, #66807e);
-  --fluid: light-dark(#1c5a96, #8cc4ee);
+  --fluid: light-dark(#9a1a2c, #cc343f);
+  --blue: light-dark(#1c5a96, #8cc4ee);
   --copper: light-dark(#8c431a, #e3a070);
   --display: Saira, "Avenir Next Condensed", "Arial Narrow", sans-serif;
   --body: "Atkinson Next", system-ui, sans-serif;
@@ -26,7 +27,7 @@ body { margin: 0; background: var(--bg); color: var(--text); font: 400 1.0625rem
 body > * { max-width: 74rem; margin-inline: auto; padding-inline: var(--side); }
 h1, h2, h3, h4, h5, h6 { font-family: var(--display); font-weight: 600; line-height: 1.15; margin: 0; text-wrap: balance; }
 p, ul, ol, dl, pre, table, figure { margin: 0 0 1rem; }
-a { color: var(--fluid); text-underline-offset: .18em; text-decoration-thickness: 1px; }
+a { color: var(--blue); text-underline-offset: .18em; text-decoration-thickness: 1px; }
 a:hover { text-decoration-thickness: 2px; }
 code, pre { font-family: var(--code); font-size: .875em; }
 code { overflow-wrap: anywhere; }
@@ -41,6 +42,7 @@ main:focus { outline: none; }
 .line { stroke-width: 3.2; stroke-linecap: round; stroke-linejoin: round; }
 .fluid { fill: var(--fluid); stroke: none; }
 .ring circle.fluid { fill: var(--fluid); stroke: none; }
+.tick { fill: none; stroke: var(--bg); stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
 
 /* Header */
 header { display: grid; grid-template-columns: 1fr auto; align-items: end; gap: .75rem 1rem; padding-top: 1.25rem; }
@@ -69,7 +71,7 @@ li::marker { color: var(--muted); }
 .notice { border: 1px dashed var(--edge); padding: .75rem 1rem; color: var(--muted); }
 pre { background: var(--raised); border: 1px solid var(--line); padding: .875rem 1rem; overflow-x: auto; line-height: 1.5; max-width: none; }
 pre code { overflow-wrap: normal; font-size: 1em; }
-pre b { font-weight: 600; color: var(--fluid); }
+pre b { font-weight: 600; color: var(--blue); }
 pre i { font-style: normal; color: var(--muted); }
 pre q { quotes: none; color: var(--copper); }
 .scroll { overflow-x: auto; max-width: none; margin-bottom: 1rem; }
@@ -122,7 +124,7 @@ tr:target th, tr:target td { background: var(--raised); box-shadow: inset 0 -2px
 .filters p { display: flex; align-items: center; justify-content: space-between; margin: 0; min-height: 2.75rem; }
 input, select { display: block; width: 100%; height: 2.875rem; margin-top: .25rem; padding: 0 .75rem; font: 400 1.0625rem var(--body); color: var(--text); background: var(--raised); border: 1px solid var(--edge); border-radius: 3px; }
 ::placeholder { color: var(--muted); opacity: 1; }
-.filters button { min-height: 2.75rem; padding: 0; border: 0; background: none; color: var(--fluid); font: inherit; text-decoration: underline; text-underline-offset: .18em; cursor: pointer; }
+.filters button { min-height: 2.75rem; padding: 0; border: 0; background: none; color: var(--blue); font: inherit; text-decoration: underline; text-underline-offset: .18em; cursor: pointer; }
 .day { margin-top: 1.5rem; }
 .day > h2 { font-size: 1.125rem; color: var(--muted); padding-bottom: .5rem; border-bottom: 1px solid var(--edge); }
 .entries { list-style: none; margin: 0 0 1rem; padding: 0; }
