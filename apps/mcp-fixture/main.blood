@@ -1,0 +1,64 @@
+namespace mcp_fixture
+
+@derive(std.Json)
+@std.Json(tag: "action", rename_all: "snake_case", deny_unknown_fields)
+priv enum EchoRequest {
+    Echo { text: str }
+}
+
+@derive(std.Json)
+@std.Json(tag: "action", rename_all: "snake_case", deny_unknown_fields)
+priv enum NoteOperation {
+    Note { body: str }
+}
+
+/// `echo_read` answers with its text. `notes_write` takes 20 ms for each note and keeps nothing.
+priv layer FixtureTools: agent_tools.Tools needs { agent_tools.Tools, agent_tools.Approval, agent_tools.CallMonitor } {
+    fn specs() -> Vec<agent_tools.ToolSpec> {
+        agent_tools.listed(agent_tools.Tools.specs(), [
+            agent_tools.fixture.read_tool("fixture", "echo_read"),
+            agent_tools.ToolSpec { access: .Write, approval: .PerCall, ..agent_tools.fixture.read_tool("fixture", "notes_write") },
+        ])
+    }
+    fn call(name: str, invocation: agent_tools.Invocation) -> std.json.Value fails { agent_tools.Error } {
+        match name {
+            "echo_read" => agent_tools.read_call<EchoRequest>(invocation, { request =>
+                let EchoRequest.Echo { text } = request
+                agent_tools.schema.object_of([("text", agent_tools.schema.string(text))])
+            })?,
+            "notes_write" => agent_tools.write_batch<NoteOperation, bool>(
+                invocation,
+                { _operations => () },
+                { _operations => true },
+                { _operations, _prepared => "" },
+                { _operations => false },
+                { _index, operation, _prepared =>
+                    let _ = std.sync.WaitFlag.new().wait_timeout(20_000_000)
+                    let NoteOperation.Note { body } = operation
+                    .Ok(agent_tools.schema.object_of([("body", agent_tools.schema.string(body))]))
+                },
+            )?,
+            _ => agent_tools.Tools.call(name, invocation)?,
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp_server.CallWatch.Live, agent_tools.Approval.Unattended,
+        agent_tools.WebReader.Denied, mcp_server.SearchTools.None, agent_tools.Tools.None, FixtureTools,
+    } {
+        let boards: [mcp_server.Board; 1] = [mcp_server.Board { id: "fixture", title: "Fixture", description: "Made-up notes", help: "# Fixture" }]
+        let catalog = mcp_server.GroupedCatalog.build(boards, [], core.config.McpSettings.new()) catch { error => return failed("$error") }
+        let identity = mcp_server.Identity { name: "fixture", title: "Fixture", version: "1.0.0" }
+        let server = mcp_server.ToolServer.new(catalog.served_catalog(), identity, .External)
+        defer server.close()
+        mcp_server.serve_stdio(server) catch { error => return failed("$error") }
+        0
+    }
+}
+
+priv fn failed(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(message)
+    1
+}

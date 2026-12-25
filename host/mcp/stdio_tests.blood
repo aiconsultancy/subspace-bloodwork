@@ -172,7 +172,9 @@ test "a client cancels a write while the server still answers others" {
             pipe.send(r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1,"reason":"stop"}}"#)
             let listed = pipe.call(3, "tools/list", meta())
             Gate.open()
-            pipe.send(request(4, "tools/list", meta()))
+            // A write that nobody cancels runs both operations, and gives the first one time to go on.
+            for _ in 0..50 { nap() }
+            pipe.send(request(4, "tools/call", "${meta()},$TWO_NOTES"))
             let kept: Vec<std.json.Value> = [echoed, listed]
             kept.append_move(pipe.until_response(4))
             kept
@@ -181,7 +183,9 @@ test "a client cancels a write while the server still answers others" {
         assert at(got[1], "result/tools").len() == 2
         // A cancelled request gets no answer, so the next message is that of request 4.
         assert got.len() == 3
-        assert Gate.arrived() == 1
+        assert at(got[2], "result/structuredContent/results/1/success").encode() == "true"
+        // One operation of the cancelled write, and two of the other.
+        assert Gate.arrived() == 3
     } }
 }
 
