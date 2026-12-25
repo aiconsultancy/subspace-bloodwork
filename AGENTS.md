@@ -70,7 +70,10 @@ package:
   name. Extra Blood tests do not count.
 - `note` gives the reason. Each status except `todo` and a complete `ported`
   needs one.
-- `vendored` holds copies of other projects. Totals do not include them.
+- `vendored` holds copies of other projects: `vendor/*`, and each folder in a
+  `vendor` folder of a crate. Neither the totals nor the crate that holds a copy
+  count it. A copy is `replaced` only when its note names a confirmed Blood
+  replacement; until then it is `todo`.
 
 `port-check parity` fails when a claim and the packages disagree. With a checkout
 of the Rust source it also checks the numbers and lists the tests still to port:

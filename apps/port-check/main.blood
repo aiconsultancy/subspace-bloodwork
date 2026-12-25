@@ -40,7 +40,7 @@ priv fn check_parity(root: str, source: Option<str>) -> (str, bool)
     let report = ""
     if source is .Some(rust) {
         let crates: Vec<Crate> = []
-        for folder in crate_folders(rust)? { crates.push(read_crate(rust, folder)?) }
+        for folder in source_folders(rust)? { crates.push(read_crate(rust, folder)?) }
         for problem in parity.source_problems(crates, packages) { problems.push(problem.clone()) }
         for found in crates {
             for package in packages {

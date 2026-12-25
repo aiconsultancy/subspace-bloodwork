@@ -55,9 +55,9 @@ test "a crate, a source and a target are listed once" {
         "subspace-web: services/web is listed twice",
         "subspace-web: services/web is the target of two crates",
     ]
-    let vendored = Row { target: .None, package: .None, status: .Dropped, ported_tests: 0, note: "why", ..row() }
-    let mixed = Parity { crates: [], vendored: [vendored], ..claims(row()) }
-    assert mixed.problems([]) == ["subspace-web: a vendored crate must be replaced"]
+    let vendored = Row { target: .None, package: .None, source: "vendor/web", status: .Replaced, ported_tests: 0, note: "why", ..row() }
+    let mixed = Parity { crates: [], vendored: [vendored.clone(), vendored], ..claims(row()) }
+    assert mixed.problems([]) == ["subspace-web: listed twice", "subspace-web: vendor/web is listed twice"]
 }
 
 test "test names match titles, once for each title" {
@@ -76,7 +76,7 @@ test "numbers are checked against the Rust crates" {
     assert claims(row()).source_problems(wrong, [web_package()]) == [
         "subspace-web: has 4 Rust lines, not 3",
         "subspace-web: has 3 Rust tests, not 2",
-        "services/new: a Rust crate that parity.json does not list",
+        "services/new: Rust source that parity.json does not list",
     ]
     let renamed = [Package { tests: ["one", "another"], ..web_package() }]
     assert claims(row()).source_problems(right, renamed) == [
@@ -96,7 +96,7 @@ test "the command fails on a false claim and passes once it is true" {
         std.sys.write_text("repo/services/web/more_tests.blood", "test \"two words\" {}\n")?
         let (fixed, passes) = check_parity("repo", .None)?
         assert passes
-        assert fixed == "parity: 1 crates: 1 ported, 0 partial, 0 replaced or dropped; 2 of 2 tests ported\n"
+        assert fixed == "parity: 1 crates, 3 Rust lines: 1 ported, 0 partial, 0 replaced or dropped; 2 of 2 tests ported\n"
     }
 }
 
@@ -106,4 +106,52 @@ test "parity.json refuses a field it does not know" {
     let extra = text.replace("\"rust_lines\":3", "\"rust_lines\":3,\"blood_lines\":3")
     assert extra != text
     assert (try std.json.decode<Parity>(extra)) is .Err
+}
+
+test "a vendored copy is listed on its own, outside the totals" {
+    let editor = Row {
+        name: "editor",
+        source: "services/web/vendor/editor",
+        target: .None,
+        package: .None,
+        rust_lines: 40,
+        rust_tests: 5,
+        ported_tests: 0,
+        status: .Todo,
+        note: "No replacement is confirmed.",
+    }
+    let parity = Parity { vendored: [editor.clone()], ..claims(row()) }
+    assert parity.problems([web_package()]) == []
+    assert parity.summary() == "1 crates, 3 Rust lines: 1 ported, 0 partial, 0 replaced or dropped; 2 of 2 tests ported; not counted: 1 vendored copies, 40 Rust lines, 1 without a replacement"
+
+    let cases: Vec<(Row, str)> = [
+        (Row { note: "", ..editor.clone() }, "editor: a vendored todo needs a note"),
+        (Row { status: .Dropped, ..editor.clone() }, "editor: a vendored copy must be replaced or todo"),
+        (Row { source: "services/editor", ..editor.clone() }, "editor: services/editor is not in a vendor folder"),
+    ]
+    for case in cases {
+        assert Parity { vendored: [case.0.clone()], ..claims(row()) }.problems([web_package()]) == [case.1.clone()]
+    }
+    assert claims(editor).problems([]) == ["editor: services/web/vendor/editor is vendored, so it belongs in `vendored`"]
+}
+
+test "a crate that counts its vendored copy fails against the source" {
+    provide { std.sys.MemFs } {
+        write_rust_workspace("rust")?
+        std.sys.Fs.make_dir_all("repo")?
+        let crate = Row { rust_lines: 5, ported_tests: 0, status: .Todo, ..row() }
+        let root = Row { name: "root", source: "src", target: .None, package: .None, rust_lines: 0, rust_tests: 0, ported_tests: 0, status: .Dropped, note: "why" }
+        let editor = Row { name: "editor", source: "services/web/ui/vendor/editor", rust_lines: 3, rust_tests: 1, status: .Todo, ..root.clone() }
+        let base = Row { name: "base", source: "vendor/base", rust_lines: 1, status: .Replaced, ..root.clone() }
+        let parity = Parity { crates: [root, crate], vendored: [editor, base], ..claims(row()) }
+        std.sys.write_text("repo/parity.json", std.json.encode(parity))?
+        let (report, passed) = check_parity("repo", .Some("rust"))?
+        assert !passed
+        assert report.starts_with("parity: subspace-web: has 2 Rust lines, not 5\nparity: subspace-web: has 1 Rust tests, not 2\nparity: 2 crates")
+        parity.crates[1].rust_lines = 2
+        parity.crates[1].rust_tests = 1
+        std.sys.write_text("repo/parity.json", std.json.encode(parity))?
+        let (_, passes) = check_parity("repo", .Some("rust"))?
+        assert passes
+    }
 }

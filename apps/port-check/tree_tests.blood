@@ -56,3 +56,27 @@ test "packages are read one level below each layer" {
         assert packages == [Package { folder: "services/web", manifest: Manifest { name: "web", deps: [] }, tests: ["one", "two"] }]
     }
 }
+
+/// A Rust workspace whose crate `services/web` holds a vendored editor two folders down.
+priv fn write_rust_workspace(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$root/src")?
+    std.sys.Fs.make_dir_all("$root/services/web/src")?
+    std.sys.Fs.make_dir_all("$root/services/web/ui/vendor/editor/src")?
+    std.sys.Fs.make_dir_all("$root/vendor/base/src")?
+    std.sys.write_text("$root/services/web/Cargo.toml", "")?
+    std.sys.write_text("$root/services/web/src/lib.rs", "#[test]\nfn one() {}\n")?
+    std.sys.write_text("$root/services/web/ui/vendor/editor/src/lib.rs", "#[test]\nfn two() {}\n// three\n")?
+    std.sys.write_text("$root/vendor/base/Cargo.toml", "")?
+    std.sys.write_text("$root/vendor/base/src/lib.rs", "// base\n")?
+}
+
+test "a crate does not count the copies in its vendor folder" {
+    provide { std.sys.MemFs } {
+        write_rust_workspace("rust")?
+        assert source_folders("rust")? == ["src", "services/web/ui/vendor/editor", "services/web", "vendor/base"]
+        assert read_crate("rust", "services/web")? == Crate { folder: "services/web", lines: 2, tests: ["one"] }
+        let editor = "services/web/ui/vendor/editor"
+        assert read_crate("rust", editor)? == Crate { folder: editor, lines: 3, tests: ["two"] }
+        assert read_crate("rust", "vendor/base")?.lines == 1
+    }
+}
