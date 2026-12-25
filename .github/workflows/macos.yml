@@ -65,12 +65,14 @@ jobs:
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         # They pass where there is no Linux keyring, and say so in their output.
         run: |
-          blood test services/core-secret-service --skip-tag slow --show-output 2>&1 | tee target/macos/keyring.txt
+          blood test services/core-secret-service --show-output 2>&1 | tee target/macos/keyring.txt
           echo "not run: $(grep -c 'not run:' target/macos/keyring.txt)"
       - name: Try TLS with a local server, and GitHub without a token
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: |
           blood build github_read.main -o target/github-read
+          # macos-15 has OpenSSL 1.1.1 first on its PATH, which is too old for the script.
+          export PATH="$(brew --prefix openssl@3)/bin:$PATH"
           openssl version
           ./scripts/live-github.py --only-tls 2>&1 | tee target/macos/tls.txt
       - name: Build the demo
