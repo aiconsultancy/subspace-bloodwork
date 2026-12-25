@@ -1,0 +1,188 @@
+/// The tools of the running app for its chats. Each chat session gets a token of its own for one endpoint on
+/// this computer, and its writes ask on the card of that chat. This does not depend on the MCP server of
+/// Settings.
+namespace mcp_server
+
+/// How long a chat waits for the endpoint when the app starts.
+priv const START_TIMEOUT_NS: u64 = 5_000_000_000
+priv const START_POLL_NS: u64 = 5_000_000
+
+/// Which chats may use the endpoint. The program provides [[ChatLeases.Live]] one time, around the chat engine
+/// and [[serve_chat_tools]].
+pub shareable service ChatLeases {
+    /// A new token for `chat` opens the endpoint. Waits until the endpoint listens. Answers with the lease and
+    /// the address.
+    fn grant(chat: u64, token: core.Secret) -> (u64, str) fails { agent_tools.Error }
+    /// The token opens nothing any more, and the calls of its chat are cancelled.
+    fn revoke(lease: u64)
+    fn started(port: u16, move handle: http.ServerHandle, move steps: std.sync.Sink<Step>)
+    /// The endpoint ended, or never began. `reason` is for the chats that ask for it later.
+    fn ended(reason: str)
+    /// Ends the endpoint and cancels each call.
+    fn stop()
+}
+
+priv struct ChatLease {
+    lease: u64
+    chat: u64
+    token: core.Secret
+    window: RateWindow = RateWindow {}
+}
+
+/// The endpoint while it runs.
+priv struct Listening {
+    port: u16
+    handle: http.ServerHandle
+    steps: std.sync.Sink<Step>
+}
+
+priv struct LeaseBook {
+    leases: Vec<ChatLease>
+    listening: Option<Listening>
+    /// Why there is no endpoint any more.
+    ended: Option<str>
+    /// Requests without a valid token have a limit of their own, so they cannot use up that of a chat.
+    strangers: RateWindow
+}
+
+priv fn new_lease_book() -> std.sync.Mutex<LeaseBook> {
+    std.sync.Mutex.new(LeaseBook { leases: [], listening: .None, ended: .None, strangers: RateWindow {} })
+}
+
+priv fn close_lease_book(move book: std.sync.Mutex<LeaseBook>) {
+    let LeaseBook { listening, .. } = std.sync.Mutex.into_inner(move book)
+    release_listening(move listening)
+}
+
+priv fn release_listening(move listening: Option<Listening>) {
+    match move listening {
+        .Some(running) => {
+            let Listening { handle, steps, .. } = move running
+            http.ServerHandle.release(move handle)
+            std.sync.Sink.release(move steps)
+        },
+        .None => (),
+    }
+}
+
+/// The lease of `token`. It compares with every lease, so the time does not tell which one is close.
+priv fn lease_of(book: LeaseBook, token: Option<str>) -> Option<u64> {
+    let presented = token.clone() ?? return .None
+    let found: Option<u64> = .None
+    for i in 0..book.leases.len() { if is_token(presented, book.leases[i].token) { found = .Some(i) } }
+    found
+}
+
+/// Sends `step` to the endpoint, when it runs.
+priv fn tell_endpoint(book: LeaseBook, move step: Step) {
+    match book.listening {
+        .Some(running) => { let _ = running.steps.send(step) },
+        .None => (),
+    }
+}
+
+pub layer ChatLeases.Live: ChatLeases, Gatekeeper needs { std.sys.Clock } {
+    let book: std.sync.Mutex<LeaseBook> = new_lease_book()
+    defer close_lease_book(move book)
+
+    fn grant(chat: u64, token: core.Secret) -> (u64, str) fails { agent_tools.Error } {
+        let lease = std.sync.next_unique_id()
+        let deadline = std.sys.Clock.now().saturating_add(START_TIMEOUT_NS)
+        loop {
+            let (port, ended): (Option<u16>, Option<str>) = book.with { mut b =>
+                let port: Option<u16> = match b.listening { .Some(running) => .Some(running.port), .None => .None }
+                if port is .Some(_) { b.leases.push(ChatLease { lease, chat, token: token.clone() }) }
+                (port, b.ended.clone())
+            }
+            if port is .Some(open) { return (lease, "http://127.0.0.1:$open$ENDPOINT") }
+            if ended is .Some(reason) { fail no_chat_tools(reason) }
+            if std.sys.Clock.now() >= deadline { fail no_chat_tools("the endpoint did not start") }
+            let _ = std.sync.WaitFlag.new().wait_timeout(START_POLL_NS)
+        }
+    }
+    fn revoke(lease: u64) {
+        book.with { mut b =>
+            b.leases.retain { known => known.lease != lease }
+            tell_endpoint(b, .Revoked { lease })
+        }
+    }
+    fn started(port: u16, move handle: http.ServerHandle, move steps: std.sync.Sink<Step>) {
+        let before = book.with { mut b =>
+            b.ended = .None
+            std.mem.replace<Option<Listening>>(mut b.listening, .Some(Listening { port, handle: move handle, steps: move steps }))
+        }
+        release_listening(move before)
+    }
+    fn ended(reason: str) {
+        let before = book.with { mut b =>
+            b.ended = .Some(reason.clone())
+            b.leases = []
+            std.mem.replace<Option<Listening>>(mut b.listening, .None)
+        }
+        release_listening(move before)
+    }
+    fn stop() {
+        book.with { mut b =>
+            b.leases = []
+            match b.listening {
+                .Some(running) => {
+                    running.handle.shutdown()
+                    let _ = running.steps.send(.End { failure: .None })
+                },
+                .None => (),
+            }
+        }
+    }
+    fn admit(token: Option<str>) -> Admission {
+        let now = std.sys.Clock.now()
+        book.with { mut b =>
+            match lease_of(b, token) {
+                .Some(at) => if allow_request(mut b.leases[at].window, now) { .Admitted } else { .Limited },
+                .None => if allow_request(mut b.strangers, now) { .Unauthorized } else { .Limited },
+            }
+        }
+    }
+    fn visitor(token: Option<str>) -> Option<Visitor> {
+        book.with { mut b =>
+            match lease_of(b, token) {
+                .Some(at) => .Some(Visitor { caller: .Chat { chat: b.leases[at].chat }, lease: b.leases[at].lease }),
+                .None => .None,
+            }
+        }
+    }
+}
+
+priv fn no_chat_tools(reason: str) -> agent_tools.Error { agent_tools.Error.Service { message: "Cannot serve the chat's tools: $reason" } }
+
+/// Gives each chat session its endpoint. `instructions` is [[ServedCatalog.instructions]] of the catalog that
+/// [[serve_chat_tools]] serves.
+pub layer ChatTools(instructions: str): agent_tools.ChatToolServer needs { ChatLeases, std.sys.Random } {
+    fn is_available() -> bool { true }
+    fn open(chat: u64) -> agent_tools.ChatToolEndpoint fails { agent_tools.Error } {
+        let token = core.mcp_token.generate() catch { _ => fail no_chat_tools("no random token") }
+        let (lease, url) = ChatLeases.grant(chat, token)?
+        agent_tools.ChatToolEndpoint { url, token, lease }
+    }
+    fn close(lease: u64) { ChatLeases.revoke(lease) }
+    fn instructions() -> str { instructions.clone() }
+}
+
+/// Serves the tools of `server` to the chats of the app, on a free port of this computer, until
+/// [[ChatLeases.stop]]. Call it on a task of its own.
+pub fn serve_chat_tools(server: ToolServer) needs { ServerHost, HttpHost, ChatLeases, Gatekeeper } {
+    let bound: Option<(http.BoundServer, http.ServerHandle)> = try http.BoundServer.bind(http.ServerConfig {
+        config: http_config(), max_conns: MAX_CONNECTIONS, drain_ms: DRAIN_MS,
+    })
+    match move bound {
+        .Some((listener, handle)) => {
+            let traffic = new_traffic()
+            ChatLeases.started(handle.port(), handle.share(), traffic.steps.sink())
+            let policy = name_policy(.V4(std.sys.Ipv4Addr.LOCALHOST), [], [])
+            let failure = run_endpoint(server, move listener, handle, traffic, policy)
+            ChatLeases.ended(failure ?? "the app is stopping")
+            handle.release()
+            close_traffic(move traffic)
+        },
+        .None => ChatLeases.ended("cannot listen on this computer"),
+    }
+}

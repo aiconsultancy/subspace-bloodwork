@@ -23,8 +23,11 @@ link.close()
 ```
 
 The host provides `AgentProcesses.Live` and `ChatApprovals.Live`, and `CardApproval` as the
-`agent_tools.Approval` of its tools. `agent_tools.ChatToolServer` is `None` until `host/mcp` has a server for
-chats: agents then start without the app's tools.
+`agent_tools.Approval` of its tools. With `mcp_server.ChatTools` of `host/mcp` as the
+`agent_tools.ChatToolServer`, agents can use the app's tools; without it they start without tools.
+
+The environment of the system, `std.sys.SystemEnv` in `std.sys.Host`, cannot go into a task. Put
+`provide { std.sys.Env.Snapshot }` around the `scope`.
 
 - The panel numbers its tabs with `ChatId`. The runtime only answers for those ids, and for the ids in
   `Event.Restore`.

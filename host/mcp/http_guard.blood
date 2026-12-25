@@ -1,0 +1,328 @@
+/// The checks on the head of an HTTP request, before its body is read. A page in a browser can send requests
+/// to this computer, so `Host` and `Origin` must name this computer, or a name that the user allowed.
+namespace mcp_server
+
+pub const ENDPOINT: str = "/mcp"
+
+priv const LOOPBACK_HOSTS: [str; 3] = ["localhost", "127.0.0.1", "::1"]
+priv const LOOPBACK_ORIGINS: [str; 6] = [
+    "http://localhost:*", "https://localhost:*", "http://127.0.0.1:*", "https://127.0.0.1:*", "http://[::1]:*", "https://[::1]:*",
+]
+
+/// What the checks need of a request.
+priv struct HttpHead {
+    path: str
+    is_post: bool
+    /// Names in lower case. A value that is not text is `.None`.
+    headers: Vec<(str, Option<str>)>
+}
+
+/// The first value of the header `name`; the outer option says if there is one.
+priv fn header_of(head: HttpHead, name: str) -> Option<Option<str>> {
+    for header in head.headers { if header.0 == name { return .Some(header.1.clone()) } }
+    .None
+}
+
+priv fn text_header(head: HttpHead, name: str) -> Option<str> { header_of(head, name) ?? .None }
+
+/// Splits the header section `raw` of a request.
+priv fn read_headers(raw: [u8]) -> Vec<(str, Option<str>)> {
+    let out: Vec<(str, Option<str>)> = []
+    let start: u64 = 0
+    while start < raw.len() {
+        let end = std.bytes.find_byte(raw, start, raw.len(), '\n')
+        let line = raw[start..end]
+        start = end + 1
+        let colon = std.bytes.find_byte(line, 0, line.len(), ':')
+        if colon == line.len() { continue }
+        let name = std.text.ascii_lower_str(core.text.trim(std.text.from_utf8_lossy(line[0..colon])))
+        let value: Option<str> = try std.text.from_utf8(line[colon + 1..].to_vec())
+        out.push((name, match value { .Some(text) => .Some(core.text.trim(text)), .None => .None }))
+    }
+    out
+}
+
+/// An answer that is not a message of the protocol.
+@derive(Eq)
+priv struct Refusal {
+    status: u16
+    message: str
+    header: Option<(str, str)> = .None
+}
+
+priv fn refusal(status: u16, message: str) -> Refusal { Refusal { status, message: message.clone() } }
+
+/// A host name and an optional port. An IPv6 address is without its brackets.
+@derive(Eq)
+priv struct Authority {
+    host: str
+    port: Option<u16>
+}
+
+@derive(Copy, Eq)
+priv enum AllowedPort {
+    Any
+    Exact { port: u16 }
+}
+
+@derive(Eq)
+priv enum AllowedOrigin {
+    Null
+    Site { scheme: str, host: str, port: AllowedPort }
+}
+
+@derive(Eq)
+priv enum Origin {
+    Null
+    Site { scheme: str, authority: Authority }
+}
+
+/// The names that a request may use for this server and for the page that sends it.
+priv struct NamePolicy {
+    hosts: Vec<Authority>
+    origins: Vec<AllowedOrigin>
+}
+
+/// This computer, the address that the server listens on, and the names that the user allowed.
+priv fn name_policy(bound: std.sys.IpAddr, hosts: [str], origins: [str]) -> NamePolicy {
+    let allowed: Vec<Authority> = []
+    for host in allowed_hosts(bound, hosts) { if allowed_authority(host) is .Some(authority) { allowed.push(authority) } }
+    let sites: Vec<AllowedOrigin> = []
+    for origin in LOOPBACK_ORIGINS { if allowed_origin(origin) is .Some(site) { sites.push(site) } }
+    for origin in origins { if allowed_origin(origin) is .Some(site) { sites.push(site) } }
+    NamePolicy { hosts: allowed, origins: sites }
+}
+
+priv fn allowed_hosts(bound: std.sys.IpAddr, extra: [str]) -> Vec<str> {
+    let out: Vec<str> = [host.clone() for host in LOOPBACK_HOSTS]
+    if !is_loopback(bound) && !is_unspecified(bound) { out.push(bound.text()) }
+    for host in extra { out.push(host.clone()) }
+    out
+}
+
+priv fn is_loopback(address: std.sys.IpAddr) -> bool {
+    match address {
+        .V4(v4) => v4.octets()[0] == 127,
+        .V6(v6) => v6 == std.sys.Ipv6Addr.LOCALHOST,
+    }
+}
+
+priv fn is_unspecified(address: std.sys.IpAddr) -> bool {
+    match address {
+        .V4(v4) => v4.bits() == 0,
+        .V6(v6) => v6 == std.sys.Ipv6Addr.UNSPECIFIED,
+    }
+}
+
+/// `name`, `name:80`, `[::1]` or `[::1]:80`. User names and other characters are not accepted.
+priv fn parse_authority(text: str) -> Option<Authority> {
+    let bytes: [u8] = text
+    let host_end = if text.starts_with("[") {
+        let close = text.find("]") ?? return .None
+        close + 1
+    } else {
+        text.find(":") ?? text.len()
+    }
+    let host = if text.starts_with("[") { text[1..host_end - 1].clone() } else { text[0..host_end].clone() }
+    let host_bytes: [u8] = host
+    let allows_colon = text.starts_with("[")
+    if host.is_empty() || !host_bytes.all({ b => is_name_byte(b) || (allows_colon && b == ':') }) { return .None }
+    let port: Option<u16> = if host_end == bytes.len() {
+        .None
+    } else {
+        if bytes[host_end] != ':' { return .None }
+        .Some(parse_port(text[host_end + 1..]) ?? return .None)
+    }
+    .Some(Authority { host: std.text.ascii_lower_str(host), port })
+}
+
+priv fn is_name_byte(b: u8) -> bool {
+    std.text.is_ascii_lower(b) || std.text.is_ascii_upper(b) || std.text.is_ascii_digit(b) || b == '.' || b == '-' || b == '_'
+}
+
+priv fn parse_port(text: str) -> Option<u16> {
+    let bytes: [u8] = text
+    if bytes.is_empty() || !bytes.all({ b => std.text.is_ascii_digit(b) }) { return .None }
+    let number = (try std.num.parse_u64(text)).ok() ?? return .None
+    if number > 65_535 { .None } else { .Some(number.to_u16()) }
+}
+
+/// An entry of the list of hosts. An IPv6 address needs no brackets here.
+priv fn allowed_authority(entry: str) -> Option<Authority> {
+    let text = core.text.trim(entry)
+    if parse_authority(text) is .Some(authority) { return .Some(authority) }
+    if (try std.sys.IpAddr.parse(text)) is .Ok(_) { .Some(Authority { host: std.text.ascii_lower_str(text), port: .None }) } else { .None }
+}
+
+priv fn parse_origin(text: str) -> Option<Origin> {
+    if std.text.eq_ignore_ascii_case(text, "null") { return .Some(.Null) }
+    let at = text.find("://") ?? return .None
+    let scheme = std.text.ascii_lower_str(text[0..at].clone())
+    if scheme != "http" && scheme != "https" { return .None }
+    .Some(.Site { scheme, authority: parse_authority(text[at + 3..]) ?? return .None })
+}
+
+/// `https://app.example:443`, `https://app.example:*`, or without a port, which allows each port.
+priv fn allowed_origin(entry: str) -> Option<AllowedOrigin> {
+    let text = core.text.trim(entry)
+    let has_any = text.ends_with(":*")
+    let base = if has_any { text[0..text.len() - 2].clone() } else { text }
+    match parse_origin(base) ?? return .None {
+        .Null => if has_any { .None } else { .Some(.Null) },
+        .Site { scheme, authority } => {
+            if has_any && authority.port is .Some(_) { return .None }
+            let port: AllowedPort = match authority.port { .Some(port) => .Exact { port }, .None => .Any }
+            .Some(.Site { scheme: scheme.clone(), host: authority.host.clone(), port })
+        },
+    }
+}
+
+/// A browser leaves out the port that its scheme implies.
+priv fn default_port(scheme: str) -> u16 { if scheme == "https" { 443 } else { 80 } }
+
+priv fn allows_host(policy: NamePolicy, host: Authority) -> bool {
+    policy.hosts.any { allowed => allowed.host == host.host && (allowed.port is .None || allowed.port == host.port) }
+}
+
+priv fn allows_origin(policy: NamePolicy, origin: Origin) -> bool {
+    policy.origins.any { allowed =>
+        match (allowed, origin) {
+            (.Null, .Null) => true,
+            (.Site { scheme, host, port }, .Site { scheme: from, authority }) => {
+                scheme == from && host == authority.host && match port {
+                    .Any => true,
+                    .Exact { port: wanted } => (authority.port ?? default_port(from)) == wanted,
+                }
+            },
+            _ => false,
+        }
+    }
+}
+
+/// Refuses a request for another host or from a page of another site, which can be an attack that points a
+/// name of its own at this computer.
+priv fn check_names(policy: NamePolicy, head: HttpHead) -> Option<Refusal> {
+    let host = match header_of(head, "host") {
+        .None => return .Some(refusal(400, "Bad Request: missing Host header")),
+        .Some(.None) => return .Some(refusal(400, "Bad Request: Invalid Host header encoding")),
+        .Some(.Some(text)) => match parse_authority(text) {
+            .Some(authority) => authority,
+            .None => return .Some(refusal(400, "Bad Request: Invalid Host header")),
+        },
+    }
+    if !allows_host(policy, host) { return .Some(refusal(403, "Forbidden: Host header is not allowed")) }
+    // Each value is checked, so a second one cannot hide behind the first.
+    for header in head.headers {
+        if header.0 != "origin" { continue }
+        let text = match header.1 {
+            .Some(text) => text.clone(),
+            .None => return .Some(refusal(403, "Forbidden: Invalid Origin header encoding")),
+        }
+        let .Some(origin) = parse_origin(text) else { return .Some(refusal(403, "Forbidden: Invalid Origin header")) }
+        if !allows_origin(policy, origin) { return .Some(refusal(403, "Forbidden: Origin header is not allowed")) }
+    }
+    .None
+}
+
+/// Refuses another method, and a client that does not speak MCP over HTTP.
+priv fn check_form(head: HttpHead) -> Option<Refusal> {
+    if !head.is_post {
+        return .Some(Refusal { header: .Some(("Allow", "POST")), ..refusal(405, "Method Not Allowed") })
+    }
+    let types = accepted_types(head)
+    if !types.contains("application/json") || !types.contains("text/event-stream") {
+        return .Some(refusal(406, "Not Acceptable: Client must accept both application/json and text/event-stream"))
+    }
+    let content = text_header(head, "content-type") ?? ""
+    if std.text.ascii_lower_str(core.text.trim(split_unquoted(content, ';')[0])) != "application/json" {
+        return .Some(refusal(415, "Unsupported Media Type: Content-Type must be application/json"))
+    }
+    .None
+}
+
+/// The media types that `Accept` names, in lower case, without those of weight zero.
+priv fn accepted_types(head: HttpHead) -> Vec<str> {
+    let out: Vec<str> = []
+    for header in head.headers {
+        if header.0 != "accept" { continue }
+        if header.1 is .Some(value) {
+            for entry in split_unquoted(value, ',') {
+                let parts = split_unquoted(entry, ';')
+                if !parts.any({ part => is_zero_weight(part) }) { out.push(std.text.ascii_lower_str(core.text.trim(parts[0]))) }
+            }
+        }
+    }
+    out
+}
+
+/// `q=0`, `q=0.` or `q=0.000`. Another weight, also a wrong one, keeps the type.
+priv fn is_zero_weight(parameter: str) -> bool {
+    let at = parameter.find("=") ?? return false
+    if !std.text.eq_ignore_ascii_case(core.text.trim(parameter[0..at]), "q") { return false }
+    match core.text.trim(parameter[at + 1..]) {
+        "0" | "0." | "0.0" | "0.00" | "0.000" => true,
+        _ => false,
+    }
+}
+
+/// Splits at `delimiter`, except inside a quoted string.
+priv fn split_unquoted(text: str, delimiter: u8) -> Vec<str> {
+    let out: Vec<str> = []
+    let bytes: [u8] = text
+    let start: u64 = 0
+    let is_quoted = false
+    let is_escaped = false
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if is_escaped {
+            is_escaped = false
+        } else if is_quoted && b == '\\' {
+            is_escaped = true
+        } else if b == '"' {
+            is_quoted = !is_quoted
+        } else if !is_quoted && b == delimiter {
+            out.push(text[start..i].clone())
+            start = i + 1
+        }
+    }
+    out.push(text[start..].clone())
+    out
+}
+
+/// The token of `Bearer <token>`, exactly in this form.
+priv fn bearer_token(head: HttpHead) -> Option<str> {
+    let value = text_header(head, "authorization") ?? return .None
+    if value.starts_with("Bearer ") { .Some(value["Bearer ".len()..].clone()) } else { .None }
+}
+
+/// Compares without stopping at the first difference.
+priv fn is_token(presented: str, expected: core.Secret) -> bool { std.crypto.ct_eq(presented, expected.expose()) }
+
+priv fn unauthorized() -> Refusal {
+    Refusal { header: .Some(("WWW-Authenticate", "Bearer")), ..refusal(401, "Unauthorized: a bearer token is required") }
+}
+
+priv fn rate_limited() -> Refusal {
+    refusal(429, "Too Many Requests: MCP HTTP rate limit exceeded ($RATE_LIMIT requests per minute)")
+}
+
+priv const RATE_LIMIT: u64 = 60
+priv const RATE_WINDOW_NS: u64 = 60_000_000_000
+
+/// Counts the requests of a minute, which starts with the first one.
+@derive(Copy, Eq)
+priv struct RateWindow {
+    started: u64 = 0
+    count: u64 = 0
+}
+
+/// Counts a request at `now`. False when the minute has had [[RATE_LIMIT]] already.
+priv fn allow_request(mut window: RateWindow, now: u64) -> bool {
+    if window.count == 0 || now.saturating_sub(window.started) >= RATE_WINDOW_NS {
+        window = RateWindow { started: now, count: 1 }
+        return true
+    }
+    if window.count >= RATE_LIMIT { return false }
+    window.count += 1
+    true
+}

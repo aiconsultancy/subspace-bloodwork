@@ -1,0 +1,157 @@
+/// A plain HTTP/1.1 client on a real socket of this computer.
+namespace mcp_server
+
+@derive(Eq)
+priv struct HttpReply {
+    status: u64
+    /// The status line and the headers, in lower case.
+    head: str
+    body: str
+}
+
+priv const NO_REPLY: HttpReply = HttpReply { status: 0, head: "", body: "" }
+
+/// The JSON of each event, in order.
+priv fn events_of(reply: HttpReply) -> Vec<std.json.Value> {
+    [json(core.text.trim(line["data:".len()..])) for line in reply.body.lines() if line.starts_with("data:")]
+}
+
+priv fn event_of(reply: HttpReply) -> std.json.Value {
+    let events = events_of(reply)
+    if events.is_empty() { .Null } else { events[events.len() - 1].clone() }
+}
+
+/// A POST of `message` with these headers besides those that each request has.
+priv fn post(headers: [(str, str)], message: str) -> str {
+    let lines = "POST /mcp HTTP/1.1\r\nConnection: close\r\nContent-Length: ${message.len()}\r\n"
+    if !headers.any({ header => header.0 == "Host" }) { lines.push("Host: localhost\r\n") }
+    for header in headers { lines.push("${header.0}: ${header.1}\r\n") }
+    "$lines\r\n$message"
+}
+
+/// The headers of a modern request.
+priv fn modern_headers(method: str, name: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = [
+        ("Content-Type", "application/json"), ("Accept", "application/json, text/event-stream"), ("MCP-Protocol-Version", MODERN.clone()),
+        ("Mcp-Method", method.clone()),
+    ]
+    if !name.is_empty() { out.push(("Mcp-Name", name.clone())) }
+    out
+}
+
+priv fn modern_post(id: u64, method: str, name: str, params: str) -> str {
+    post(modern_headers(method, name).view_of(), request(id, method, params))
+}
+
+/// A modern request with one more header.
+priv fn modern_post_with(header: (str, str), id: u64, method: str, name: str, params: str) -> str {
+    let headers = modern_headers(method, name)
+    headers.push((header.0.clone(), header.1.clone()))
+    post(headers.view_of(), request(id, method, params))
+}
+
+priv fn dial(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+}
+
+/// Adds what arrives to `into`. False at the end of the connection, and after ten seconds of silence.
+priv fn read_more(fd: std.os.Fd, mut into: std.bytes.Bytes) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let slot = std.sync.IoSlot.new()
+    let is_ready = try {
+        let source = slot.io(fd.borrow(), std.sys.Interest.of(.Readable))?
+        let sources: [std.sync.WaitSource; 1] = [source]
+        let ready = std.sync.wait_any(mut slot, sources, .Some(std.sync.wait_clock_ns() + 10_000_000_000))?
+        let _ = slot.remove(source)?
+        ready is .Some(_)
+    } catch {
+        std.sys.IoError { .. } => false,
+        std.tasks.Cancelled { .. } => false,
+    }
+    let _ = try slot.close()
+    if !is_ready { return false }
+    let count: Option<u64> = try std.sys.Net.recv_upto(fd, mut into, 65_536)
+    (count ?? 0) > 0
+}
+
+/// Sends `text` and reads up to the end of the connection.
+priv fn ask(port: u16, text: str) -> HttpReply needs { std.sys.Net, std.sys.Poll } {
+    let opened: Option<std.os.Fd> = try dial(port)
+    match move opened {
+        .Some(fd) => {
+            let _ = try std.sys.Net.send(fd, text)
+            let received = std.bytes.Bytes.new()
+            while read_more(fd, mut received) {}
+            std.sys.Net.close_quiet(move fd)
+            parse_reply(std.text.from_utf8_lossy(received.view_of()))
+        },
+        .None => NO_REPLY.clone(),
+    }
+}
+
+priv fn parse_reply(text: str) -> HttpReply {
+    let split = text.find("\r\n\r\n") ?? return NO_REPLY.clone()
+    let head = std.text.ascii_lower_str(text[0..split].clone())
+    let raw = text[split + 4..].clone()
+    let words = head.split(" ")
+    let status = if words.len() > 1 { std.num.parse_u64(words[1]) ?? 0 } else { 0 }
+    HttpReply { status, body: if head.contains("transfer-encoding: chunked") { dechunked(raw) } else { raw }, head }
+}
+
+priv fn dechunked(raw: str) -> str {
+    let out: str = ""
+    let at: u64 = 0
+    while at < raw.len() {
+        let end = raw[at..].find("\r\n") ?? break
+        let size = std.num.parse_u64_radix(raw[at..at + end], 16) ?? break
+        let start = at + end + 2
+        if size == 0 || start + size > raw.len() { break }
+        out.push(raw[start..start + size])
+        at = start + size + 2
+    }
+    out
+}
+
+/// How a test server listens.
+priv struct TestAccess {
+    token: Option<core.Secret> = .None
+    origins: Vec<str> = []
+}
+
+priv fn listen_for_test(server: ToolServer, access: TestAccess, handles: std.sync.Channel<http.ServerHandle>) needs { ServerHost, HttpHost } {
+    let bound: Option<(http.BoundServer, http.ServerHandle)> = try http.BoundServer.bind(http.ServerConfig { config: http_config(), drain_ms: DRAIN_MS })
+    match move bound {
+        .Some((listener, handle)) => {
+            match move handles.send(handle.share()) {
+                .Ok(_) => (),
+                .Err(.Closed { item }) | .Err(.Full { item }) => http.ServerHandle.release(move item),
+            }
+            let traffic = new_traffic()
+            let policy = name_policy(.V4(std.sys.Ipv4Addr.LOCALHOST), [], access.origins.view_of())
+            let _ = provide { TokenGatekeeper(access.token.clone()) } { run_endpoint(server, move listener, handle, traffic, policy) }
+            handle.release()
+            close_traffic(move traffic)
+        },
+        .None => handles.close(),
+    }
+}
+
+/// Runs an HTTP server while `body` asks it, and answers with what `body` kept.
+priv fn with_http(server: ToolServer, access: TestAccess, body: u16 -> Vec<HttpReply> from { body }) -> Vec<HttpReply> needs { ServerHost, HttpHost } {
+    let handles = std.sync.Channel.new<http.ServerHandle>(1)
+    let kept = scope {
+        let serving = fork { listen_for_test(server, access, handles) }
+        let kept = match try handles.recv() {
+            .Ok(handle) => {
+                let kept = body(handle.port())
+                handle.shutdown()
+                handle.release()
+                kept
+            },
+            .Err(_) => [],
+        }
+        serving.join_ok()
+        kept
+    }
+    std.sync.Channel.close_drain(move handles) { move left => http.ServerHandle.release(move left) }
+    kept
+}
