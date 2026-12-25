@@ -1,0 +1,146 @@
+/// What a folder holds, and Git's lists of it.
+namespace client_github.packages
+
+priv const MAX_FILE_BYTES: u64 = 32 * 1024 * 1024
+priv const MAX_TOTAL_BYTES: u64 = 256 * 1024 * 1024
+/// Files and folders together.
+priv const MAX_ENTRIES: u64 = 10_000
+priv const MAX_RELATIVE_BYTES: u64 = 1024
+priv const MAX_NAME_BYTES: u64 = 255
+priv const MAX_DEPTH: u64 = 32
+/// Allowed in a path besides ASCII letters and digits.
+priv const PORTABLE_MARKS: [u8; 14] = ['/', ' ', '-', '_', '.', '@', '(', ')', '+', ',', '[', ']', '{', '}']
+
+/// One record of `ls-tree -r -z`: mode, `blob`, object, tab, path and NUL. The 21 bytes more are the
+/// room of a size, as in Rust.
+priv const TREE_RECORD_BYTES: u64 = 6 + 1 + 4 + 1 + 64 + 1 + 20 + 1 + MAX_PATH_BYTES + 1
+/// One record more than the limit, so that the error names the limit.
+priv const TREE_LISTING_BYTES: u64 = (MAX_ENTRIES + 1) * TREE_RECORD_BYTES
+
+@derive(Eq)
+priv struct FileEntry {
+    size: u64
+    /// `100644` or `100755`.
+    mode: str
+    object: str
+}
+
+/// The files and folders below the selected folder, by their path from there.
+priv struct Contents {
+    files: std.BTreeMap<str, FileEntry> = std.BTreeMap.new()
+    directories: std.BTreeSet<str> = std.BTreeSet.new()
+}
+
+/// Contents that are still being read.
+priv struct Collected {
+    contents: Contents = Contents {}
+    /// Each file and folder, by its path in lower case.
+    names: std.BTreeMap<str, str> = std.BTreeMap.new()
+    total: u64 = 0
+}
+
+/// Adds one file with the folders above it. It refuses two paths that are the same on a disk that
+/// ignores case.
+priv fn add_file(mut into: Collected, path: str, move entry: FileEntry) fails { core.http.Error } {
+    let parts: Vec<str> = [part.clone() for part in path.split("/")]
+    if !is_portable(path, parts) { fail unsafe_tree() }
+    for end in 1..=parts.len() {
+        let spelling = std.text.join(parts[0..end].to_vec(), "/")
+        let key = spelling.ascii_lower_str()
+        let is_directory = end < parts.len()
+        if into.names.get_cloned(key) is .Some(known) {
+            if known != spelling || !is_directory || !into.contents.directories.contains(known) { fail colliding_paths() }
+            continue
+        }
+        into.names.insert(key, spelling.clone())
+        if is_directory { let _ = into.contents.directories.insert(spelling) }
+    }
+    into.total = std.u64.saturating_add(into.total, entry.size)
+    if entry.size > MAX_FILE_BYTES || into.total > MAX_TOTAL_BYTES || into.names.len() > MAX_ENTRIES { fail over_limits() }
+    into.contents.files.insert(path.clone(), entry)
+}
+
+priv fn finished(move collected: Collected) -> Contents fails { core.http.Error } {
+    if collected.contents.files.is_empty() {
+        fail client_github.invalid("The selected Git folder contains no package files.")
+    }
+    collected.contents
+}
+
+/// Whether every system can write this path. Only ASCII passes, so no two names become the same when
+/// a disk changes their Unicode form.
+priv fn is_portable(path: str, parts: [str]) -> bool {
+    let bytes: [u8] = path
+    path.len() <= MAX_RELATIVE_BYTES
+        && parts.len() <= MAX_DEPTH
+        && parts.all({ part => part.len() <= MAX_NAME_BYTES })
+        && bytes.all({ b => std.text.is_ascii_alnum(b) || PORTABLE_MARKS.any({ mark => mark == b }) })
+}
+
+/// Whether `value` is an object name, SHA-1 or SHA-256.
+priv fn is_object(value: str) -> bool {
+    let bytes: [u8] = value
+    (bytes.len == 40 || bytes.len == 64) && bytes.all({ b => std.text.is_ascii_hexdigit(b) })
+}
+
+/// Refuses Git's list of the folder unless it has exactly the files of `expected`.
+priv fn check_listing(output: [u8], folder: str, expected: Contents) fails { core.http.Error } {
+    let text = std.text.from_utf8_slice(output) ?? fail unsafe_tree()
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    for record in text.split("\0") {
+        if record.is_empty() { continue }
+        let row = record.split_once("\t") ?? fail unsafe_tree()
+        let fields: Vec<str> = [field.clone() for field in row.before.split(" ")]
+        if fields.len() != 3 || !(fields[0] is "100644" | "100755") || fields[1] != "blob" || !is_object(fields[2]) {
+            fail unsafe_tree()
+        }
+        let path = row.after.strip_prefix("$folder/") ?? fail unsafe_tree()
+        let file = expected.files.get_cloned(path) ?? fail metadata_mismatch()
+        if file.mode != fields[0] || !std.text.eq_ignore_ascii_case(file.object, fields[2]) { fail metadata_mismatch() }
+        if !seen.insert(path) { fail metadata_mismatch() }
+    }
+    if seen.len() != expected.files.len() { fail metadata_mismatch() }
+}
+
+/// The tree of the selected folder in Git. Each part of its path must be a real folder, not a link or
+/// a submodule. It reads no file.
+priv fn folder_tree(git: Git) -> str needs { std.sys.Clock, std.sys.Env, std.sys.Process } fails { core.http.Error } {
+    let prefix = ""
+    let tree = ""
+    for part in git.request.folder.split("/") {
+        prefix = if prefix.is_empty() { part.clone() } else { "$prefix/$part" }
+        let output = run_git(git, ["ls-tree", "-z", git.request.commit.clone(), "--", ":(literal)$prefix"])?
+        let text = std.text.from_utf8_slice(output.view_of()) ?? fail checkout_failed()
+        let row = (text.strip_suffix("\0") ?? text).split_once("\t") ?? fail unsafe_tree()
+        let fields: Vec<str> = [field.clone() for field in row.before.split(" ")]
+        if fields.len() != 3 || fields[0] != "040000" || fields[1] != "tree" || !is_object(fields[2]) || row.after != prefix {
+            fail unsafe_tree()
+        }
+        tree = fields[2].clone()
+    }
+    tree
+}
+
+priv fn over_limits() -> core.http.Error {
+    client_github.invalid(
+        "The selected Git folder exceeds the package limits: 32 MiB per file, 256 MiB total, or 10,000 entries. Select a smaller folder or a built release ZIP.",
+    )
+}
+
+priv fn colliding_paths() -> core.http.Error {
+    client_github.invalid(
+        "The selected Git folder has duplicate or platform-colliding paths. Select a package with unique portable paths.",
+    )
+}
+
+priv fn metadata_mismatch() -> core.http.Error {
+    client_github.invalid(
+        "The pinned Git tree does not match the authenticated repository metadata. Select the source again or use a release ZIP.",
+    )
+}
+
+priv fn unsafe_tree() -> core.http.Error {
+    client_github.invalid(
+        "The selected Git folder or a path ancestor is missing, is a symlink or submodule, or contains an unsafe path. Select a folder containing only ordinary files and directories.",
+    )
+}

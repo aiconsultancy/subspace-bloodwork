@@ -1,0 +1,89 @@
+/// GitHub's own list of a folder, read before Git fetches anything.
+namespace client_github.packages
+
+/// GitHub cuts a list near 7 MB.
+priv const TREE_RESPONSE_BYTES: u64 = 8 * 1024 * 1024
+
+@derive(std.Json)
+priv struct TreeRef {
+    sha: str
+}
+
+@derive(std.Json)
+priv struct CommitBody {
+    tree: TreeRef
+}
+
+@derive(std.Json)
+priv struct CommitMetadata {
+    sha: str
+    commit: CommitBody
+}
+
+@derive(std.Json)
+priv struct TreeEntry {
+    path: str
+    mode: str
+    @std.Json(rename: "type")
+    kind: str
+    sha: str
+    size: Option<u64> = .None
+}
+
+@derive(std.Json)
+priv struct TreeResponse {
+    sha: str
+    tree: Vec<TreeEntry>
+    truncated: bool
+}
+
+/// The tree of the folder at the commit, and what it holds. It follows the path one folder at a time,
+/// so a link on the way is refused.
+priv fn preflight(bound: client_github.BoundRead, repository: str, commit: str, folder: str) -> (str, Contents)
+    needs { http.Client }
+    fails { core.http.Error } {
+    let found = read_json<CommitMetadata>(bound, repository_path(repository, ["commits", commit.clone()])?, [], .Reference)?
+    if !std.text.eq_ignore_ascii_case(found.sha, commit) || !is_object(found.commit.tree.sha) { fail metadata_mismatch() }
+    let tree = found.commit.tree.sha.clone()
+    for part in folder.split("/") {
+        let entries = complete_tree(tree_at(bound, repository, tree, false)?, tree)?
+        let at = entries.find_index({ entry => entry.path == part }) ?? fail unsafe_tree()
+        let entry = entries[at].clone()
+        if entry.mode != "040000" || entry.kind != "tree" || !is_object(entry.sha) { fail unsafe_tree() }
+        tree = entry.sha
+    }
+    let entries = complete_tree(tree_at(bound, repository, tree, true)?, tree)?
+    (tree, contents_of(entries, folder)?)
+}
+
+priv fn tree_at(bound: client_github.BoundRead, repository: str, tree: str, recursive: bool) -> TreeResponse
+    needs { http.Client }
+    fails { core.http.Error } {
+    let query: Vec<(str, str)> = if recursive { [("recursive", "1")] } else { [] }
+    read_json<TreeResponse>(bound, repository_path(repository, ["git", "trees", tree.clone()])?, query, .Tree, TREE_RESPONSE_BYTES)?
+}
+
+/// The entries of the tree `expected`. A list that GitHub cut is refused.
+priv fn complete_tree(move response: TreeResponse, expected: str) -> Vec<TreeEntry> fails { core.http.Error } {
+    if response.truncated {
+        fail client_github.invalid(
+            "GitHub returned incomplete or truncated tree metadata for the selected folder. Select a smaller folder or a built release ZIP.",
+        )
+    }
+    if !std.text.eq_ignore_ascii_case(response.sha, expected) { fail metadata_mismatch() }
+    response.tree
+}
+
+/// Refuses a link, a submodule, a file without a size and whatever is over the limits.
+priv fn contents_of(entries: [TreeEntry], folder: str) -> Contents fails { core.http.Error } {
+    let collected = Collected {}
+    for entry in entries {
+        check_folder("$folder/${entry.path}")?
+        if entry.mode == "040000" && entry.kind == "tree" { continue }
+        if !(entry.mode is "100644" | "100755") || entry.kind != "blob" { fail unsafe_tree() }
+        let .Some(size) = entry.size else { fail malformed(.Tree) }
+        if !is_object(entry.sha) { fail malformed(.Tree) }
+        add_file(mut collected, entry.path, FileEntry { size, mode: entry.mode.clone(), object: entry.sha.clone() })?
+    }
+    finished(move collected)?
+}

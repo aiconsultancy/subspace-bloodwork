@@ -1,0 +1,116 @@
+// Rust checks the limits and the colliding names with a parser of Git's list that only its tests use.
+// Here the same entries go through `contents_of`, which reads GitHub's list in a real checkout.
+namespace client_github.packages
+
+priv fn file(path: str, size: u64 = 1) -> TreeEntry {
+    TreeEntry { path: path.clone(), mode: "100644", kind: "blob", sha: "a".repeat(40), size: .Some(size) }
+}
+
+priv fn files(count: u64, size: u64) -> Vec<TreeEntry> { [file("file-$i", size) for i in 0..count] }
+
+test "content budget rejects file size total bytes and entry count before checkout" {
+    for (count, size, status) in [
+        (1u64, 33_554_432u64, 200u16),
+        (1, 33_554_433, 400),
+        (8, 33_554_432, 200),
+        (9, 33_554_432, 400),
+        (10_000, 1, 200),
+        (10_001, 1, 400),
+    ] {
+        std.test.assert_eq("$count files of $size", status_of(try contents_of(files(count, size), "board")), status)
+    }
+}
+
+test "listing bound includes a long selected folder prefix" {
+    let folder = "${"${"f".repeat(254)}/".repeat(12)}${"f".repeat(12)}"
+    let name = "a".repeat(MAX_NAME_BYTES)
+    let relative = "$name/$name/$name/${"b".repeat(MAX_NAME_BYTES)}"
+    assert relative.len() <= MAX_RELATIVE_BYTES
+    let widest = "$folder/$relative"
+    assert widest.len() == MAX_PATH_BYTES
+    let contents = contents_of([file(relative)], folder)?
+    let row = "100644 blob ${"a".repeat(40)}\t$widest\0"
+    check_listing(row, folder, contents)?
+    assert row.len() * MAX_ENTRIES <= TREE_LISTING_BYTES
+    // The longest object name fits as well.
+    assert (row.len() + 24) * MAX_ENTRIES <= TREE_LISTING_BYTES
+}
+
+test "selected entry budget counts directory prefixes before checkout" {
+    let entries: Vec<TreeEntry> = [file("directory-$i/asset") for i in 0u64..5001]
+    assert (try contents_of(entries[0..5000], "board")) is .Ok(_)
+    assert message_of(try contents_of(entries, "board")).contains("10,000 entries")
+}
+
+/// The contents of a folder with these files of one byte.
+priv fn expected(rows: [(str, str, str)]) -> Contents {
+    let contents = Contents {}
+    for (path, mode, object) in rows {
+        contents.files.insert(path.clone(), FileEntry { size: 1, mode: mode.clone(), object: object.clone() })
+    }
+    contents
+}
+
+test "path only listing matches the preflight tree" {
+    let one = "a".repeat(40)
+    let two = "b".repeat(40)
+    let listing = "100644 blob $one\tboard/index.html\0100755 blob $two\tboard/shared/run.sh\0"
+    check_listing(listing, "board", expected([("index.html", "100644", one.clone()), ("shared/run.sh", "100755", two.clone())]))?
+}
+
+test "path only listing mismatch fails closed" {
+    let one = "a".repeat(40)
+    let listing = "100644 blob $one\tboard/index.html\0"
+    let mismatches = [
+        expected([]),
+        expected([("index.html", "100755", one.clone())]),
+        expected([("index.html", "100644", "b".repeat(40))]),
+        expected([("index.html", "100644", one.clone()), ("extra.txt", "100644", one.clone())]),
+    ]
+    for contents in mismatches {
+        assert status_of(try check_listing(listing, "board", contents)) == 400
+    }
+    let contents = expected([("index.html", "100644", one.clone())])
+    check_listing(listing, "board", contents)?
+    // The same file twice, a link, a submodule and a file of another folder.
+    let refused = [
+        "$listing$listing",
+        "120000 blob $one\tboard/index.html\0",
+        "160000 commit $one\tboard/index.html\0",
+        "100644 blob $one\tother/index.html\0",
+    ]
+    for output in refused {
+        std.test.assert_eq(output, status_of(try check_listing(output, "board", contents)), 400)
+    }
+}
+
+test "case colliding git index entries are rejected before materialization" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let repo = repository(temp.path())?
+        let _ = run_at(repo, source_of(repo), ["config", "core.ignorecase", "false"])?
+        add_mode(mut repo, "100644", "$FOLDER/A.txt")?
+        add_mode(mut repo, "100644", "$FOLDER/a.txt")?
+        let listing = run_at(repo, source_of(repo), ["ls-tree", "-r", "HEAD"])?
+        assert listing.contains("/A.txt")
+        assert listing.contains("/a.txt")
+        let destination = temp.join("case-collision")?
+        assert message_of(checkout_with(repo, destination, FOLDER, repo.git)?).contains("colliding")
+        assert !std.sys.Fs.exists("$destination/boards")?
+    }
+}
+
+test "rejects case colliding files directories and file directory conflicts" {
+    for (first, second) in [
+        ("A.txt", "a.txt"),
+        ("A/one.txt", "a/two.txt"),
+        ("A", "a/two.txt"),
+        ("A/one.txt", "a"),
+        ("A.txt", "A.txt"),
+        ("k.txt", "\u{212a}.txt"),
+    ] {
+        std.test.assert_eq("$first $second", status_of(try contents_of([file(first), file(second)], "board")), 400)
+    }
+    assert (try contents_of([file("shared/one.txt"), file("shared/two.txt")], "board")) is .Ok(_)
+}

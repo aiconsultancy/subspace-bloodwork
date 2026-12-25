@@ -1,0 +1,68 @@
+namespace client_github.packages
+
+priv fn folder_entry(path: str) -> TreeEntry {
+    TreeEntry { path: path.clone(), mode: "040000", kind: "tree", sha: "b".repeat(40) }
+}
+
+test "preflight metadata builds sizes and directories" {
+    let run = TreeEntry { mode: "100755", ..file("shared/run.sh", 4) }
+    let contents = contents_of([folder_entry("shared"), file("index.html", 3), run], "board")?
+    let found: Vec<str> = ["$path ${entry.size} ${entry.mode}" for (path, entry) in contents.files.entries_cloned()]
+    assert found == ["index.html 3 100644", "shared/run.sh 4 100755"]
+    assert contents.directories.to_vec_cloned() == ["shared"]
+}
+
+test "preflight rejects incomplete and mismatched responses" {
+    let wanted = "b".repeat(40)
+    for (truncated, sha, status) in [(true, wanted.clone(), 400u16), (false, "c".repeat(40), 400), (false, wanted.clone(), 200)] {
+        let response = TreeResponse { sha: sha.clone(), tree: [file("index.html")], truncated }
+        std.test.assert_eq("$truncated $sha", status_of(try complete_tree(move response, wanted)), status)
+    }
+}
+
+test "preflight rejects missing sizes wrong types and budgets" {
+    let refused: Vec<Vec<TreeEntry>> = [
+        [TreeEntry { size: .None, ..file("index.html") }],
+        [TreeEntry { mode: "120000", ..file("index.html") }],
+        [TreeEntry { kind: "commit", ..folder_entry("submodule") }],
+        [file("index.html", 33_554_433)],
+        files(10_001, 1),
+    ]
+    for entries in refused {
+        std.test.assert_eq(entries[0].path, (try contents_of(entries, "board")) is .Err(_), true)
+    }
+}
+
+test "preflight rejects empty and colliding paths" {
+    assert message_of(try contents_of([], "board")).contains("no package files")
+    assert message_of(try contents_of([file("A.txt"), file("a.txt")], "board")).contains("colliding")
+}
+
+/// The answers for the folder `board` of `acme/board`.
+priv fn board_answers(truncated: bool) -> Vec<(str, str)> {
+    let commit = "a".repeat(40)
+    let root = "b".repeat(40)
+    let folder = "c".repeat(40)
+    let metadata = CommitMetadata { sha: commit.clone(), commit: CommitBody { tree: TreeRef { sha: root.clone() } } }
+    let top = TreeResponse { sha: root.clone(), tree: [TreeEntry { sha: folder.clone(), ..folder_entry("board") }], truncated: false }
+    let all = TreeResponse { sha: folder.clone(), tree: [file("index.html", 3)], truncated }
+    [
+        ("/repos/acme/board/commits/$commit", std.json.encode(metadata)),
+        ("/repos/acme/board/git/trees/$root", std.json.encode(top)),
+        ("/repos/acme/board/git/trees/$folder?recursive=1", std.json.encode(all)),
+    ]
+}
+
+test "tree metadata preflight reads sizes before git" {
+    provide { std.sys.MemFs, http.Client.Stub(.empty()), client_test_support.Mock, Api(board_answers(false), .None), client_github.fixture.Signed(.Environment, "ann", TOKEN), std.sys.Clock.Fixed } {
+        let (tree, contents) = preflight(bind("ann")?, "acme/board", commit_sha(), "board")?
+        assert tree == "c".repeat(40)
+        assert contents.files.get_cloned("index.html") is .Some(entry) && entry.size == 3
+    }
+}
+
+test "tree metadata preflight fails closed on truncation" {
+    provide { std.sys.MemFs, http.Client.Stub(.empty()), client_test_support.Mock, Api(board_answers(true), .None), client_github.fixture.Signed(.Environment, "ann", TOKEN), std.sys.Clock.Fixed } {
+        assert message_of(try preflight(bind("ann")?, "acme/board", commit_sha(), "board")).contains("truncated")
+    }
+}

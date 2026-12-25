@@ -1,0 +1,43 @@
+namespace client_github.packages
+
+/// For a folder and for each file, from the root of the repository.
+priv const MAX_PATH_BYTES: u64 = 4096
+
+/// Refuses a path that is empty, leaves the repository, reaches Git's own files or has a name that
+/// Windows reserves.
+priv fn check_folder(folder: str) fails { core.http.Error } {
+    if folder.is_empty()
+        || folder.len() > MAX_PATH_BYTES
+        || client_github.has_control(folder)
+        || folder.contains("\\")
+        || folder.contains(":")
+        || folder.split("/").any({ part => is_refused_name(part) }) {
+        fail client_github.invalid(
+            "Select a nonempty repository-relative folder path without parent traversal or Git metadata.",
+        )
+    }
+}
+
+priv fn is_refused_name(name: str) -> bool {
+    // This covers "", "." and "..".
+    name.is_empty()
+        || name.ends_with(".")
+        || name.ends_with(" ")
+        || std.text.eq_ignore_ascii_case(name, ".git")
+        || is_device(name[0..(name.find(".") ?? name.len())])
+}
+
+/// Whether Windows opens a device for this name: `CON`, `COM1` and so on.
+priv fn is_device(stem: str) -> bool {
+    let upper = stem.ascii_upper_str()
+    if upper is "CON" | "PRN" | "AUX" | "NUL" { return true }
+    upper.len() == 4 && (upper.starts_with("COM") || upper.starts_with("LPT")) && "0123456789".contains(upper[3..4])
+}
+
+/// The line that selects exactly this folder in a sparse checkout.
+priv fn sparse_pattern(folder: str) -> str {
+    let pattern = folder.clone()
+    // The backslash comes first, because each of the others adds one.
+    for mark in ["\\", "*", "?", "[", "]", "!", "#"] { pattern = pattern.replace(mark, "\\$mark") }
+    "/$pattern/\n"
+}
