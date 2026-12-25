@@ -1,0 +1,69 @@
+namespace web
+
+/// Largest body kept, in bytes.
+pub const BODY_LIMIT: u64 = 1_048_576
+
+priv const TRUNCATION_MARKER: str = "\n[truncated at 1 MiB]"
+
+priv fn accepted_content_type(value: str) -> str fails { Error } {
+    let end = value.find(";") ?? value.len()
+    let media_type = std.text.ascii_lower_str(value[0..end].trim())
+    match media_type {
+        "text/plain" | "text/markdown" | "text/html" | "application/json" | "application/xml"
+            | "text/xml" => media_type,
+        _ => fail Error.ContentType,
+    }
+}
+
+priv fn bounded_text(body: [u8]) -> (str, bool) {
+    let truncated = body.len() > BODY_LIMIT
+    let kept = if truncated { BODY_LIMIT } else { body.len() }
+    let text = std.text.from_utf8_lossy(body[0..kept])
+    if truncated { text.push(TRUNCATION_MARKER) }
+    (text, truncated)
+}
+
+/// Removes scripts, styles and tags from markup.
+// greybeard: byte matching, not an HTML parser, as in Rust. The text stays untrusted.
+priv fn strip_active_content(text: str, content_type: str) -> str fails { Error } {
+    match content_type {
+        "text/html" | "application/xml" | "text/xml" => strip_tags(remove_element(remove_element(text, "script"), "style"))?,
+        _ => text.clone(),
+    }
+}
+
+/// An element with no closing tag drops the rest of the text.
+priv fn remove_element(text: str, element: str) -> str {
+    let lower = std.text.ascii_lower_str(text)
+    let open = "<$element"
+    let close = "</$element>"
+    let output: str = ""
+    let position: u64 = 0
+    loop {
+        let start = lower.find_from(open, position) ?? break
+        output.push(text[position..start])
+        let end = lower.find_from(close, start) ?? return output
+        position = end + close.len()
+    }
+    output.push(text[position..text.len()])
+    output
+}
+
+priv fn strip_tags(text: str) -> str fails { Error } {
+    let bytes: [u8] = text
+    let output = std.bytes.Bytes.with_capacity(bytes.len())
+    let in_tag = false
+    for b in bytes {
+        if b == '<' {
+            in_tag = true
+        } else if b == '>' {
+            in_tag = false
+            output.push_byte(' ')
+        } else if !in_tag {
+            output.push_byte(b)
+        }
+    }
+    try { output.to_str()? } catch {
+        std.Malformed { .. } => fail Error.BodyRead,
+    }
+}
