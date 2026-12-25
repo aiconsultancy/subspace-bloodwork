@@ -41,8 +41,10 @@ and reduced its answer as `to_model` does. The 31 cases in
   `options`, the saved views `chartType`, `arrange` and `pivot` in
   `chartProperties`, and sorting of categories with non-ASCII names when there are
   too many to draw.
-- Any chart type outside the eight fails, and the error lists the eight. In Rust
-  some of the others compile and fail later in `to_model`.
+- Any chart type outside the eight fails, and the error lists the eight. The guide
+  says the same, but the Rust app draws eleven more: Histogram, Lollipop, Bump,
+  Slope, Combo, Range Area, Connected Scatter, ECDF, Strip, Gantt and Waterfall.
+  These are not ported yet. Bubble, Radar and Rose fail in Rust too.
 - The compiler is stricter than Flint. An unknown column, a missing field, a cell
   that is not a scalar, a row that is not an object and a member of the wrong type
   are errors. Flint draws an empty chart for an unknown column.
