@@ -28,6 +28,9 @@ typedef struct GError { GQuark domain; int code; char *message; } GError;
 typedef struct GList { void *data; struct GList *next; struct GList *prev; } GList;
 typedef struct GHashTable GHashTable;
 typedef struct GMainContext GMainContext;
+typedef struct GSource GSource;
+typedef struct GObject GObject;
+typedef struct GAsyncResult GAsyncResult;
 typedef struct GVariant GVariant;
 typedef struct GCancellable GCancellable;
 typedef struct GDBusConnection GDBusConnection;
@@ -41,6 +44,8 @@ typedef unsigned GBusType;
 typedef unsigned SecretServiceFlags;
 typedef unsigned SecretSearchFlags;
 typedef void (*GDestroyNotify)(void *);
+typedef gboolean (*GSourceFunc)(void *);
+typedef void (*GAsyncReadyCallback)(GObject *, GAsyncResult *, void *);
 typedef unsigned (*GHashFunc)(const void *);
 typedef gboolean (*GEqualFunc)(const void *, const void *);
 typedef GDBusMessage *(*GDBusMessageFilterFunction)(GDBusConnection *, GDBusMessage *, gboolean, void *);
@@ -72,7 +77,15 @@ enum { SECRET_SERVICE_OPEN_SESSION = 2, SECRET_SEARCH_ALL = 2, SECRET_ERROR_IS_L
     F(gboolean, g_variant_get_boolean, (GVariant *)) \
     F(gboolean, g_variant_check_format_string, (GVariant *, const char *, gboolean)) \
     F(void, g_variant_unref, (GVariant *)) \
-    F(GDBusConnection *, g_bus_get_sync, (GBusType, GCancellable *, GError **)) \
+    F(GSource *, g_timeout_source_new, (unsigned)) \
+    F(void, g_source_set_callback, (GSource *, GSourceFunc, void *, GDestroyNotify)) \
+    F(unsigned, g_source_attach, (GSource *, GMainContext *)) \
+    F(void, g_source_destroy, (GSource *)) \
+    F(void, g_source_unref, (GSource *)) \
+    F(GCancellable *, g_cancellable_new, (void)) \
+    F(void, g_cancellable_cancel, (GCancellable *)) \
+    F(void, g_bus_get, (GBusType, GCancellable *, GAsyncReadyCallback, void *)) \
+    F(GDBusConnection *, g_bus_get_finish, (GAsyncResult *, GError **)) \
     F(void, g_dbus_connection_set_exit_on_close, (GDBusConnection *, gboolean)) \
     F(unsigned, g_dbus_connection_add_filter, \
       (GDBusConnection *, GDBusMessageFilterFunction, void *, GDestroyNotify)) \
@@ -143,6 +156,9 @@ enum status {
     FAILED = 7,
 };
 
+/* The time for the login to the session bus, before the keyring can ask anything of a person. */
+enum { CONNECT_MS = 10000 };
+
 /* One operation, from the connection to the matching items. */
 struct call {
     GMainContext *context;
@@ -170,6 +186,44 @@ static int is_session_bus(const char *bus) {
     struct stat socket;
     return !strncmp(path, folder, length) && !strcmp(path + length, "/bus") && !stat(path, &socket) &&
            S_ISSOCK(socket.st_mode) && socket.st_uid == geteuid();
+}
+
+struct login {
+    GCancellable *cancellable;
+    GDBusConnection *bus;
+    int done;
+    int late;
+};
+
+static gboolean give_up(void *data) {
+    struct login *login = data;
+    login->late = 1;
+    lib.g_cancellable_cancel(login->cancellable);
+    return 0;
+}
+
+static void finish_login(GObject *source, GAsyncResult *result, void *data) {
+    (void)source;
+    struct login *login = data;
+    login->bus = lib.g_bus_get_finish(result, NULL);
+    login->done = 1;
+}
+
+/* Connects to the session bus. GLib alone waits without limit for a bus that accepts the connection
+ * and then says nothing. */
+static enum status connect_bus(struct call *call) {
+    struct login login = {.cancellable = lib.g_cancellable_new()};
+    GSource *timer = lib.g_timeout_source_new(CONNECT_MS);
+    lib.g_source_set_callback(timer, give_up, &login, NULL);
+    lib.g_source_attach(timer, call->context);
+    lib.g_bus_get(G_BUS_TYPE_SESSION, login.cancellable, finish_login, &login);
+    while (!login.done) lib.g_main_context_iteration(call->context, 1);
+    lib.g_source_destroy(timer);
+    lib.g_source_unref(timer);
+    lib.g_object_unref(login.cancellable);
+    call->bus = login.bus;
+    if (call->bus) return DONE;
+    return login.late ? FAILED : NO_SERVICE;
 }
 
 /* Notes that a person dismissed a prompt: libsecret does not report it. Runs on GLib's thread. */
@@ -237,12 +291,9 @@ static enum status open_call(struct call *call, const uint8_t *bus, size_t bus_l
     call->account = text_of(account, account_length);
     if (!call->service_name || !call->account) return FAILED;
 
+    enum status status = connect_bus(call);
+    if (status != DONE) return status;
     GError *error = NULL;
-    call->bus = lib.g_bus_get_sync(G_BUS_TYPE_SESSION, NULL, &error);
-    if (!call->bus) {
-        lib.g_error_free(error);
-        return NO_SERVICE;
-    }
     /* By default GLib ends the program when the session bus goes away. */
     lib.g_dbus_connection_set_exit_on_close(call->bus, 0);
     call->dismissed = lib.g_malloc0(sizeof *call->dismissed);
