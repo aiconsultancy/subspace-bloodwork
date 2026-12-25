@@ -1,0 +1,200 @@
+/// The panel in the real shell, with a window in memory.
+namespace chat
+
+priv struct OnlyChat { chat: Panel }
+
+impl dashboard.SpaceSet<Msg> for OnlyChat {
+    fn infos() -> Vec<dashboard.Info> { [dashboard.Space.info<Panel>()] }
+    fn view(s: Self, _ix: u64, t: dashboard.Tokens, mut v: ui.View<Msg>) { dashboard.mount(s.chat, t, mut v) { move m => move m } }
+    fn on(mut s: Self, move msg: Msg, mut out: dashboard.Outbox<Msg>) { dashboard.forward(mut s.chat, move msg, mut out) { move m => move m } }
+    fn tell(mut s: Self, _ix: u64, sig: dashboard.Signal, mut out: dashboard.Outbox<Msg>) { dashboard.tell(mut s.chat, sig, mut out) { move m => move m } }
+    fn facts(s: Self, _ix: u64) -> dashboard.Facts { s.chat.facts() }
+    fn offers(s: Self, _ix: u64) -> dashboard.Offers<Msg> { dashboard.offers(s.chat) { move m => move m } }
+}
+
+pub struct Desk { app: shell.App<OnlyChat, Msg>, scene: ui.Scene<shell.Msg<Msg>>, shell: ui.FakeShell = ui.FakeShell {}, now_ns: u64 = 1 }
+
+priv fn on_msg(mut a: shell.App<OnlyChat, Msg>, move msg: shell.Msg<Msg>, move cmds: ui.Cmds<shell.Msg<Msg>>) -> ui.Cmds<shell.Msg<Msg>> {
+    shell.update(mut a, move msg, mut cmds)
+    move cmds
+}
+
+pub fn Desk.play(mut d: Desk, move steps: Vec<ui.Input>) {
+    let tape = ui.Tape { steps: move steps }
+    let _ = tape.run_with(mut d.scene, mut d.app, mut d.shell, ui.OutlineText {}, shell.draw, on_msg)
+}
+
+pub fn Desk.wait(mut d: Desk, ms: u64) {
+    d.now_ns += ms * 1_000_000
+    d.play([.Tick { now_ns: d.now_ns }, .Tick { now_ns: d.now_ns + 1 }])
+    d.now_ns += 1
+}
+
+pub fn Desk.send(mut d: Desk, move msg: Msg) {
+    ui.dispatch_with(mut d.scene, mut d.app, shell.Msg.Space { msg: move msg }, shell.draw, on_msg)
+    d.wait(1)
+}
+
+pub fn Desk.hear(mut d: Desk, move event: agent.ChatEvent) { d.send(.Events { events: [agent.Event.in_chat(TAB, event)] }) }
+
+pub fn Desk.shows(d: Desk, id: ui.Id) -> bool { d.scene.rect_of(id) is .Some(_) }
+
+pub fn Desk.click(mut d: Desk, id: ui.Id) fails { std.NotFound } {
+    let .Some(b) = d.scene.rect_of(id) else { fail std.NotFound {} }
+    let (x, y) = (b.x + b.w * 0.5, b.y + b.h * 0.5)
+    d.play([.Move { x, y }, .Down { x, y }, .Up { x, y }])
+}
+
+/// The answers to cards that the panel asked for.
+pub fn Desk.answers(d: Desk) -> Vec<bool> {
+    let out: Vec<bool> = []
+    for request in d.app.spaces.chat.requests { if request is .Send { command: .Approve { allow, .. } } { out.push(allow) } }
+    out
+}
+
+priv fn desk(config: core.config.Config) -> Desk fails { product.Error, shell.RegistrationError } {
+    let only = product.Descriptor {
+        id: "example-app", binary_name: "example-app", display_name: "Test", bundle_id: "org.example.app"
+        release_repository: "example-org/example-app", boards: [product.BoardDescriptor { id: "chat", default_enabled: true }]
+    }.validate()?
+    let app = shell.App.new(only, OnlyChat { chat: Panel.new(config) }, shell.Choices {})?
+    let d = Desk { app: move app, scene: ui.Scene.open<shell.Msg<Msg>>(512, 1000.0, 700.0) }
+    d.play([.Tick { now_ns: 1 }])
+    ui.dispatch_with(mut d.scene, mut d.app, shell.Msg.Start, shell.draw, on_msg)
+    d.wait(1)
+    d
+}
+
+priv fn ready_desk() -> Desk fails { product.Error, shell.RegistrationError } {
+    let d = desk(acp_config())?
+    d.hear(.Ready { session_id: "s-1" })
+    d.app.spaces.chat.requests = []
+    d
+}
+
+priv fn answer_button(key: str) -> ui.Id { page_id().child("card").child("frame").child("answers").child(key) }
+
+test "a card does not take the focus, and Enter in the message field does not allow it" {
+    let d = ready_desk()?
+    assert d.scene.focused() == field_id()
+    d.hear(approval("write:1"))
+    assert d.shows(answer_button("allow"))
+    assert d.scene.focused() == field_id()
+    d.wait(1000)
+    d.play([.Key { key: .Enter }, .Commit { text: "yes" }, .Key { key: .Enter }, .Key { key: .Space }])
+    assert d.answers().is_empty()
+}
+
+test "a click on Allow counts only after the card was on screen for a moment" {
+    let d = ready_desk()?
+    d.hear(approval("write:1"))
+    d.click(answer_button("allow"))?
+    assert d.answers().is_empty()
+    d.wait(ARM_MS.to_u64() + 10)
+    d.click(answer_button("allow"))?
+    assert d.answers() == [true]
+}
+
+test "a double click on Allow does not allow the next request" {
+    let d = ready_desk()?
+    d.hear(approval("write:1"))
+    d.wait(ARM_MS.to_u64() + 10)
+    d.hear(approval("write:2"))
+    d.click(answer_button("allow"))?
+    assert d.answers() == [true]
+    d.send(.Delivered { command: .Approve { request_id: "write:1", allow: true }, error: .None })
+    assert d.app.spaces.chat.cards[0].id == "write:2"
+    d.click(answer_button("allow"))?
+    assert d.answers() == [true]
+}
+
+test "Deny works at once, and a cut request has no Allow" {
+    let d = ready_desk()?
+    d.hear(.Approval { request_id: "run:1", summary: "OpenCode asks to Run a command (command=echo…)" })
+    assert !d.shows(answer_button("allow"))
+    d.click(answer_button("deny"))?
+    assert d.answers() == [false]
+    assert d.scene.focused() == field_id()
+}
+
+test "a card that nobody answers goes away after five minutes" {
+    let d = ready_desk()?
+    d.hear(approval("write:1"))
+    d.wait(299_000)
+    assert d.shows(answer_button("deny"))
+    d.wait(2_000)
+    assert !d.shows(answer_button("deny"))
+    assert d.answers().is_empty()
+}
+
+test "a person types and sends with the keyboard, and stops with the button" {
+    let d = ready_desk()?
+    d.play([.Commit { text: "Hello agent" }, .Key { key: .Enter }])
+    let sent = std.mem.take(mut d.app.spaces.chat.requests)
+    assert sent.len() == 1
+    let .Send { command } = sent[0].clone() else { fail std.NotFound {} }
+    assert command is .Chat { command: .Send { text, .. }, .. } && text == "Hello agent"
+    d.send(.Delivered { command, error: .None })
+    assert d.app.spaces.chat.draft == ""
+    d.click(page_id().child("composer").child("line").child("stop"))?
+    assert d.app.spaces.chat.requests == [Request.Send { command: .Chat { chat: TAB, command: .Abort } }]
+}
+
+test "chat that is off shows why, and no message field" {
+    let d = desk(core.config.Config.new())?
+    assert d.shows(page_id().child("off").child("why"))
+    assert !d.shows(field_id())
+    assert d.app.spaces.chat.requests.is_empty()
+    assert d.app.spaces.facts(0).status == "Chat is off"
+}
+
+test "the tab says when the agent waits" {
+    let d = ready_desk()?
+    assert d.app.spaces.facts(0).badge == ""
+    d.hear(.Delta { kind: .Assistant, text: "Hello " })
+    assert d.app.spaces.facts(0).badge == "…" && d.app.spaces.facts(0).busy
+    d.hear(approval("write:1"))
+    assert d.app.spaces.facts(0).badge == "!"
+    assert d.app.spaces.facts(0).status == "OpenCode waits for your answer"
+}
+
+test "a tool row opens its result, and a failure says so" {
+    let d = ready_desk()?
+    d.hear(.Entry { entry: row("tool:1", call("c1", .Failed, "missing.md does not exist.")) })
+    let r = list_id().child("tool:1").child(REST)
+    assert d.scene.a11y.speak(dashboard.action_id(r.child("head"))).contains("Find the critical risks, github_search query=bug, Failed")
+    assert !d.shows(r.child("result"))
+    d.click(r.child("head"))?
+    assert d.shows(r.child("result"))
+}
+
+test "a tool row shows every line and hidden character of its arguments" {
+    let d = ready_desk()?
+    d.hear(.Entry { entry: row("tool:1", .Tool { call: agent.ToolCall { call_id: "c1", title: "Run", detail: "command=ls \u{202e}x\nrm -r build", status: .Running, result: "" } }) })
+    let head = list_id().child("tool:1").child(REST).child("head")
+    assert d.scene.a11y.speak(dashboard.action_id(head)).contains("command=ls \\u{202e}x\\nrm -r build")
+}
+
+test "only the parts near the window are drawn, at the same place" {
+    let d = ready_desk()?
+    let text = ""
+    for i in 0..400u64 { text.push("Paragraph $i of a long reply.\n\n") }
+    d.hear(.Entry { entry: row("acp:1:text", .Assistant { text }) })
+    let all = d.scene.node_count()
+    let last = list_id().child("acp:1:text").child(part_key(23))
+    let .Some(before) = d.scene.rect_of(last) else { fail std.NotFound {} }
+    assert d.app.spaces.chat.look(d.scene)
+    d.send(.Looked)
+    assert d.scene.node_count() < all / 4
+    let .Some(after) = d.scene.rect_of(last) else { fail std.NotFound {} }
+    assert after == before
+    assert !d.app.spaces.chat.look(d.scene)
+    // At the end of the scroll, the first part is a box and the last one is drawn.
+    let .Some(area) = d.scene.rect_of(rows_id()) else { fail std.NotFound {} }
+    d.play([.Wheel { x: area.x + 50.0, y: area.y + 50.0, dy: 1.0e6 }])
+    d.wait(2_000)
+    assert d.app.spaces.chat.look(d.scene)
+    d.send(.Looked)
+    assert d.shows(list_id().child("acp:1:text").child(part_key(23)).index(383))
+    assert !d.shows(list_id().child("acp:1:text").child(part_key(0)).index(0))
+}

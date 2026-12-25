@@ -1,0 +1,57 @@
+namespace chat
+
+priv fn read(text: str) -> Vec<Block> {
+    let r = Reply.new()
+    r.append(text)
+    r.all()
+}
+
+priv fn Reply.all(r: Reply) -> Vec<Block> {
+    let out = r.done.clone()
+    for b in r.open { out.push(b.clone()) }
+    out
+}
+
+priv const SAMPLE: str = "# Title\n\nSome **bold** text with `code` and a [link](https://example.org).\nSame paragraph.\n\n1. one\n2. two\n   - nested\n\n- [x] done\n\n```rust\nlet a = 1;\n\nlet b = 2;\n```\n\n> quoted\n\n| A | Long head |\n| --- | --- |\n| 1 | x |\n\n---\n\nLast é line"
+
+test "Markdown becomes blocks with plain text" {
+    let blocks = read(SAMPLE)
+    assert blocks[0] == .Heading { level: 1, text: "Title" }
+    assert blocks[1] == .Paragraph { text: "Some bold text with `code` and a link (https://example.org). Same paragraph." }
+    assert blocks[2] == .Item { depth: 1, marker: "1.", text: "one" }
+    assert blocks[3] == .Item { depth: 1, marker: "2.", text: "two" }
+    assert blocks[4] == .Item { depth: 2, marker: "•", text: "nested" }
+    assert blocks[5] == .Item { depth: 1, marker: "☑", text: "done" }
+    assert blocks[6] == .Code { language: "rust", text: "let a = 1;\n\nlet b = 2;" }
+    assert blocks[7] == .Quote { text: "quoted" }
+    assert blocks[8] == .Table { text: "A  Long head\n─  ─────────\n1  x" }
+    assert blocks[9] == .Rule
+    assert blocks[10] == .Paragraph { text: "Last é line" }
+    assert blocks.len() == 11
+}
+
+test "a link shows its address unless the text is the address" {
+    assert read("[safe](https://other.example)") == [Block.Paragraph { text: "safe (https://other.example)" }]
+    assert read("<https://example.org>") == [Block.Paragraph { text: "https://example.org" }]
+}
+
+/// The blocks do not depend on where the stream was cut.
+test "text in pieces gives the blocks of the whole text" {
+    let whole = read(SAMPLE)
+    let chars: Vec<str> = []
+    for ch in SAMPLE.chars() { chars.push(std.text.from_scalar(ch)) }
+    for size in 1..9u64 {
+        let r = Reply.new()
+        let piece = ""
+        for i in 0..chars.len() {
+            piece.push(chars[i])
+            if (i + 1) % size == 0 || i + 1 == chars.len() {
+                r.append(piece)
+                piece = ""
+            }
+        }
+        assert r.source == SAMPLE
+        assert r.all() == whole
+        assert r.done.len() > 5
+    }
+}

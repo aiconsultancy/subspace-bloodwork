@@ -38,6 +38,9 @@ pub enum Event<Msg> {
     Copy { text: str }
     /// Scroll until the control is in view, then give it the focus.
     Reveal { id: ui.Id }
+    /// The scroll container `id` got more at its end. Keep the end in view, unless the person
+    /// scrolled away from it.
+    Follow { id: ui.Id }
 }
 
 /// Collects the effects and events of one update.
@@ -84,6 +87,7 @@ pub fn Outbox.absorb<Msg, Child>(mut o: Outbox<Msg>, move child: Outbox<Child>, 
             .Navigate { space, item } => .Navigate { space: move space, item: move item }
             .Copy { text } => .Copy { text: move text }
             .Reveal { id } => .Reveal { id }
+            .Follow { id } => .Follow { id }
         })
     }
 }

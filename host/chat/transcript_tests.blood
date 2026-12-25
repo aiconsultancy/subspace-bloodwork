@@ -1,0 +1,57 @@
+namespace chat
+
+priv fn row(id: str, move entry: agent.Entry) -> agent.TranscriptEntry { agent.TranscriptEntry { id: id.clone(), entry } }
+
+priv fn call(id: str, status: agent.ToolStatus, result: str) -> agent.Entry {
+    .Tool { call: agent.ToolCall { call_id: id.clone(), title: "Find the critical risks", detail: "github_search query=bug", status, result: result.clone() } }
+}
+
+test "authoritative messages replace streams and duplicate events" {
+    let rows: Vec<Row> = []
+    for text in ["hel", "lo"] { append(mut rows, .Assistant, text) }
+    assert rows.len() == 1
+    assert rows[0].text.source == "hello"
+    assert is_streaming(rows[0].id)
+    for text in ["hello world", "corrected"] { upsert(mut rows, row("sdk:1", .Assistant { text: text.clone() })) }
+    assert rows.len() == 1
+    assert rows[0].id == "sdk:1"
+    assert rows[0].text.source == "corrected"
+}
+
+test "a tool call keeps one row from start to completion" {
+    let rows: Vec<Row> = []
+    upsert(mut rows, row("tool:c1", call("c1", .Running, "")))
+    upsert(mut rows, row("tool:c1", call("c1", .Done, "3 risks")))
+    assert rows.len() == 1
+    let .Some(done) = rows[0].call else { fail std.NotFound {} }
+    assert done.status is .Done && done.result == "3 risks"
+    upsert(mut rows, row("tool:c2", call("c2", .Running, "")))
+    assert rows.len() == 2
+}
+
+test "reasoning deltas stream into one thinking row" {
+    let rows: Vec<Row> = []
+    for text in ["step ", "one"] { append(mut rows, .Thinking, text) }
+    assert rows.len() == 1
+    assert rows[0].kind is .Thinking && rows[0].text.source == "step one"
+    upsert(mut rows, row("r1", .Thinking { text: "step one, step two" }))
+    assert rows.len() == 1
+    assert rows[0].id == "r1"
+}
+
+test "a complete reply keeps the blocks and the place of its stream" {
+    let rows: Vec<Row> = []
+    append(mut rows, .Assistant, "One.\n\nTwo.")
+    let key = rows[0].key.clone()
+    upsert(mut rows, row("acp:1:text", .Assistant { text: "One.\n\nTwo." }))
+    assert rows.len() == 1 && rows[0].id == "acp:1:text" && rows[0].key == key
+    assert !is_streaming(rows[0].id)
+}
+
+test "a row marks a call that never finished" {
+    let made = call("c1", .Aborted, "")
+    let .Tool { call: stopped } = made else { fail std.NotFound {} }
+    assert tool_label(stopped) == "Find the critical risks (did not finish)"
+    assert tool_state(.Aborted) == "Stopped"
+    assert tool_label(agent.ToolCall { status: .Done, ..stopped }) == "Find the critical risks"
+}

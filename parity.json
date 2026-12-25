@@ -63,9 +63,9 @@
       "package": "shell",
       "rust_lines": 57764,
       "rust_tests": 724,
-      "ported_tests": 21,
+      "ported_tests": 22,
       "status": "partial",
-      "note": "Ported: board selection, palette sections, window title, toasts, app keys, the switcher, the capture of scenes in another way, and Settings that save the appearance and the Spaces. The other modules are not. Deferred, and still counted here: the report-issue hooks, and the Copilot and Pi settings. They are in shared files, so they have no exact count of lines; 5 tests have Pi in their name."
+      "note": "Ported: board selection, palette sections, window title, toasts, app keys, the switcher, the capture of scenes in another way, and Settings that save the appearance, the Spaces and the chat engine. The other modules are not. Deferred, and still counted here: the report-issue hooks, and the Copilot and Pi settings. They are in shared files, so they have no exact count of lines; 5 tests have Pi in their name."
     },
     {
       "name": "subspace-board-command",
@@ -84,9 +84,9 @@
       "package": "chat",
       "rust_lines": 12903,
       "rust_tests": 187,
-      "ported_tests": 0,
-      "status": "todo",
-      "note": "Active for the ACP engine. Deferred, and still counted here: the Copilot engine and the Pi engine. sign_in.rs (305 lines, 3 tests) serves only Copilot. No whole file serves only Pi; 4 tests have Pi in their name. The rest is in files that ACP shares, so it has no exact count."
+      "ported_tests": 11,
+      "status": "partial",
+      "note": "One tab with an ACP agent: the transcript, streamed text, send and stop, tool calls, approval cards, Reconnect, and the messages for chat that is off. Active and not ported: several tabs, sessions, attachments, slash commands, the choice of model, alerts and the details of a failure. Deferred, and still counted here: the Copilot engine and the Pi engine. sign_in.rs (305 lines, 3 tests) serves only Copilot. No whole file serves only Pi; 4 tests have Pi in their name. The rest is in files that ACP shares, so it has no exact count. Also deferred: native canvases, which only Copilot can open, 6 whole files (875 lines, 3 tests)."
     },
     {
       "name": "subspace-mcp",

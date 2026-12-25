@@ -47,6 +47,13 @@ pub fn button<Msg>(mut v: ui.View<Msg>, key: str, label: str, intent: Intent, t:
     v.button_box(key, label, .Hug, .Fixed { pt: 26.0 }, st, move msg)
 }
 
+/// A button that does nothing yet. A screen reader says that it is not available.
+pub fn button_off<Msg>(mut v: ui.View<Msg>, key: str, label: str, t: Tokens) {
+    let look = ui.Style { color: .Some(t.muted), hover_bg: .None, pressed_bg: .None, opacity: 0.6, pad: ui.Insets.xy(10.0, 5.0), ..button_style(t, .Neutral, v.scope_id().child(key)) }
+    v.text_box(key, label, .Hug, .Fixed { pt: 26.0 }, v.style(look))
+    v.describe(ui.DISABLED, "")
+}
+
 /// A control with its own content. The button has `label` as its accessible name; the content over
 /// it is decorative, because a screen reader reads the button.
 ///

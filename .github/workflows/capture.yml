@@ -6,6 +6,8 @@ on:
     paths:
       - board-kit/**
       - host/app/**
+      - host/chat/**
+      - runtimes/agent/**
       - spaces/**
       - apps/demo/**
       - scripts/capture.sh

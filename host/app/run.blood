@@ -4,8 +4,17 @@ namespace shell
 @derive(Copy, Eq, Show)
 priv enum Win { Main }
 
+/// What a host does with the Spaces between two frames, such as giving a chat the events of its engine.
+pub struct Attention<M> {
+    /// Messages for the Spaces.
+    pub msgs: Vec<M> = []
+    /// How soon to look again when nothing else happens.
+    pub again_ms: u64 = 60_000
+}
+
 /// Scrolls as `a` asked. Gives the control that came into view and now needs the focus.
 priv fn scroll_and_reveal<S, M: std.Storable>(mut a: App<S, M>, mut scene: ui.Scene<Msg<M>>) -> Option<ui.Id> {
+    if a.following is .Some(f) { a.following = .Some(dashboard.follow(mut scene, f)) }
     if std.mem.replace(mut a.to_scroll, .None) is .Some(down) { dashboard.scroll_page(mut scene, down) }
     let .Some(id) = a.to_reveal else { return .None }
     if !dashboard.reveal(mut scene, id) { return .None }
@@ -17,6 +26,13 @@ priv fn scroll_and_reveal<S, M: std.Storable>(mut a: App<S, M>, mut scene: ui.Sc
 ///
 /// Returns 0 on a clean exit and 2 when the window could not open.
 pub fn run<S: dashboard.SpaceSet<M> + std.Storable, M: std.Clone + std.Storable>(move app: App<S, M>, move store: Store) -> u8
+    needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Clock, core.former_ids.Installed, core.config.ChatDefault } {
+    run_attended(move app, move store) { _, _ => Attention {} }
+}
+
+/// As [[run]], and calls `attend` after each frame, with the scene of that frame.
+@inline
+pub fn run_attended<S: dashboard.SpaceSet<M> + std.Storable, M: std.Clone + std.Storable>(move app: App<S, M>, move store: Store, attend: |mut S, ui.Scene<Msg<M>>| -> Attention<M>) -> u8
     needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Clock, core.former_ids.Installed, core.config.ChatDefault } {
     let r = ui.app.Runner.open<Win, Msg<M>>()
     defer r.close()
@@ -35,12 +51,13 @@ pub fn run<S: dashboard.SpaceSet<M> + std.Storable, M: std.Clone + std.Storable>
         if !more { return 0 }
         // `Runner` has no public way to the scene of a window except to take its slot for a moment.
         let revealed: Option<ui.Id> = .None
-        if (a.to_reveal is .Some(_) || a.to_scroll is .Some(_)) && r.find_slot(.Main) is .Some(ix) {
+        let scrolls = a.to_reveal is .Some(_) || a.to_scroll is .Some(_)
+        if (scrolls || a.following is .Some(_)) && r.find_slot(.Main) is .Some(ix) {
             if r.take_slot(ix) is .Some(slot) {
                 revealed = scroll_and_reveal(mut a, mut slot.session.scene)
                 r.restore_slot(ix, move slot)
             }
-            r.wake_now()
+            if scrolls { r.wake_now() }
         }
         if revealed is .Some(id) {
             let _ = r.send(mut a, .Main, .FocusSoon { id }, { mut a, move m, mut cmds => update(mut a, move m, mut cmds) })
@@ -55,6 +72,15 @@ pub fn run<S: dashboard.SpaceSet<M> + std.Storable, M: std.Clone + std.Storable>
         }
         if std.mem.replace(mut start, .None) is .Some(m) {
             let _ = r.send(mut a, .Main, move m, { mut a, move m, mut cmds => update(mut a, move m, mut cmds) })
+        }
+        let attention = Attention<M> {}
+        if r.find_slot(.Main) is .Some(ix) && r.take_slot(ix) is .Some(slot) {
+            attention = attend(mut a.spaces, slot.session.scene)
+            r.restore_slot(ix, move slot)
+        }
+        r.set_idle_wait_ms(attention.again_ms)
+        for msg in move attention.msgs {
+            let _ = r.send(mut a, .Main, .Space { msg: move msg }, { mut a, move m, mut cmds => update(mut a, move m, mut cmds) })
         }
     }
 }

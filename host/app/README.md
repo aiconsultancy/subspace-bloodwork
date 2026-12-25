@@ -11,16 +11,16 @@ blood run demo.main -- --open palette
 
 Ported so far: the selection rules of `registry`, the section rules of
 `palette`, the window title, the toasts, the app keys, `capture`, and a Settings
-dialog that saves the appearance and the choice of Spaces. [docs/capture.md](../../docs/capture.md) explains the capture.
+dialog that saves the appearance, the choice of Spaces and the chat engine. [docs/capture.md](../../docs/capture.md) explains the capture.
 
 ## Differences from Rust
 
 - `update` cannot reach a file. It puts a `Request` in `App.requests`, and `run`
   gives it to `Store` and sends the `Reply` back. The open `config.json` can hold a
   token, so it stays in `Store`. No token is shown, and no secret is written.
-- Settings saves the choice of Spaces in `config.json`, and the theme and the row
-  spacing in `state.json`. It writes `config.json` only when that choice changed,
-  and changes only the `boards` object. The order of the Spaces is read, but there
+- Settings saves the choice of Spaces and the chat engine in `config.json`, and the
+  theme and the row spacing in `state.json`. It writes `config.json` only when one of
+  the first two changed. Without a change to chat, it changes only the `boards` object. The order of the Spaces is read, but there
   is no control to change it.
 - The theme uses the key of the source, `appearance.theme`. The row spacing uses the
   new key `appearance.row-spacing`, because `board.jig` holds density tokens that
@@ -36,6 +36,11 @@ dialog that saves the appearance and the choice of Spaces. [docs/capture.md](../
   ported. "board choices resolve product defaults and preserve untouched overrides"
   has no assertions on `initial_enabled` and `initial_explicit`: a `SpaceChoice` holds
   only a choice that changed.
+- The page *Chat* offers Off and ACP. A saved Copilot or Pi choice shows as Off, with a
+  message, and stays in the file until the person chooses ACP. The source does this for
+  Copilot only, because its build always has Pi. The page *Experiments* has only ACP
+  chat. "unchanged chat engine does not block saving other settings" has no assertion
+  for a change to Pi, which this page cannot make.
 - `App.new` fails when every Space is off. In the source, Settings refuses such a
   choice, and Settings here keeps the last Space on.
 - F11 does not show the eleventh Space on Linux. The Linux host of `ui` uses it

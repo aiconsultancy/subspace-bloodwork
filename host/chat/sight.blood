@@ -1,0 +1,66 @@
+/// Which parts of a long transcript the window draws.
+///
+/// `ui` lays out and paints each node of a scroll container, also far outside the window, so a frame of
+/// a long conversation takes long. A part outside the window is an empty box of the same height instead.
+namespace chat
+
+/// How far outside the window a part is still drawn, in window heights.
+priv const MARGIN: f32 = 1.0
+
+@derive(Copy, Eq, Show)
+pub struct PartSize {
+    pub height: f32
+    /// Whether the part is in the window or near it.
+    pub near: bool
+}
+
+/// The parts that a frame showed, by view id. A part that is not here is drawn, and so measured.
+pub struct Sight {
+    pub parts: std.BTreeMap<u64, PartSize> = std.BTreeMap.new()
+    /// The width at which the heights are true.
+    pub width: f32 = 0.0
+}
+
+/// The height of the empty box to draw for the part `id`, or `.None` to draw the part.
+pub fn Sight.skipped(s: Sight, id: ui.Id) -> Option<f32> {
+    match s.parts.get_cloned(id.bits) {
+        .Some(part) if !part.near => .Some(part.height)
+        _ => .None
+    }
+}
+
+/// Looks at the last frame. True when the next one must draw other parts.
+pub fn Panel.look<M>(mut p: Panel, scene: ui.Scene<M>) -> bool {
+    let .Some(window) = scene.rect_of(rows_id()) else { return false }
+    let .Some(list) = scene.rect_of(list_id()) else { return false }
+    if list.w != p.sight.width {
+        let had = !p.sight.parts.is_empty()
+        p.sight.parts = std.BTreeMap.new()
+        p.sight.width = list.w
+        if had { return true }
+    }
+    let top = window.y - window.h * MARGIN
+    let bottom = window.y + window.h * (1.0 + MARGIN)
+    let changed = false
+    for row in p.rows {
+        let id = list_id().child(row.key)
+        for g in 0..row.finished_parts() { if p.sight.note(scene, id.child(part_key(g)), top, bottom) { changed = true } }
+        // The row that still grows is not one part.
+        if !is_streaming(row.id) && p.sight.note(scene, id.child(REST), top, bottom) { changed = true }
+    }
+    changed
+}
+
+/// The rest of a row, after its finished parts.
+priv const REST: str = "rest"
+priv fn part_key(g: u64) -> str { "part-$g" }
+
+priv fn Sight.note<M>(mut s: Sight, scene: ui.Scene<M>, id: ui.Id, top: f32, bottom: f32) -> bool {
+    let .Some(r) = scene.rect_of(id) else { return false }
+    let part = PartSize { height: r.h, near: r.y + r.h >= top && r.y <= bottom }
+    let before = s.parts.get_cloned(id.bits)
+    if before == .Some(part) { return false }
+    s.parts.insert(id.bits, part)
+    // A part that is not known yet is drawn already.
+    match before { .Some(old) => old.near != part.near, .None => !part.near }
+}
