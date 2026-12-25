@@ -49,7 +49,9 @@ priv fn attend_staged<M>(mut s: StagedAgent, mut p: chat.Panel, scene: ui.Scene<
 }
 
 priv fn StagedAgent.entry(mut s: StagedAgent, after: u64, id: str, move entry: agent.Entry) {
-    s.say(after, .Entry { entry: agent.TranscriptEntry { id: "$id-${s.frame}", entry } })
+    // The start and the end of a call have one row.
+    let row = if entry is .Tool { .. } { id.clone() } else { "$id-${s.frame}" }
+    s.say(after, .Entry { entry: agent.TranscriptEntry { id: row, entry } })
 }
 
 priv fn call(title: str, detail: str, status: agent.ToolStatus, result: str) -> agent.Entry {
