@@ -1,0 +1,26 @@
+namespace agent
+
+priv fn tool_call(title: str, detail: str) -> ToolCall {
+    ToolCall { call_id: "c1", title: title.clone(), detail: detail.clone(), status: .Done, result: "" }
+}
+
+test "a title only repeats the detail when it says the same thing" {
+    assert repeats("SELECT 1", "query=SELECT 1")
+    assert repeats("Run the query", "run   the\nquery")
+    assert !repeats("Find the critical risks", "github_search query=is:open")
+    assert !repeats("", "query=SELECT 1")
+    assert !repeats("Read services", "")
+}
+
+test "a row shows the arguments only when they add something" {
+    assert tool_call("Read services", "github_search").shown_detail() == "github_search"
+    assert tool_call("SELECT id FROM work_items", "query=SELECT id FROM work_items").shown_detail() == ""
+    assert tool_call("Read services", "  ").shown_detail() == ""
+}
+
+test "an unsupported effort is not sent to the runtime" {
+    let choice = ModelChoice { id: "model", label: "Model", efforts: ["high"] }
+    assert choice.supported_effort(.Some("high")) == .Some("high")
+    assert choice.supported_effort(.Some("max")) is .None
+    assert choice.supported_effort(.None) is .None
+}
