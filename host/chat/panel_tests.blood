@@ -182,6 +182,8 @@ test "a draft stays until the engine took it" {
     p.tell(.Submit)
     assert p.requests.is_empty() && p.draft == "Another"
     assert p.error == .Some("OpenCode is still answering. Wait for it, or press Stop.")
+    p.hear(.TurnDone)
+    assert p.error is .None && p.draft == "Another"
 }
 
 test "Stop ends a turn, or takes back a message that waits" {
@@ -226,6 +228,20 @@ test "an agent that ends while it starts leaves its reason and Reconnect" {
     assert p.run is .Disconnected && p.error == .Some("OpenCode exited unexpectedly.")
     p.tell(.Reconnect)
     assert p.requests == [Request.Connect]
+}
+
+test "a message that the engine refuses goes back to the draft" {
+    let p = ready_panel()
+    for confirmed in [false, true] {
+        p.tell(.Typed { text: "Hello" })
+        p.tell(.Submit)
+        let _ = p.accept()
+        assert p.draft == "" && p.is_busy()
+        if confirmed { p.hear(.Entry { entry: row("acp:1:user", .User { text: "Hello" }) }) }
+        p.hear(.Error { message: "That chat is no longer open." })
+        p.hear(.TurnDone)
+        assert p.draft == (if confirmed { "" } else { "Hello" })
+    }
 }
 
 test "text without a complete row stays when the next turn has one" {

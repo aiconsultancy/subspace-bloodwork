@@ -83,6 +83,8 @@ pub struct Panel {
     pub draft: str = ""
     /// A message that goes as soon as the chat is ready.
     pub queued: Option<str> = .None
+    /// The message that the engine took and did not show in the chat yet. It can still refuse it.
+    pub unconfirmed: Option<str> = .None
     /// What went wrong, until the next turn.
     pub error: Option<str> = .None
     /// The last notice of the engine.
@@ -162,7 +164,7 @@ priv fn Panel.submit(mut p: Panel) {
     let text = core.text.trim(p.draft).clone()
     if text.is_empty() || p.off is .Some(_) { return }
     match p.run {
-        .Running => p.error = .Some("${p.engine} is still answering. Wait for it, or press Stop.")
+        .Running => p.error = .Some(p.still_answering())
         .Idle => p.ask(.Send { text, context: [], images: [] })
         .Starting => if p.queued is .None {
             p.rows.push(Row.new(WAITING_ROW, .Info { text: "Waiting for ${p.engine} to start. Your message goes as soon as it does." }))
@@ -201,6 +203,7 @@ priv fn Panel.delivered(mut p: Panel, command: agent.Command, error: Option<str>
     match command {
         .Chat { command: .Send { text, .. }, .. } => {
             if core.text.trim(p.draft) == text { p.draft = "" }
+            p.unconfirmed = .Some(text.clone())
             p.error = .None
             p.notice = ""
             p.run = .Running
@@ -232,7 +235,10 @@ priv fn Panel.receive_chat(mut p: Panel, event: agent.ChatEvent, mut out: dashbo
             if std.mem.replace(mut p.queued, .None) is .Some(text) { p.ask(.Send { text: text.clone(), context: [], images: [] }) }
         }
         .History { entries } => p.rows = [Row.new(row.id, row.entry) for row in entries]
-        .Entry { entry } => upsert(mut p.rows, entry)
+        .Entry { entry } => {
+            if entry.entry is .User { .. } { p.unconfirmed = .None }
+            upsert(mut p.rows, entry)
+        }
         .Delta { kind, text } => {
             if p.run is .Idle { p.run = .Running }
             append(mut p.rows, kind, text)
@@ -249,9 +255,13 @@ priv fn Panel.receive_chat(mut p: Panel, event: agent.ChatEvent, mut out: dashbo
     }
 }
 
+priv fn Panel.still_answering(p: Panel) -> str { "${p.engine} is still answering. Wait for it, or press Stop." }
+
 /// The turn ended, and its open requests with it. A chat that ends before it was ready did not start.
 priv fn Panel.end(mut p: Panel) {
     p.cards = []
+    if p.error == .Some(p.still_answering()) { p.error = .None }
+    p.take_back()
     close_streams(mut p.rows)
     match p.run {
         .Running => p.run = .Idle
@@ -260,10 +270,16 @@ priv fn Panel.end(mut p: Panel) {
     }
 }
 
+/// Gives the person a refused message back, unless there is a new draft.
+priv fn Panel.take_back(mut p: Panel) {
+    if std.mem.replace(mut p.unconfirmed, .None) is .Some(text) && p.draft == "" { p.draft = text }
+}
+
 /// The engine stopped: a running turn ends with its requests, and nothing is allowed.
 priv fn Panel.disconnect(mut p: Panel) {
     p.cards = []
     p.run = .Disconnected
+    p.take_back()
     close_streams(mut p.rows)
     abort_calls(mut p.rows)
     if p.error is .None { p.error = .Some("${p.engine} is not running. Click Reconnect to start it again.") }

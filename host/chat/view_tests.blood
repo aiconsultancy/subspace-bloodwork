@@ -114,6 +114,7 @@ test "Deny works at once, and a cut request has no Allow" {
     assert !d.shows(answer_button("allow"))
     d.click(answer_button("deny"))?
     assert d.answers() == [false]
+    assert d.scene.focused() == field_id()
 }
 
 test "a card that nobody answers goes away after five minutes" {
@@ -165,6 +166,13 @@ test "a tool row opens its result, and a failure says so" {
     assert !d.shows(r.child("result"))
     d.click(r.child("head"))?
     assert d.shows(r.child("result"))
+}
+
+test "a tool row shows every line and hidden character of its arguments" {
+    let d = ready_desk()?
+    d.hear(.Entry { entry: row("tool:1", .Tool { call: agent.ToolCall { call_id: "c1", title: "Run", detail: "command=ls \u{202e}x\nrm -r build", status: .Running, result: "" } }) })
+    let head = list_id().child("tool:1").child(REST).child("head")
+    assert d.scene.a11y.speak(dashboard.action_id(head)).contains("command=ls \\u{202e}x\\nrm -r build")
 }
 
 test "only the parts near the window are drawn, at the same place" {

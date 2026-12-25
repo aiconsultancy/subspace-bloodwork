@@ -154,7 +154,8 @@ priv fn Script.turn(mut s: Script, input: std.sync.Channel<str>, text: str) need
         "ignore" => while !s.ended { pause(50) }
         "crash" => {
             std.sys.Stdio.eprintln("scripted-agent: this crash is a part of the script")
-            s.ended = true
+            // A failed check ends the process at once, also while the other task reads.
+            assert s.ended
         }
         _ => {
             chunk("agent_thought_chunk", "The person wants to see an answer. ")
