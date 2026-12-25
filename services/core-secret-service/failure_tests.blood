@@ -1,0 +1,180 @@
+/// Sessions without a keyring, and a scripted keyring that fails.
+namespace core_secret_service
+
+priv fn first_error() -> Option<core.keychain.Error> needs { core.Keychain } {
+    match try load("ann") {
+        .Ok(_) => .None,
+        .Err(error) => .Some(error),
+    }
+}
+
+test "each kind of failure has a text without details" {
+    let shown = [
+        "${error_of(NO_LIBRARY)}", "${error_of(NO_SERVICE)}", "${error_of(LOCKED)}", "${error_of(CANCELLED)}",
+        "${error_of(7)}",
+    ]
+    let parts = ["libsecret is not installed", "No keyring service", "is locked", "was not unlocked", "is unavailable"]
+    for i in 0..parts.len() { assert shown[i].contains(parts[i]) }
+    assert error_of(TOO_LARGE) == .TooLarge
+    assert error_of(-1) == .Unavailable
+}
+
+test "the session bus is the one that the desktop names" {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("DBUS_SESSION_BUS_ADDRESS", "unix:path=/a"), ("XDG_RUNTIME_DIR", "/run/x")])?) } {
+        assert session_bus()? == "unix:path=/a"
+    }
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("DBUS_SESSION_BUS_ADDRESS", ""), ("XDG_RUNTIME_DIR", "/run/x")])?) } {
+        assert session_bus()? == "unix:path=/run/x/bus"
+    }
+    provide { std.sys.Env.Test } { assert (try session_bus()) is .Err(.NoService) }
+}
+
+test "without a keyring each operation says so" {
+    provide { std.sys.Host, TestProcess } {
+        let .Some(session) = start_session(["none"])? else { return }
+        defer stop(move session)
+        provide { std.sys.Env.Fixed(session_env(session.address)?), LibSecret, Live } {
+            assert (try load("ann")) is .Err(.NoService)
+            assert (try save("ann", "first")) is .Err(.NoService)
+            assert (try forget("ann")) is .Err(.NoService)
+        }
+        // No bus at all.
+        name_bus("unix:path=/nonexistent/no-bus")?
+        provide { std.sys.Env.Fixed(session_env("unix:path=/nonexistent/no-bus")?), LibSecret, Live } {
+            assert (try load("ann")) is .Err(.NoService)
+        }
+    }
+}
+
+test "a bus that the process does not have is refused" {
+    provide { std.sys.Host, TestProcess } {
+        let .Some(session) = start_session(["fake"])? else { return }
+        defer stop(move session)
+        provide { std.sys.Env.Fixed(session_env("${session.address}x")?), LibSecret, Live } {
+            assert (try load("ann")) is .Err(.NoService)
+            assert (try save("ann", "first")) is .Err(.NoService)
+        }
+        provide { std.sys.Env.Test, LibSecret, Live } { assert (try load("ann")) is .Err(.NoService) }
+        assert ask(mut session, "calls")? == "calls"
+    }
+}
+
+test "a keyring that is locked and does not ask is locked" {
+    provide { std.sys.Host, TestProcess } {
+        let .Some(session) = start_session(["fake", "locked=1"])? else { return }
+        defer stop(move session)
+        provide { std.sys.Env.Fixed(session_env(session.address)?), LibSecret, Live } {
+            assert (try load("ann")) is .Err(.Locked)
+            assert (try save("ann", "first")) is .Err(.Locked)
+            assert (try forget("ann")) is .Err(.Locked)
+        }
+        assert !ask(mut session, "calls")?.contains("Set")
+    }
+}
+
+test "a session without encryption is refused before a secret is sent" {
+    provide { std.sys.Host, TestProcess } {
+        let .Some(session) = start_session(["fake", "session=plain"])? else { return }
+        defer stop(move session)
+        provide { std.sys.Env.Fixed(session_env(session.address)?), LibSecret, Live } {
+            assert (try save("ann", "first")) is .Err(.Unavailable)
+            assert (try load("ann")) is .Err(.Unavailable)
+        }
+        assert ask(mut session, "calls")? == "calls OpenSession OpenSession OpenSession OpenSession"
+    }
+}
+
+test "two items for one account are an error and stay" {
+    provide { std.sys.Host, TestProcess } {
+        let .Some(session) = start_session(["fake", "items=2"])? else { return }
+        defer stop(move session)
+        provide { std.sys.Env.Fixed(session_env(session.address)?), LibSecret, Live } {
+            assert (try load("ann")) is .Err(.Unavailable)
+            assert (try save("ann", "first")) is .Err(.Unavailable)
+            assert (try forget("ann")) is .Err(.Unavailable)
+        }
+        let calls = ask(mut session, "calls")?
+        assert !calls.contains("Secret") && !calls.contains("Delete") && !calls.contains("Create")
+    }
+}
+
+test "an answer that is not a secret of the session is an error" {
+    provide { std.sys.Host, TestProcess } {
+        let .Some(session) = start_session(["fake"])? else { return }
+        defer stop(move session)
+        provide { std.sys.Env.Fixed(session_env(session.address)?), LibSecret, Live } {
+            assert first_error() == .Some(.Unavailable)
+        }
+        assert ask(mut session, "calls")?.contains("GetSecret")
+    }
+}
+
+/// What fails when the keyring stops or hangs in `method`.
+@derive(Copy)
+priv enum Step {
+    Load
+    Save
+    Forget
+}
+
+priv fn attempt(step: Step) -> Option<core.keychain.Error> needs { LibSecret, std.sys.Env } {
+    let result: Result<(), core.keychain.Error> = match step {
+        .Load => try { let _ = read_item(APP, "ann")? },
+        .Save => try write_item(APP, "ann", core.keychain.Item.text("first")),
+        .Forget => try delete_item(APP, "ann"),
+    }
+    match result {
+        .Ok(_) => .None,
+        .Err(error) => .Some(error),
+    }
+}
+
+priv struct Stop {
+    step: Step
+    method: str
+    options: Vec<str>
+}
+
+/// Each method of the service that an operation needs.
+priv fn stops() -> Vec<Stop> {
+    [
+        Stop { step: .Load, method: "OpenSession", options: [] },
+        Stop { step: .Load, method: "SearchItems", options: [] },
+        Stop { step: .Load, method: "GetSecret", options: [] },
+        Stop { step: .Load, method: "Unlock", options: ["locked=1"] },
+        Stop { step: .Load, method: "Prompt", options: ["locked=1", "prompt=unlock"] },
+        Stop { step: .Save, method: "SetSecret", options: [] },
+        Stop { step: .Save, method: "CreateItem", options: ["items=0"] },
+        Stop { step: .Forget, method: "Delete", options: [] },
+    ]
+}
+
+test "a keyring that ends in the middle is an error" {
+    provide { std.sys.Host, TestProcess } {
+        for stop_at in stops() {
+            let arguments: Vec<str> = ["fake", "exit=${stop_at.method}"]
+            for option in stop_at.options { arguments.push(option.clone()) }
+            let .Some(session) = start_session(arguments)? else { return }
+            defer stop(move session)
+            provide { std.sys.Env.Fixed(session_env(session.address)?), LibSecret } {
+                let error = attempt(stop_at.step)
+                assert error is .Some(.Unavailable) || (stop_at.method == "Prompt" && error is .Some(_))
+            }
+        }
+    }
+}
+
+// D-Bus waits 25 seconds.
+@tag("slow")
+@timeout(ms: 60000)
+test "a keyring that does not answer is an error in time" {
+    provide { std.sys.Host, TestProcess } {
+        let .Some(session) = start_session(["fake", "hang=GetSecret"])? else { return }
+        defer stop(move session)
+        provide { std.sys.Env.Fixed(session_env(session.address)?), LibSecret, Live } {
+            let started = std.sys.Clock.now()
+            assert first_error() == .Some(.Unavailable)
+            assert std.sys.Clock.now() - started < 40_000_000_000
+        }
+    }
+}
