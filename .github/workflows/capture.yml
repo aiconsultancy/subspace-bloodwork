@@ -51,6 +51,7 @@ jobs:
           CLANG=/usr/bin/clang-19 ./scripts/setup-ui.sh > "$RUNNER_TEMP/ui.env"
           . "$RUNNER_TEMP/ui.env"
           echo "BLOOD_CC=$BLOOD_CC" >> "$GITHUB_ENV"
+      - run: blood pkg fetch
       - run: ./scripts/capture.sh
       - name: Draw again and compare
         run: |
