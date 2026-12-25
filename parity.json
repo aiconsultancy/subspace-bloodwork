@@ -42,8 +42,9 @@
       "package": "client-github",
       "rust_lines": 17306,
       "rust_tests": 224,
-      "ported_tests": 0,
-      "status": "todo"
+      "ported_tests": 31,
+      "status": "partial",
+      "note": "Ported: the data model, input checks, repository searches, GraphQL documents and their mapping, and the error mapping. clients/github/README.md lists the modules that are not."
     },
     {
       "name": "subspace-client-test-support",

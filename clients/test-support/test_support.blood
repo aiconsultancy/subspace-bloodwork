@@ -23,14 +23,6 @@ pub layer Mock: http.Client needs { http.Client, http.ClientStubCtrl, Answers } 
         http.Client.open(req)?
     }
 
-    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
-        http.Client.read_body(mut handle, max_bytes)?
-    }
-
-    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
-        http.Client.close_body(move handle)?
-    }
-
     fn execute_all(reqs: [http.ClientRequest], _max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
         let replies: Vec<Result<http.ClientResponse, http.ClientError>> = []
         for req in reqs {
@@ -39,6 +31,8 @@ pub layer Mock: http.Client needs { http.Client, http.ClientStubCtrl, Answers } 
         }
         replies
     }
+
+    ..
 }
 
 priv fn prepare(req: http.ClientRequest) needs { http.ClientStubCtrl, Answers } {

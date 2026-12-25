@@ -1,0 +1,22 @@
+namespace client_github.internal
+
+test "documents have balanced braces" {
+    let documents: Vec<str> = [
+        section_query(), detail_query(), assignee_lookup_query(2), assignee_mutation(.Both),
+        ASSIGNABLE_QUERY, SUBJECT_QUERY, REVIEW_MUTATION, COMMENT_MUTATION,
+    ]
+    for document in documents {
+        std.test.assert_eq(document, document.count("{"), document.count("}"))
+        assert document.count("(") == document.count(")")
+        assert !document.contains(r"$$")
+    }
+}
+
+test "the assignee lookup uses variables for logins" {
+    let query = assignee_lookup_query(2)
+    assert query.contains(r#"$l0: String!, $l1: String!"#)
+    assert query.contains(r#"u1: user(login: $l1) { id login }"#)
+    let mutation = assignee_mutation(.Remove)
+    assert mutation.contains(r#"($id: ID!, $remove: [ID!]!)"#)
+    assert !mutation.contains("addAssignees")
+}
