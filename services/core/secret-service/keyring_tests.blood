@@ -1,0 +1,21 @@
+/// The layer against GNOME Keyring on a private bus.
+namespace core.secret_service
+
+test "a secret is saved read replaced and deleted" {
+    provide { std.sys.Host, TestProcess } {
+        let .Some(session) = start_session(["real"])? else { return }
+        defer stop(move session)
+        provide { std.sys.Env.Fixed(session_env(session.address)?), LibSecret, Live } {
+            assert load("ann")? == .None
+            forget("ann")?
+            save("ann", "first")?
+            assert load("ann")? == .Some("first")
+            save("ann", "second")?
+            assert load("ann")? == .Some("second")
+            save("bob", "other")?
+            forget("ann")?
+            assert load("ann")? == .None
+            assert load("bob")? == .Some("other")
+        }
+    }
+}

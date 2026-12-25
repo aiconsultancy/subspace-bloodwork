@@ -1,0 +1,105 @@
+/// Private sessions for the tests. No test can reach the keyring of the person who runs it: the
+/// process of a test forgets the session bus that it got before it does anything else, and
+/// `native/secret_service.c` refuses a bus that is not the one of the process.
+namespace core.secret_service
+
+priv const HELPER: str = "services/core/secret-service/testing/private_bus.py"
+/// Set to `require` to make a test fail, and not only say so, when it cannot run.
+priv const TESTS: str = "SUBSPACE_KEYRING_TESTS"
+priv const APP: str = "app.example"
+priv const START_NS: u64 = 15_000_000_000
+/// For services that never answer.
+priv const SHORT_MS: i32 = 300
+
+/// Each test has a process of its own, so this changes nothing for another test.
+priv extern service TestProcess {
+    fn setenv(name: std.ffi.CStr, value: std.ffi.CStr, overwrite: i32) -> i32 = "setenv"
+}
+
+/// A running `private_bus.py`.
+priv linear struct Session {
+    child: std.sys.IoChild
+    pending: std.bytes.Bytes
+    address: str
+}
+
+priv fn next_line(mut child: std.sys.IoChild, mut pending: std.bytes.Bytes) -> str fails { std.sys.IoError, std.Malformed } {
+    loop {
+        let bytes = pending.view_of()
+        for i in 0..bytes.len() {
+            if bytes[i] != '\n' { continue }
+            let line = std.text.from_utf8_slice(bytes[0..i])?.clone()
+            pending.consume(i + 1)
+            return line
+        }
+        if child.read_stdout_within(mut pending, START_NS)? == 0 { return "" }
+    }
+}
+
+priv fn name_bus(address: str) needs { TestProcess } fails { std.Malformed } {
+    provide { std.mem.Arena } {
+        let _ = TestProcess.setenv(c"DBUS_SESSION_BUS_ADDRESS", std.ffi.CStr.from_str(address)?, 1)
+    }
+}
+
+/// Starts a private session, or says why it cannot and gives `.None`.
+priv fn start_session(arguments: [str]) -> Option<Session>
+    needs { std.sys.Process, std.sys.Env, std.sys.Stdio, TestProcess } fails { std.sys.IoError, std.Malformed }
+{
+    name_bus("unix:path=/nonexistent/no-bus")?
+    let command = std.sys.command("/usr/bin/env")
+    command.args.push("python3")
+    command.args.push(HELPER.clone())
+    for argument in arguments { command.args.push(argument.clone()) }
+    let options = std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Inherit,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    let child = std.sys.spawn_io(command, options)?
+    errdefer child.abort()
+    let pending = std.bytes.Bytes.new()
+    let line = next_line(mut child, mut pending)?
+    if line.starts_with("ready ") {
+        let address = line["ready ".len()..line.len()].clone()
+        name_bus(address)?
+        return .Some(Session { child, pending, address })
+    }
+    child.abort()
+    std.sys.Stdio.eprintln("not run: ${if line.is_empty() { "python3 did not start" } else { line }}")
+    assert std.sys.Env.var(TESTS) != .Some("require")
+    .None
+}
+
+/// The answer to a command of `private_bus.py`.
+priv fn ask(mut session: Session, command: str) -> str fails { std.sys.IoError, std.Malformed } {
+    session.child.write_all("$command\n")?
+    next_line(mut session.child, mut session.pending)?
+}
+
+priv fn stop(move session: Session) needs { std.sys.Process } {
+    let Session { child, pending: _, address: _ } = move session
+    child.close_stdin()
+    let _ = try child.wait()
+}
+
+priv fn session_env(address: str) -> std.sys.EnvMap fails { std.Malformed } {
+    std.sys.EnvMap.from([("DBUS_SESSION_BUS_ADDRESS", address.clone())])?
+}
+
+priv fn save(account: str, text: str) needs { core.Keychain, std.sys.Random } fails { core.keychain.Error } {
+    core.keychain.Secrets.new(APP.clone()).save(account, core.Secret.new(text.clone()))?
+}
+
+priv fn load(account: str) -> Option<str> needs { core.Keychain } fails { core.keychain.Error } {
+    match core.keychain.Secrets.new(APP.clone()).load(account)? {
+        .Some(secret) => .Some(secret.expose().to_owned()),
+        .None => .None,
+    }
+}
+
+priv fn forget(account: str) needs { core.Keychain } fails { core.keychain.Error } {
+    core.keychain.Secrets.new(APP.clone()).delete(account)?
+}

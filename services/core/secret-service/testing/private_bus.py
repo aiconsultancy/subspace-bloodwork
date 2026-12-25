@@ -195,6 +195,10 @@ def main(kind, options):
             config.write(CONFIG % home)
         if not shutil.which("dbus-daemon"):
             missing("dbus-daemon")
+        try:
+            ctypes.CDLL("libsecret-1.so.0")
+        except OSError:
+            missing("libsecret")
         daemon = subprocess.Popen(["dbus-daemon", "--config-file=" + home + "/bus.conf", "--nofork", "--print-address=1"],
                                   env=environment, preexec_fn=with_parent, stdin=subprocess.DEVNULL,
                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
