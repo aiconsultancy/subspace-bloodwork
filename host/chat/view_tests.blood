@@ -193,7 +193,7 @@ test "the words of the agent show beside each answer" {
 test "a line says that there is more of a request until its end is in view" {
     let d = ready_desk()?
     d.ask(usual("run:0"))
-    assert d.speaks(reach_line()).contains("This is all of the request.")
+    assert d.speaks(reach_line()).contains("This is all of the text.")
     d.send(choose("run:0", 2))
     d.send(.Delivered { command: .Choose { request_id: "run:0", option: 2 }, error: .None })
     d.hear(.Approval { request: long_request(500) })
@@ -205,14 +205,14 @@ test "a line says that there is more of a request until its end is in view" {
     d.play([.Wheel { x: area.x + 50.0, y: area.y + 30.0, dy: 1.0e6 }])
     d.wait(2_000)
     assert d.settle() < 20
-    assert d.speaks(reach_line()).contains("This is the end of the request.")
+    assert d.speaks(reach_line()).contains("This is the end of the text.")
     d.click(frame_id().child("reach").child("down"))?
     assert d.app.to_page == .Some((request_area(d.app.spaces.chat.cards[0]), true))
 }
 
 test "the line about the rest changes when one line is out of view" {
     let d = ready_desk()?
-    let at_end = "This is all of the request."
+    let at_end = "This is all of the text."
     let seen_all: Vec<bool> = []
     for lines in 1..30u64 {
         d.ask(long_request(lines))
@@ -302,6 +302,35 @@ test "a tool row shows every line and hidden character of its arguments" {
     d.hear(.Entry { entry: row("tool:1", .Tool { call: agent.ToolCall { call_id: "c1", title: "Run", detail: "command=ls \u{202e}x\nrm -r build", status: .Running, result: "" } }) })
     let head = list_id().child("tool:1").child(REST).child("head")
     assert d.scene.a11y.speak(dashboard.action_id(head)).contains("command=ls \\u{202e}x\\nrm -r build")
+    // The word of the title is in the arguments too.
+    d.hear(.Entry { entry: row("tool:2", .Tool { call: agent.ToolCall { call_id: "c2", title: "edit", detail: "path=notes.txt newString=edited", status: .Done, result: "" } }) })
+    assert d.scene.a11y.speak(dashboard.action_id(list_id().child("tool:2").child(REST).child("head"))).contains("path=notes.txt")
+}
+
+test "an answered request shows whole in its row, with every line" {
+    let d = ready_desk()?
+    let made = agent.ToolCall { call_id: "c1", title: "echo a echo b", detail: "", status: .Running, result: "" }
+    d.hear(.Entry { entry: row("tool:1", .Tool { call: made.clone() }) })
+    let script = "echo a\n".repeat(2_000)
+    d.ask(agent.ApprovalRequest { parts: [.Arguments { json: "{\"command\":${std.json.encode(script)}}" }], ..usual("run:1") })
+    d.send(choose("run:1", 2))
+    d.app.spaces.chat.requests = []
+    d.send(.Delivered { command: .Choose { request_id: "run:1", option: 2 }, error: .None })
+    d.hear(.Entry { entry: row("tool:1", .Tool { call: agent.ToolCall { status: .Failed, ..made } }) })
+    let r = list_id().child("tool:1").child(REST)
+    assert d.scene.a11y.speak(dashboard.action_id(r.child("head"))).contains("echo a echo b, Denied")
+    d.click(r.child("head"))?
+    assert d.speaks(r.child("answer")).contains("You denied this request:")
+    let whole = d.scene.node_count()
+    assert d.shows(r.child("asked").child(part_key(0)))
+    assert d.settle() < 20
+    // The parts far from the window are empty boxes.
+    assert d.scene.node_count() < whole
+}
+
+test "wrapped text leaves no empty space under it" {
+    let t = dashboard.Tokens.new(.Serum, .Regular)
+    for font in [prose_font(t), mono_font(t)] { assert font.block_height(16.0, 10) == 160.0 }
 }
 
 test "only the parts near the window are drawn, at the same place" {

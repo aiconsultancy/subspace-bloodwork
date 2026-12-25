@@ -201,6 +201,10 @@ pub enum ChatEvent {
     Usage { usage: Usage }
     /// The chat's display name.
     Title { title: str }
+    /// The agent did not stop when it was asked to, so the runtime ended it and starts another one for this chat.
+    /// [[ChatEvent.Ready]] comes when that one can answer, or [[ChatEvent.Error]] when it cannot start. A message that is
+    /// sent before that waits.
+    Replacing
     /// The agent of this chat ended or did not start, and the runtime dropped the chat. [[ChatEvent.Error]] comes before
     /// it and says why. Every command for the chat fails until [[Command.OpenChat]] opens it again.
     Ended

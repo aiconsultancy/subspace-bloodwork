@@ -19,7 +19,10 @@ The first word of a message chooses what it does:
 
 | Message | Effect |
 | --- | --- |
-| `write` | Asks to write a file, with short arguments |
+| `write` | Asks to write a new file |
+| `read` | Asks to read a file. Without the name of the tool, this card looks like one for a delete |
+| `unnamed` | The same, but the agent did not announce the call, so the card says that the tool is not known |
+| `lines` | Asks to run a command of three lines |
 | `long` | Asks to run a script of 62 lines. The last line deletes a folder |
 | `nested` | Asks with lists and objects in the arguments, and a file change |
 | `masked` | Asks with a made-up GitHub token in the arguments, which the engine masks |
@@ -38,7 +41,10 @@ The first word of a message chooses what it does:
 
 ![A card with arguments, a file change and three answers](images/chat-card.png)
 
-- The card shows all that the agent sent. A line under the text says if there is more below, and about how much.
+- The card shows all text that the engine passes on. A line under it says if there is more below, and about how much.
+- *Tool, as the agent first named it* tells a read from a write or a delete. If the agent did not announce the call,
+  a yellow line says that the tool is not known.
+- File changes come first. An argument that is exactly the new text of the file says so, and does not repeat it.
 - *Deny* works at once. *Allow once* works after 0.7 seconds.
 - *Always allow…* gives a standing permission. It first opens a question, and you answer that with a second press.
 - The text in quotation marks beside a button is what the agent calls this answer.
@@ -47,6 +53,11 @@ The first word of a message chooses what it does:
 - After five minutes without an answer, the request is refused and the chat says so.
 
 The card shows what the agent *says* that it will do. It cannot check that the agent does only that.
+
+After your answer, the row of the call keeps the full request: open the row to read it. The row says *Denied* or
+*Refused* when you or the app said no, and *Stopped* when you pressed Stop. *Done without your permission* in red means
+that the agent did it although you did not allow it. A restart of the app loses the request and these words; the row
+then shows what the agent reports, which is *Failed* for a call that you denied.
 
 ## Use a real agent
 
@@ -73,6 +84,8 @@ These steps check the app with an installed OpenCode 2. They use your account an
    JSON
    ```
 
+   These rules cover only commands and file changes. OpenCode then reads, searches, fetches web pages and starts
+   subagents without a card. To see a card for these too, use `"action": "*"`, as the check below did.
    Rules for one agent in your own configuration come after these and can allow more.
 3. Run `./target/demo`. Open Settings with Ctrl+Shift+, and turn on *ACP agent chat* on the page
    *Experiments*. On the page *Chat*, choose *ACP agent (Experimental)* and *OpenCode*. Save.
@@ -81,27 +94,54 @@ These steps check the app with an installed OpenCode 2. They use your account an
 5. Send `Explain in five sentences what a mutex is.` The text must arrive in pieces. Type in the field while it
    does: the letters must appear at once.
 6. Send `Run the shell command: date`. A card must show the command as an argument, and three answers with the words
-   of OpenCode beside them: *Reject*, *Allow once* and *Always allow*. Press **Deny**. The agent must say that it did
-   not run it.
+   of OpenCode beside them: *Reject*, *Allow once* and *Always allow*. Press **Deny**. The row must say
+   *Denied*. OpenCode ends its turn without a word.
 7. Send the same message again and press **Allow once**. The tool row must become *Done*, and its details must show
    the date. Send it one more time: OpenCode must ask again.
 8. Press **Always allow…** on that card. A question must open, and nothing may run yet. Press **Back**, then **Deny**.
    Do not confirm a standing yes in this check: OpenCode saves it for the folder.
 9. Send `Create the file notes.txt with 60 numbered lines, then change line 30.` Each card must show a file change. The
    first one has more text than fits: the line under the text must say *More below*, and *This is the end of the
-   request* when you scrolled down. The second one must show one removed and one added line.
-10. Compare the card with what happened. The command, the path and the lines in the tool row must be those of the
-    card. If a card says that it is not complete, or that the agent sent only a title, write down for which action.
+   text* when you scrolled down. The second one must show one removed and one added line.
+10. Compare the card with what happened. Open the tool row: it must show the full request, and that must be what
+    ran. If a card says that it is not complete, or that the agent sent only a title, write down for which action.
 11. Send `Run the shell command: sleep 60`, allow it once, and press **Stop**. The turn must end in a few seconds.
 12. Send `Run the shell command: date`, and close the window while the card is open. Then
     `pgrep -af 'opencode acp'` must show no process of the app. Start the app again: the conversation must come
-    back, and the command must not have run.
-13. End the agent from another terminal with `pkill -f 'opencode acp'`, if no other program uses it. The status line
-    must say *OpenCode is not running*. Press **Reconnect**: it must become ready again.
+    back, and the command must not have run. Close and start it once more without a message: it must come back again.
+13. End the agent from another terminal. Another program can also have an `opencode acp`, so do not use `pkill`: find
+    the process whose parent is the app with `pgrep -P "$(pgrep -x demo)" -af opencode`, and give its number to
+    `kill`. The status line must say *OpenCode is not running*. Press **Reconnect**: it must become ready again, with the
+    conversation.
 14. Start the app with an empty path: `env PATH=/nonexistent ./target/demo --space chat`. It must say that
     OpenCode was not found.
 
 To undo the check, choose *Off* on the page *Chat* and remove `opencode.json` from the folder in step 2.
+
+### The result with OpenCode 2.3.0
+
+An agent did these steps on 25 December 2026, with 21 messages, and no person looked at the app. OpenCode ran in a
+sandbox with no network except the model provider, and asked for every action. The model was DeepSeek V4.1 Flash. A
+recorder beside the app noted each message of the protocol, and another one each command that a shell got.
+
+| What was compared | Result |
+| --- | --- |
+| Steps 1 to 14 | All work with the corrected app and this corrected page. A private key replaced step 1 |
+| Actions without a card | None. There were 26 requests: 24 for the calls that OpenCode announced, and 2 for commands of a subagent that it did not announce |
+| Commands that you allow | The 9 allowed commands ran, and no other. Each one was the same as its card, byte for byte |
+| Commands that you deny, or that lose their card | None of 5 ran |
+| Files | A new file of 60 lines, one of 3 lines and a changed line were the same as on the card |
+| Requests that were not complete, or had only a title | None, for shell, write, edit, read, glob, grep, webfetch and subagent |
+
+What this check showed about the engine and OpenCode, and is still so:
+
+- The engine does not pass on the kind of an action, which OpenCode sends. The card uses the first title of the call
+  instead.
+- A subagent of OpenCode works in the background and can ask after the turn ended. The card then comes without the name
+  of the tool. The engine shows nothing else that comes after a turn, such as the report of the subagent, until the
+  app starts again. There is also no Stop button then, because no turn runs.
+- After a restart, a subagent that goes on with an old session did nothing: OpenCode sent no request for it, and the
+  command did not run.
 
 ## Does the window stay responsive?
 

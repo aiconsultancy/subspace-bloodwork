@@ -28,6 +28,7 @@ priv fn ready_panel() -> Panel {
     p.connect()
     let _ = p.accept()
     p.hear(.Ready { session_id: "s-1" })
+    assert p.accept() == [Request.Send { command: .Activate { chat: TAB } }]
     p
 }
 
@@ -66,6 +67,7 @@ test "every end clears the open requests" {
     lost.hear(approval("write-1"))
     lost.tell(.Stopped)
     assert lost.cards.is_empty() && lost.run is .Disconnected
+    assert lost.rows[1].state() == ("Refused", false)
 }
 
 /// The answers of [[agent.ApprovalRequest.new]].
@@ -196,7 +198,7 @@ test "a standing yes needs its own question, and a second answer after a moment"
     assert p.requests == [chosen("run:1", 1)]
 }
 
-priv fn notes(request: agent.ApprovalRequest) -> Vec<str> { [note.0.clone() for note in Card.new(request).notices()] }
+priv fn notes(request: agent.ApprovalRequest) -> Vec<str> { [note.0.clone() for note in Card.new(request, "shell").notices()] }
 
 test "a card says what the person cannot see" {
     let title_only = usual("r")
@@ -227,10 +229,10 @@ test "a request that ended without an answer goes away and says why" {
         p.hear(approval("write:1"))
         p.hear(.ApprovalClosed { request_id: "write:1", reason })
         assert p.cards.is_empty()
-        assert p.rows[0].text.source == said
+        assert p.rows[0].state() == ("Refused", false) && p.rows[1].text.source == said
         // Of a request that is not here, there is nothing to say.
         p.hear(.ApprovalClosed { request_id: "write:1", reason })
-        assert p.rows.len() == 1
+        assert p.rows.len() == 2
     }
 }
 
@@ -243,8 +245,8 @@ test "a yes that came too late says that the request was refused" {
         p.tell(choose("write:1", option))
         assert p.accept().len() == 1 && p.cards.is_empty()
         p.hear(.ApprovalClosed { request_id: "write:1", reason: .Expired })
-        assert p.rows.len() == count
-        if count == 1 { assert p.rows[0].text.source == "Your approval came too late, so the request was refused." }
+        assert p.rows.len() == count + 1 && p.rows[0].state().0 == (if count == 1 { "Refused" } else { "Denied" })
+        if count == 1 { assert p.rows[1].text.source == "Your approval came too late, so the request was refused." }
         p.hear(.TurnDone)
     }
 }
@@ -265,7 +267,7 @@ test "a message goes when the chat is ready, and waits before that" {
     p.hear(.Ready { session_id: "s-1" })
     assert p.rows.is_empty()
     let sent = p.accept()
-    assert sent.len() == 1 && sent[0] is .Send { command: .Chat { command: .Send { text, .. }, .. } } && text == "Hello"
+    assert sent.len() == 2 && sent[0] is .Send { command: .Activate { .. } } && sent[1] is .Send { command: .Chat { command: .Send { text, .. }, .. } } && text == "Hello"
     assert p.is_busy()
 }
 
@@ -367,9 +369,164 @@ test "Reconnect works only when the chat is lost" {
     p.hear(.TurnDone)
     p.tell(.Reconnect)
     assert p.requests.is_empty()
-    p.hear(.Ended)
+    p.tell(.Stopped)
     p.tell(.Reconnect)
     assert p.requests == [Request.Connect]
+}
+
+test "Reconnect opens the conversation of an agent that ended again" {
+    let p = ready_panel()
+    p.hear(.Error { message: "OpenCode exited unexpectedly." })
+    p.hear(.Ended)
+    p.hear(.TurnDone)
+    p.tell(.Reconnect)
+    let open: agent.Command = .OpenChat { chat: TAB, session: .Some("s-1"), preferences: .None }
+    assert p.accept() == [Request.Send { command: open.clone() }] && p.run is .Starting && p.error is .None
+    p.hear(.Ready { session_id: "s-1" })
+    assert p.run is .Idle && p.accept() == [Request.Send { command: .Activate { chat: TAB } }]
+    // A session that does not open is not tried again. Each of these is a way to fail.
+    for way in 0..3u64 {
+        let q = ready_panel()
+        q.hear(.Ended)
+        q.tell(.Reconnect)
+        q.requests = []
+        match way {
+            0 => q.tell(.Delivered { command: open.clone(), error: .Some("OpenCode is not running.") })
+            1 => q.hear(.Error { message: "OpenCode could not start." })
+            _ => {
+                q.hear(.Error { message: "OpenCode has no such session." })
+                q.hear(.Ended)
+            }
+        }
+        assert q.run is .Disconnected && q.can_reconnect() && q.error is .Some(why) && why.starts_with("OpenCode ")
+        q.tell(.Reconnect)
+        assert q.requests == [Request.Connect]
+    }
+}
+
+/// A call of the agent with the id that [[usual]] asks for.
+priv fn call_of(title: str) -> agent.ToolCall { agent.ToolCall { call_id: "c1", title: title.clone(), detail: "path=notes.txt", status: .Running, result: "" } }
+
+priv fn announced(title: str, status: agent.ToolStatus) -> agent.ChatEvent {
+    .Entry { entry: row("tool:0:c1", .Tool { call: agent.ToolCall { status, ..call_of(title) } }) }
+}
+
+test "a card says which tool the agent uses, or that nobody knows" {
+    let p = ready_panel()
+    p.hear(announced("read", .Running))
+    // OpenCode changes the title to the command or the path before it asks.
+    p.hear(announced("notes.txt", .Running))
+    let request = agent.ApprovalRequest { parts: [.Places { paths: ["notes.txt"] }], ..usual("run:1") }
+    p.hear(.Approval { request: request.clone() })
+    assert p.cards[0].tool == "read" && p.cards[0].notices().is_empty()
+    assert p.cards[0].pieces.any({ piece => piece is .Head { about, .. } && about == "read" })
+    let q = ready_panel()
+    q.hear(.Approval { request })
+    assert q.cards[0].notices() == [("It is not known here which tool this is. It can read, change or delete.", true)]
+}
+
+test "the row of a call keeps the request and the answer" {
+    for (option, answer, state) in [(0u64, Answer.Allowed, "Failed"), (2, .Denied, "Denied")] {
+        let p = ready_panel()
+        p.hear(announced("shell", .Running))
+        p.hear(.Approval { request: usual("run:1") })
+        p.tell(.Arm { id: "run:1" })
+        p.tell(choose("run:1", option))
+        // The agent did not wait for the answer.
+        let early = p.rows[0].clone()
+        early.call = .Some(agent.ToolCall { status: .Done, ..early.call ?? call_of("shell") })
+        assert early.state() == ("Done without your permission", true)
+        let pieces = p.cards[0].pieces.clone()
+        let _ = p.accept()
+        assert p.cards.is_empty() && p.rows[0].asked == .Some(Asked { request_id: "run:1", pieces, answer })
+        p.hear(announced("npm install", .Failed))
+        assert p.rows[0].state().0 == state
+    }
+}
+
+test "a request that nobody answered in time is not a failure of the agent" {
+    // The second person said yes, but too late.
+    for is_late in [false, true] {
+        let p = ready_panel()
+        p.hear(announced("shell", .Running))
+        p.hear(.Approval { request: usual("run:1") })
+        if is_late {
+            p.tell(.Arm { id: "run:1" })
+            p.tell(choose("run:1", 0))
+            let _ = p.accept()
+        }
+        p.hear(.ApprovalClosed { request_id: "run:1", reason: .Expired })
+        p.hear(announced("npm install", .Failed))
+        assert p.rows[0].state() == ("Refused", false)
+    }
+    // OpenCode reports the call as failed and ends the turn when somebody ends its process.
+    let p = ready_panel()
+    p.hear(announced("shell", .Running))
+    p.hear(.Approval { request: usual("run:1") })
+    p.hear(announced("npm install", .Failed))
+    p.hear(.TurnDone)
+    p.hear(.Ended)
+    assert p.cards.is_empty() && p.rows[0].state() == ("Refused", false)
+}
+
+test "a request without a call gets a row, also when no turn runs" {
+    let p = ready_panel()
+    p.hear(.Approval { request: usual("run:1") })
+    assert p.status() == "OpenCode waits for your answer" && !p.is_busy()
+    let id = p.rows[0].id.clone()
+    assert p.rows.len() == 1 && p.rows[0].call is .Some(made) && made.title == "npm install"
+    assert p.rows[0].state() == ("Waiting", false)
+    p.tell(.Arm { id: "run:1" })
+    p.tell(choose("run:1", 0))
+    let _ = p.accept()
+    assert p.rows[0].id == id && p.rows[0].state() == ("Allowed", false)
+    assert p.status() == "OpenCode is ready"
+    // The agent announces the call after all.
+    p.hear(announced("shell", .Failed))
+    assert p.rows.len() == 1 && p.rows[0].id == "tool:0:c1"
+    assert p.rows[0].tool == "shell" && p.rows[0].asked is .Some(asked) && asked.answer is .Allowed
+    p.hear(.Approval { request: usual("run:2") })
+    p.tell(choose("run:2", 2))
+    let _ = p.accept()
+    assert p.rows.len() == 2 && p.rows[1].state() == ("Denied", false)
+    // The engine calls a call without a title "Tool". That is no name from the agent.
+    p.hear(.Entry { entry: row("tool:1:c1", .Tool { call: agent.ToolCall { status: .Failed, ..call_of("Tool") } }) })
+    assert p.rows.len() == 2 && p.rows[1].call is .Some(denied) && denied.title == "npm install" && p.rows[1].tool == ""
+}
+
+test "a request that is open when the turn ends is refused, and says so" {
+    let p = ready_panel()
+    p.hear(announced("shell", .Running))
+    p.hear(.Approval { request: usual("run:1") })
+    p.hear(.TurnDone)
+    assert p.cards.is_empty()
+    assert p.accept() == [Request.Send { command: .Approve { request_id: "run:1", allow: false } }]
+    // The person did not deny it.
+    assert p.rows[0].asked is .Some(asked) && asked.answer is .Unanswered
+    assert p.rows[1].text.source == "A request ended before an answer, so it was refused."
+    // Nothing is left to refuse.
+    p.hear(.TurnDone)
+    assert p.requests.is_empty()
+}
+
+test "a call that goes on after the turn does not run for ever" {
+    let p = ready_panel()
+    p.hear(announced("shell", .Running))
+    assert p.rows[0].state() == ("Running", false)
+    p.hear(.TurnDone)
+    assert p.rows[0].state() == ("No result here", false)
+    p.hear(announced("shell", .Running))
+    assert p.rows[0].state() == ("Running", false)
+}
+
+test "a call that Stop ended is not a failure" {
+    let p = ready_panel()
+    p.hear(.Delta { kind: .Thinking, text: "Hm" })
+    p.hear(announced("read", .Failed))
+    p.hear(.Entry { entry: row("tool:0:c2", call("c2", .Running, "")) })
+    p.tell(.Stop)
+    p.hear(.Entry { entry: row("tool:0:c2", call("c2", .Failed, "")) })
+    assert [r.state().0.clone() for r in p.rows if r.kind is .Tool] == ["Failed", "Stopped"]
 }
 
 test "the status says ready only when the agent is" {
@@ -378,13 +535,24 @@ test "the status says ready only when the agent is" {
     assert p.status() == "OpenCode is starting"
     p.hear(.Ready { session_id: "s-1" })
     assert p.status() == ready
-    // Stop: the engine can replace the agent, and the new one says when it is ready.
     p.hear(.Delta { kind: .Assistant, text: "Hello " })
     p.tell(.Stop)
     p.hear(.TurnDone)
-    assert p.status() == "OpenCode stopped"
-    p.hear(.Ready { session_id: "s-1" })
     assert p.status() == ready
+    // The engine replaces an agent that did not stop, and the new one says when it is ready.
+    let again = "OpenCode did not stop, so it starts again"
+    p.hear(.Replacing)
+    assert p.status() == again
+    // A message that is sent now waits in the engine.
+    p.tell(.Typed { text: "Hello" })
+    p.tell(.Submit)
+    let _ = p.accept()
+    assert p.status() == again
+    p.hear(.Ready { session_id: "s-1" })
+    assert p.status() == "OpenCode is working"
+    p.hear(.TurnDone)
+    assert p.status() == ready
+    p.hear(.Replacing)
     p.hear(.Error { message: "OpenCode did not restart." })
     assert p.status() == "OpenCode reported a problem"
     p.error = .None

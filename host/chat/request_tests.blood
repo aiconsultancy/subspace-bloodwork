@@ -5,7 +5,7 @@ priv fn asking(move parts: Vec<agent.ApprovalPart>) -> agent.ApprovalRequest {
 }
 
 /// The pieces after the title.
-priv fn pieces_of(move parts: Vec<agent.ApprovalPart>) -> Vec<Piece> { request_pieces(asking(move parts))[1..].to_vec() }
+priv fn pieces_of(move parts: Vec<agent.ApprovalPart>) -> Vec<Piece> { request_pieces(asking(move parts), "")[1..].to_vec() }
 
 priv fn value(depth: u64, name: str, note: str, text: str) -> Piece { .Value { depth, name: .Some(name.clone()), note: note.clone(), text: text.clone() } }
 
@@ -107,7 +107,7 @@ test "a change of only the last line break or of nothing says so" {
 test "a masked line that looks unchanged says that it can differ" {
     let text = "a\ntoken=[redacted]\nb\n"
     let request = agent.ApprovalRequest { is_masked: true, ..asking([.Change { path: "a", before: .Some(text.clone()), after: text.clone() }]) }
-    let pieces = request_pieces(request)
+    let pieces = request_pieces(request, "")
     assert pieces[1] is .Head { note, .. } && note == "only masked text can differ"
     assert pieces.contains(.Lines { kind: .Unclear, note: "", text: "token=[redacted]" })
     // The agent can write the same word itself. Then nothing is behind it.
@@ -120,9 +120,36 @@ test "every other part shows, and the long words of an answer" {
         options: [agent.ApprovalOption { name: long.clone(), kind: .AllowOnce }]
         ..asking([.Text { text: "Why" }, .Places { paths: ["/a:3", "/b"] }, .Other { json: r#"{"type":"terminal","terminalId":"t-1"}"# }])
     }
-    let pieces = request_pieces(request)
+    let pieces = request_pieces(request, "")
     for text in ["OpenCode asks to Run", "Why", "/a:3", "/b", "terminal", "t-1", long.clone()] {
         assert pieces.any({ piece => piece is .Value { text: shown, .. } && shown == text })
     }
     assert short_name(long) is .None && short_name("Always\nallow") == .Some("Always\\nallow")
+}
+
+test "the tool shows when the title does not say it" {
+    let request = asking([.Places { paths: ["/work/notes.txt"] }])
+    let named = request_pieces(request, "read \u{200b}")
+    assert named[1] == .Head { label: "Tool, as the agent first named it", about: "read \\u{200b}", note: "" }
+    // A request that repeats the title, and a call that nobody announced.
+    for tool in ["Run", ""] { assert request_pieces(request, tool)[1] is .Head { label, .. } && label == "Files and places" }
+}
+
+test "a file change comes first, and its text does not come a second time" {
+    let after = "one\ntwo\n"
+    let json = "{\"content\":${std.json.encode(after)},\"mode\":\"one\"}"
+    let same = "exactly the new text of the file above"
+    let request = asking([.Arguments { json }, .Change { path: "a.txt", before: .None, after: after.clone() }])
+    let pieces = request_pieces(request, "")
+    assert pieces[1] is .Head { label, .. } && label == "New file, as the agent says"
+    assert pieces[2] == .Lines { kind: .Added, note: "", text: "one\ntwo" }
+    assert pieces[4] == value(0, "content", same, "")
+    assert pieces[5] == value(0, "mode", "", "one")
+    // Any difference shows, also one at the end.
+    let other = "{\"content\":${std.json.encode("one\ntwo")}}"
+    assert pieces_of([.Change { path: "a.txt", before: .None, after: after.clone() }, .Arguments { json: other }]).contains(value(0, "content", "", "one\ntwo"))
+    // Two masks can stand for two secrets.
+    let secret = "a\n[redacted]\n"
+    let masked = agent.ApprovalRequest { is_masked: true, ..asking([.Change { path: "a", before: .None, after: secret.clone() }, .Arguments { json: "{\"content\":${std.json.encode(secret)}}" }]) }
+    assert !request_pieces(masked, "").any({ piece => piece is .Value { note, .. } && note == same })
 }

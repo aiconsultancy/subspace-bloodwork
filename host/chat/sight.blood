@@ -45,6 +45,10 @@ pub fn Panel.look<M>(mut p: Panel, scene: ui.Scene<M>) -> bool {
         for g in 0..row.finished_parts() { rows.push(id.child(part_key(g))) }
         // The row that still grows is not one part.
         if !is_streaming(row.id) { rows.push(id.child(REST)) }
+        // An open request is long, and draws in parts of its own.
+        if row.asked is .Some(asked) && p.expanded.contains(row.key) {
+            for g in 0..parts_of(asked.pieces) { rows.push(id.child(REST).child("asked").child(part_key(g))) }
+        }
     }
     let moved = p.sight.look(scene, rows_id(), list_id(), rows)
     let read = p.look_at_card(scene)
@@ -55,7 +59,7 @@ priv fn Panel.look_at_card<M>(mut p: Panel, scene: ui.Scene<M>) -> bool {
     if p.cards.is_empty() { return false }
     let area = request_area(p.cards[0])
     let list = area.child("list")
-    let parts: Vec<ui.Id> = [list.child(part_key(g)) for g in 0..card_parts(p.cards[0])]
+    let parts: Vec<ui.Id> = [list.child(part_key(g)) for g in 0..parts_of(p.cards[0].pieces)]
     let moved = p.card_sight.look(scene, area, list, parts)
     let .Some(window) = scene.rect_of(area) else { return moved }
     let .Some(text) = scene.rect_of(list) else { return moved }
