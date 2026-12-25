@@ -15,6 +15,9 @@ pub enum Status {
     Replaced
     /// The port does not need it. The note says why.
     Dropped
+    /// Not ported by choice, for now. The note gives the reason. It claims no parity: the crate has
+    /// no package, and only the active total leaves it out.
+    Deferred
 }
 
 pub fn Status.as_str(status: Status) -> str {
@@ -24,6 +27,7 @@ pub fn Status.as_str(status: Status) -> str {
         .Ported => "ported",
         .Replaced => "replaced",
         .Dropped => "dropped",
+        .Deferred => "deferred",
     }
 }
 
@@ -46,7 +50,8 @@ pub struct Row {
     pub package: Option<str>
     /// Lines in the crate's `.rs` files, tests included.
     pub rust_lines: u64
-    /// Tests that `cargo test --workspace` runs. It does not run those in `examples/`.
+    /// Test functions in the crate, also those behind a build feature or for another platform. Those
+    /// in `examples/` do not count, because Cargo does not run them.
     pub rust_tests: u64
     /// Rust tests that have a Blood test with the same name. The name does not show that the
     /// assertions are the same.
@@ -70,7 +75,8 @@ pub struct Origin {
 @std.Json(deny_unknown_fields)
 pub struct Parity {
     pub origin: Origin
-    /// The crates to port. Totals count these only.
+    /// The crates to port. Totals count these only. The active total leaves out those that are
+    /// `deferred`.
     pub crates: Vec<Row>
     /// Copies of other projects in the Rust workspace: `vendor/*`, and each folder in a `vendor`
     /// folder of a crate. Totals and the crate that holds one do not count them. Each is
@@ -98,7 +104,7 @@ pub fn Parity.problems(parity: Parity, packages: [Package]) -> Vec<str> {
         if !sources.insert(row.source.clone()) { problems.push("${row.name}: ${row.source} is listed twice") }
         if !is_vendored(row.source) { problems.push("${row.name}: ${row.source} is not in a vendor folder") }
         if !(row.status is .Replaced | .Todo) { problems.push("${row.name}: a vendored copy must be replaced or todo") }
-        if row.status == .Todo && row.note.is_empty() { problems.push("${row.name}: a vendored todo needs a note") }
+        if row.status == .Todo && row.note.trim().is_empty() { problems.push("${row.name}: a vendored todo needs a note") }
         add_row_problems(row, .None, mut problems)
     }
     problems
@@ -117,10 +123,11 @@ priv fn add_row_problems(row: Row, package: Option<Package>, mut out: Vec<str>) 
         out.push("$name: claims ${row.ported_tests} ported tests of ${row.rust_tests}")
     }
     if row.target.is_some() != row.package.is_some() { out.push("$name: give both target and package, or neither") }
-    if row.note.is_empty() && (row.status is .Partial | .Replaced | .Dropped) {
+    let unexplained = row.note.trim().is_empty()
+    if unexplained && (row.status is .Partial | .Replaced | .Dropped | .Deferred) {
         out.push("$name: $status needs a note")
     }
-    if row.note.is_empty() && row.status == .Ported && row.ported_tests < row.rust_tests {
+    if unexplained && row.status == .Ported && row.ported_tests < row.rust_tests {
         out.push("$name: ported with ${row.ported_tests} of ${row.rust_tests} tests needs a note")
     }
     if !row.status.has_package() {
@@ -193,34 +200,57 @@ priv fn find_row(rows: [Row], source: str) -> Option<Row> {
     .None
 }
 
-/// The totals of the crates to port, then those of the vendored copies.
-pub fn Parity.summary(parity: Parity) -> str {
+/// What a set of crates adds up to.
+priv struct Totals {
+    crates: u64 = 0
+    lines: u64 = 0
+    tests: u64 = 0
+    ported_tests: u64 = 0
+}
+
+priv fn Totals.add(mut totals: Totals, row: Row) {
+    totals.crates += 1
+    totals.lines += row.rust_lines
+    totals.tests += row.rust_tests
+    totals.ported_tests += row.ported_tests
+}
+
+/// The totals, one line each. The full source comes first and the active scope second, so a crate
+/// that becomes deferred makes the second total smaller and does not look like ported work.
+pub fn Parity.summary(parity: Parity) -> Vec<str> {
+    let full = Totals {}
+    let deferred = Totals {}
     let ported: u64 = 0
     let partial: u64 = 0
     let settled: u64 = 0
-    let lines: u64 = 0
-    let tests: u64 = 0
-    let ported_tests: u64 = 0
     for row in parity.crates {
+        full.add(row)
         match row.status {
             .Ported => ported += 1,
             .Partial => partial += 1,
             .Replaced | .Dropped => settled += 1,
+            .Deferred => deferred.add(row),
             .Todo => (),
         }
-        lines += row.rust_lines
-        tests += row.rust_tests
-        ported_tests += row.ported_tests
     }
-    let vendored_todo: u64 = 0
-    let vendored_lines: u64 = 0
-    for row in parity.vendored {
-        if row.status == .Todo { vendored_todo += 1 }
-        vendored_lines += row.rust_lines
+    let active_crates = full.crates - deferred.crates
+    let active_lines = full.lines - deferred.lines
+    let active_tests = full.tests - deferred.tests
+    let lines: Vec<str> = [
+        "full source: ${full.crates} crates, ${full.lines} Rust lines; ${full.ported_tests} of ${full.tests} Rust tests have a Blood test with the same name",
+        "active scope: $active_crates crates, $active_lines Rust lines: $ported ported, $partial partial, $settled replaced or dropped; ${full.ported_tests} of $active_tests Rust tests have a Blood test with the same name",
+    ]
+    if deferred.crates > 0 {
+        lines.push("deferred by choice, not ported: ${deferred.crates} crates, ${deferred.lines} Rust lines, ${deferred.tests} Rust tests")
     }
-    let summary = "${parity.crates.len()} crates, $lines Rust lines: $ported ported, $partial partial, $settled replaced or dropped; $ported_tests of $tests Rust tests have a Blood test with the same name"
     if !parity.vendored.is_empty() {
-        summary.push("; not counted: ${parity.vendored.len()} vendored copies, $vendored_lines Rust lines, $vendored_todo without a replacement")
+        let vendored_todo: u64 = 0
+        let vendored_lines: u64 = 0
+        for row in parity.vendored {
+            if row.status == .Todo { vendored_todo += 1 }
+            vendored_lines += row.rust_lines
+        }
+        lines.push("not counted: ${parity.vendored.len()} vendored copies, $vendored_lines Rust lines, $vendored_todo without a replacement")
     }
-    summary
+    lines
 }

@@ -53,7 +53,7 @@ priv fn check_parity(root: str, source: Option<str>) -> (str, bool)
         }
     }
     for problem in problems { report.push("parity: $problem\n") }
-    report.push("parity: ${parity.summary()}\n")
+    for line in parity.summary() { report.push("parity: $line\n") }
     (report, problems.is_empty())
 }
 
