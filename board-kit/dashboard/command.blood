@@ -1,0 +1,19 @@
+/// What a Space offers the palette. `core.palette` and `core.search` rank it.
+namespace dashboard
+
+/// A palette command. The shell sends `msg` when the person chooses it.
+pub struct Command<Msg> {
+    pub label: str
+    /// Extra words that match, separated by spaces.
+    pub keywords: str = ""
+    /// The key that does the same. The palette shows it.
+    pub shortcut: str = ""
+    pub msg: Msg
+}
+
+pub struct Offers<Msg> {
+    pub commands: Vec<Command<Msg>> = []
+    /// The things in the Space that search can find. The shell gives `id` back with
+    /// [[Signal.Open]], and shows `meta` at the right.
+    pub items: Vec<core.search.Document> = []
+}

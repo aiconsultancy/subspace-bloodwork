@@ -1,0 +1,91 @@
+/// What a Space asks of the shell and the runtime.
+namespace dashboard
+
+@derive(Eq, Show, Copy)
+pub enum ToastTone { Info, Error }
+
+/// A command in a toast, such as Undo. The shell sends `msg` to the Space and closes the toast.
+pub struct ToastAction<Msg> { pub label: str, pub msg: Msg }
+
+pub struct Toast<Msg> {
+    pub text: str
+    pub tone: ToastTone = .Info
+    pub action: Option<ToastAction<Msg>> = .None
+}
+
+/// Seconds a toast stays: longer for an error or an action, which needs time to read and choose.
+pub fn Toast.seconds<Msg>(t: Toast<Msg>) -> u64 {
+    if t.tone is .Error || t.action is .Some(_) { 8 } else { 4 }
+}
+
+@derive(Eq, Show, Copy)
+pub enum PaletteMode {
+    /// Commands, then items.
+    Commands
+    /// Items only.
+    Items
+}
+
+/// What a Space asks of the shell.
+pub enum Event<Msg> {
+    Toast { toast: Toast<Msg> }
+    OpenPalette { mode: PaletteMode }
+    /// An item's details opened. The shell adds it to the recent items of the item search.
+    Opened { id: str }
+    /// Show another Space, and an item in it when `item` is not empty.
+    Navigate { space: str, item: str }
+}
+
+/// Collects the effects and events of one update.
+///
+/// `cmds` holds runtime effects: timers, focus and follow-up messages. The shell ignores
+/// `Quit` and `Fullscreen` from a Space, because the window belongs to the shell.
+pub struct Outbox<Msg> {
+    pub cmds: ui.Cmds<Msg>
+    pub events: Vec<Event<Msg>> = []
+}
+
+pub fn Outbox.new<Msg>() -> Outbox<Msg> { Outbox { cmds: ui.Cmds.new<Msg>() } }
+
+pub fn Outbox.info<Msg>(mut o: Outbox<Msg>, move text: str) {
+    o.events.push(.Toast { toast: Toast { text: move text } })
+}
+
+pub fn Outbox.error<Msg>(mut o: Outbox<Msg>, move text: str) {
+    o.events.push(.Toast { toast: Toast { text: move text, tone: .Error } })
+}
+
+/// A message with one command, such as Undo.
+pub fn Outbox.offer<Msg>(mut o: Outbox<Msg>, move text: str, move label: str, move msg: Msg) {
+    o.events.push(.Toast { toast: Toast { text: move text, action: .Some(ToastAction { label: move label, msg: move msg }) } })
+}
+
+/// Moves everything from `child` into `o`, with each message wrapped by `wrap`.
+pub fn Outbox.absorb<Msg, Child>(mut o: Outbox<Msg>, move child: Outbox<Child>, wrap: |move Child| -> Msg) {
+    child.cmds.drain() { move e =>
+        match move e {
+            .Send { msg } => o.cmds.send(wrap(move msg))
+            .After { delay_ns, msg } => o.cmds.push(.After { delay_ns, msg: wrap(move msg) })
+            .Focus { key } => o.cmds.focus(key)
+            .Animate { key, prop, to, token } => o.cmds.animate(key, prop, to, token)
+            .Authority { change } => o.cmds.push(.Authority { change })
+            .Quit | .Fullscreen => {}
+        }
+    }
+    for e in move child.events {
+        o.events.push(match move e {
+            .Toast { toast } => .Toast { toast: wrap_toast(move toast, { move m => wrap(move m) }) }
+            .OpenPalette { mode } => .OpenPalette { mode }
+            .Opened { id } => .Opened { id: move id }
+            .Navigate { space, item } => .Navigate { space: move space, item: move item }
+        })
+    }
+}
+
+priv fn wrap_toast<Msg, Child>(move t: Toast<Child>, wrap: |move Child| -> Msg) -> Toast<Msg> {
+    let action: Option<ToastAction<Msg>> = match move t.action {
+        .Some(a) => .Some(ToastAction { label: move a.label, msg: wrap(move a.msg) })
+        .None => .None
+    }
+    Toast { text: move t.text, tone: t.tone, action: move action }
+}

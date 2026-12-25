@@ -1,0 +1,125 @@
+/// The demo app: the registration of its Spaces, and its command line.
+namespace demo
+
+/// The Spaces of this app, in switcher order. This is the only place that lists them.
+pub struct Spaces { pub assays: Assays = Assays {}, pub notes: Notes = Notes {} }
+
+pub enum SpaceMsg { Assays(AssayMsg), Notes(NoteMsg) }
+
+impl dashboard.SpaceSet<SpaceMsg> for Spaces {
+    fn infos() -> Vec<dashboard.Info> {
+        [dashboard.Space.info<Assays>(), dashboard.Space.info<Notes>()]
+    }
+    fn view(s: Self, ix: u64, t: dashboard.Tokens, mut v: ui.View<SpaceMsg>) {
+        match ix {
+            0 => dashboard.mount(s.assays, t, mut v) { move m => SpaceMsg.Assays(move m) }
+            _ => dashboard.mount(s.notes, t, mut v) { move m => SpaceMsg.Notes(move m) }
+        }
+    }
+    fn on(mut s: Self, move msg: SpaceMsg, mut out: dashboard.Outbox<SpaceMsg>) {
+        match move msg {
+            .Assays(m) => dashboard.forward(mut s.assays, move m, mut out) { move m => SpaceMsg.Assays(move m) }
+            .Notes(m) => dashboard.forward(mut s.notes, move m, mut out) { move m => SpaceMsg.Notes(move m) }
+        }
+    }
+    fn tell(mut s: Self, ix: u64, sig: dashboard.Signal, mut out: dashboard.Outbox<SpaceMsg>) {
+        match ix {
+            0 => dashboard.tell(mut s.assays, sig, mut out) { move m => SpaceMsg.Assays(move m) }
+            _ => dashboard.tell(mut s.notes, sig, mut out) { move m => SpaceMsg.Notes(move m) }
+        }
+    }
+    fn facts(s: Self, ix: u64) -> dashboard.Facts {
+        match ix { 0 => s.assays.facts(), _ => s.notes.facts() }
+    }
+    fn offers(s: Self, ix: u64) -> dashboard.Offers<SpaceMsg> {
+        match ix {
+            0 => dashboard.offers(s.assays) { move m => SpaceMsg.Assays(move m) }
+            _ => dashboard.offers(s.notes) { move m => SpaceMsg.Notes(move m) }
+        }
+    }
+}
+
+pub fn descriptor() -> product.Descriptor {
+    product.Descriptor {
+        id: "bloodwork-demo"
+        binary_name: "demo"
+        display_name: "Bloodwork demo"
+        bundle_id: "io.github.aiconsultancy.bloodwork-demo"
+        release_repository: "aiconsultancy/subspace-bloodwork"
+        boards: [product.BoardDescriptor { id: "assays", default_enabled: true }, product.BoardDescriptor { id: "notes", default_enabled: true }]
+    }
+}
+
+pub fn new_app() -> shell.App<Spaces, SpaceMsg> fails { Refused } {
+    let valid = try { descriptor().validate()? } catch { e => fail Refused { text: "$e" } }
+    try { shell.App.new(valid, Spaces {})? } catch { e => fail Refused { text: "$e" } }
+}
+
+priv const HELP: str = """
+    Usage: demo [--space ID] [--item ID] [--theme serum|plasma] [--open palette|settings]
+                [--headless-render FILE --frames N]
+
+    Shows the Subspace Bloodwork shell with test data.
+    """
+
+/// Applies the command line to `app`.
+///
+/// `ui` reads `--headless-render` and `--frames` itself, so this skips them.
+pub fn apply_args(mut app: shell.App<Spaces, SpaceMsg>, args: Vec<str>) fails { Refused } {
+    let overlay: Option<shell.Msg<SpaceMsg>> = .None
+    let space: u64 = 0
+    let item = ""
+    let i: u64 = 0
+    while i < args.len() {
+        let name = args[i]
+        if i + 1 == args.len() { fail Refused { text: "$name needs a value, or is not an option" } }
+        let value = args[i + 1]
+        match name {
+            "--space" => match app.find(value) {
+                .Some(ix) => space = ix
+                .None => fail Refused { text: "there is no Space called $value" }
+            }
+            "--item" => item = value.clone()
+            "--theme" => match dashboard.Theme.from_id(value) {
+                .Some(theme) => app.theme = theme
+                .None => fail Refused { text: "there is no theme called $value" }
+            }
+            "--open" => match value {
+                "palette" => overlay = .Some(.OpenPalette { mode: .Commands })
+                "settings" => overlay = .Some(.OpenSettings { page: .Appearance })
+                _ => fail Refused { text: "--open takes palette or settings" }
+            }
+            // The headless host first sends its own fixed input: Tab, Space, Right, Down and "a". The
+            // messages wait for its end, so the image shows what the options asked for.
+            "--headless-render" => app.first_after_ms = 100
+            "--frames" => {}
+            _ => fail Refused { text: "$name is not an option" }
+        }
+        i += 2
+    }
+    if space != 0 || item != "" { app.first.push(.Show { ix: space, item: move item }) }
+    if move overlay is .Some(msg) { app.first.push(move msg) }
+}
+
+/// Why the demo does not start.
+@derive(Eq, Show)
+pub struct Refused { pub text: str }
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost } {
+        let args = std.os.args()
+        if args.contains("--help") || args.contains("-h") {
+            std.sys.Stdio.write_out(HELP) ?? ()
+            return 0
+        }
+        try {
+            let app = new_app()?
+            apply_args(mut app, args)?
+            let code = shell.run(move app)
+            if code == 2 { std.sys.Stdio.eprintln("demo: could not open a window. See docs/ui-setup.md.") }
+            code
+        } catch {
+            Refused { text } => { std.sys.Stdio.eprintln("demo: $text"); 2 }
+        }
+    }
+}

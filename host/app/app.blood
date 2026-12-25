@@ -1,0 +1,275 @@
+/// The app shell: state and update.
+///
+/// Ports the switcher, palette and Settings behaviour of `host/app`. The shell owns the window, the
+/// switcher, the palette, Settings and toasts. A Space owns its view, commands and items.
+namespace shell
+
+@derive(Eq, Show, Copy)
+pub enum Page { Appearance, Spaces, Keys }
+
+/// Everything that can happen in the shell. `Space` carries a message of the app's own Spaces.
+pub enum Msg<M> {
+    /// The window opened. Sent once.
+    Start
+    Space { msg: M }
+    /// Show the Space at this position, and an item in it when `item` is not empty.
+    Show { ix: u64, item: str }
+    /// Show the nth Space that is on, from 0. The number keys and function keys send it.
+    ShowNth { n: u64 }
+    Reload
+    OpenPalette { mode: dashboard.PaletteMode }
+    OpenSettings { page: Page }
+    CloseOverlay
+    Query { text: str }
+    /// Move the palette's highlight. It stops at the ends.
+    Move { down: bool }
+    /// Run the palette entry at this position in the results.
+    Run { at: u64 }
+    SetTheme { theme: dashboard.Theme }
+    SetDensity { density: dashboard.Density }
+    SwitchSpace { ix: u64 }
+    ToastAct { id: u64 }
+    ToastClose { id: u64 }
+}
+
+/// What covers the active Space. One overlay is open at a time.
+pub enum Overlay<M> {
+    None
+    Palette { palette: Palette<M> }
+    Settings { page: Page }
+}
+
+pub struct ShownToast<M> { pub id: u64, pub toast: dashboard.Toast<Msg<M>> }
+
+pub struct App<S, M> {
+    pub spaces: S
+    pub product: str
+    pub infos: Vec<dashboard.Info>
+    /// Whether each Space is on. At least one is.
+    pub on: Vec<bool>
+    pub active: u64 = 0
+    pub theme: dashboard.Theme = .Serum
+    pub density: dashboard.Density = .Regular
+    pub overlay: Overlay<M> = .None
+    pub toasts: Vec<ShownToast<M>> = []
+    pub next_toast: u64 = 1
+    /// Messages to send after [[Msg.Start]]. They cannot be a field of `Start`: Blood 0.0.23 does
+    /// not build a generic type that contains itself (anomalyco/blood#700).
+    pub first: Vec<Msg<M>> = []
+    /// How long after the start to send `first`.
+    pub first_after_ms: i64 = 0
+    /// The ids of the items a person opened in each Space, newest first.
+    pub recent_items: Vec<Vec<str>>
+    /// Labels of the commands a person ran, newest first.
+    pub recent_commands: Vec<str> = []
+}
+
+/// The most toasts on screen. A new one removes the oldest.
+pub const MAX_TOASTS: u64 = 3
+/// The most recent commands, and recent items of a Space, that the shell keeps.
+pub const MAX_RECENT: u64 = 8
+
+/// Why an app cannot start with its product and its Spaces.
+@derive(Eq)
+pub enum RegistrationError {
+    Info { error: dashboard.InfoError }
+    /// The product lists a board that has no Space.
+    NoSpace { id: str }
+    /// The product does not list this Space.
+    NotListed { id: str }
+    /// The product turns every board off.
+    AllOff
+}
+
+impl std.Show for RegistrationError {
+    fn show(e: RegistrationError, mut out: str) {
+        match e {
+            .Info { error } => std.Show.show(error, mut out)
+            .NoSpace { id } => out.push("no GUI provider for board $id")
+            .NotListed { id } => out.push("the product does not list the Space $id")
+            .AllOff => out.push("the product turns every Space off")
+        }
+    }
+}
+
+/// Registers the Spaces of `product` and shows the first one that it turns on.
+///
+/// The product and `spaces` must name the same Spaces. The switcher keeps the order of `spaces`.
+pub fn App.new<S: dashboard.SpaceSet<M>, M>(product: product.Product, move spaces: S) -> App<S, M> fails { RegistrationError } {
+    let infos = dashboard.SpaceSet.infos<S>()
+    try { dashboard.check_infos(infos)? } catch { e => fail .Info { error: e } }
+    for b in product.boards {
+        if !infos.any({ i => i.id == b.id.as_str() }) { fail .NoSpace { id: b.id.as_str().to_owned() } }
+    }
+    let on: Vec<bool> = []
+    for info in infos {
+        let listed: Option<bool> = .None
+        for b in product.boards { if b.id.as_str() == info.id { listed = .Some(b.default_enabled) } }
+        let .Some(enabled) = listed else { fail .NotListed { id: info.id.clone() } }
+        on.push(enabled)
+    }
+    let .Some(active) = on.find_index({ x => x }) else { fail .AllOff }
+    let recent_items = Vec.filled<Vec<str>>(infos.len(), [])
+    App { spaces: move spaces, product: product.display_name.clone(), infos: move infos, on: move on, active, recent_items: move recent_items }
+}
+
+pub fn App.tokens<S, M>(a: App<S, M>) -> dashboard.Tokens { dashboard.Tokens.new(a.theme, a.density) }
+
+/// The position of the Space called `id`.
+pub fn App.find<S, M>(a: App<S, M>, id: str) -> Option<u64> {
+    for i in 0..a.infos.len() { if a.infos[i].id == id { return .Some(i) } }
+    .None
+}
+
+pub fn App.window_title<S, M>(a: App<S, M>) -> str { "${a.infos[a.active].title} · ${a.product}" }
+
+/// How many Spaces are on.
+pub fn App.on_count<S, M>(a: App<S, M>) -> u64 {
+    let n: u64 = 0
+    for on in a.on { if on { n += 1 } }
+    n
+}
+
+pub fn update<S: dashboard.SpaceSet<M>, M: std.Clone + std.Storable>(mut a: App<S, M>, move msg: Msg<M>, mut cmds: ui.Cmds<Msg<M>>) {
+    match move msg {
+        .Start => {
+            tell(mut a, a.active, .Activate, mut cmds)
+            // A timer gives each message its own turn, so a focus effect finds the control it needs.
+            let first = std.mem.take(mut a.first)
+            for m in move first { cmds.after(std.time.millis(a.first_after_ms), move m) }
+        }
+        .Space { msg: m } => {
+            let out = dashboard.Outbox.new<M>()
+            a.spaces.on(move m, mut out)
+            settle(mut a, a.active, move out, mut cmds)
+        }
+        .Show { ix, item } => show(mut a, ix, item, mut cmds)
+        .ShowNth { n } => {
+            let left = n
+            for i in 0..a.on.len() {
+                if !a.on[i] { continue }
+                if left == 0 { show(mut a, i, "", mut cmds); break }
+                left -= 1
+            }
+        }
+        .Reload => tell(mut a, a.active, .Reload, mut cmds)
+        .OpenPalette { mode } => {
+            let palette = open_palette(a, mode)
+            open(mut a, .Palette { palette: move palette }, mut cmds)
+            cmds.focus(palette_field())
+        }
+        .OpenSettings { page } => {
+            open(mut a, .Settings { page }, mut cmds)
+            cmds.focus(settings_page(page))
+        }
+        .CloseOverlay => close(mut a, mut cmds)
+        .Query { text } => if a.overlay is .Palette { palette } {
+            let next = palette.clone()
+            next.search(move text, a.recent_commands, a.recent_items[next.space])
+            a.overlay = .Palette { palette: move next }
+        }
+        .Move { down } => if a.overlay is .Palette { palette } {
+            let next = palette.clone()
+            next.step(down)
+            a.overlay = .Palette { palette: move next }
+        }
+        .Run { at } => run_entry(mut a, at, mut cmds)
+        .SetTheme { theme } => a.theme = theme
+        .SetDensity { density } => a.density = density
+        .SwitchSpace { ix } => switch_space(mut a, ix, mut cmds)
+        .ToastAct { id } => {
+            for i in 0..a.toasts.len() {
+                if a.toasts[i].id != id { continue }
+                if a.toasts[i].toast.action is .Some(action) { cmds.send(action.msg.clone()) }
+                break
+            }
+            drop_toast(mut a, id)
+        }
+        .ToastClose { id } => drop_toast(mut a, id)
+    }
+}
+
+/// Makes the Space at `ix` the visible one, then opens `item` in it.
+priv fn show<S: dashboard.SpaceSet<M>, M: std.Clone + std.Storable>(mut a: App<S, M>, ix: u64, item: str, mut cmds: ui.Cmds<Msg<M>>) {
+    if ix >= a.on.len() || !a.on[ix] { return }
+    close(mut a, mut cmds)
+    if ix != a.active {
+        tell(mut a, a.active, .Deactivate, mut cmds)
+        a.active = ix
+        tell(mut a, ix, .Activate, mut cmds)
+    }
+    if item != "" { tell(mut a, ix, .Open { id: item.clone() }, mut cmds) }
+}
+
+priv fn tell<S: dashboard.SpaceSet<M>, M: std.Clone + std.Storable>(mut a: App<S, M>, ix: u64, sig: dashboard.Signal, mut cmds: ui.Cmds<Msg<M>>) {
+    let out = dashboard.Outbox.new<M>()
+    a.spaces.tell(ix, sig, mut out)
+    settle(mut a, ix, move out, mut cmds)
+}
+
+/// Does what the Space at `from` asked for.
+priv fn settle<S: dashboard.SpaceSet<M>, M: std.Clone + std.Storable>(mut a: App<S, M>, from_ix: u64, move out: dashboard.Outbox<M>, mut cmds: ui.Cmds<Msg<M>>) {
+    let mine = dashboard.Outbox.new<Msg<M>>()
+    mine.absorb(move out) { move m => .Space { msg: move m } }
+    mine.cmds.drain() { move e => cmds.push(move e) }
+    for e in move mine.events {
+        match move e {
+            .Toast { toast } => add_toast(mut a, move toast, mut cmds)
+            .OpenPalette { mode } => cmds.send(.OpenPalette { mode })
+            .Opened { id } => a.recent_items[from_ix] = core.palette.push_recent(a.recent_items[from_ix], move id, MAX_RECENT)
+            .Navigate { space, item } => match a.find(space) {
+                .Some(ix) if a.on[ix] => cmds.send(.Show { ix, item: move item })
+                _ => add_toast(mut a, dashboard.Toast { text: "The Space $space is not available.", tone: .Error }, mut cmds)
+            }
+        }
+    }
+}
+
+priv fn add_toast<S, M: std.Clone + std.Storable>(mut a: App<S, M>, move toast: dashboard.Toast<Msg<M>>, mut cmds: ui.Cmds<Msg<M>>) {
+    let id = a.next_toast
+    a.next_toast += 1
+    if a.toasts.len() == MAX_TOASTS {
+        let oldest = a.toasts[0].id
+        drop_toast(mut a, oldest)
+    }
+    cmds.after(std.time.seconds(toast.seconds().to_i64()), .ToastClose { id })
+    a.toasts.push(ShownToast { id, toast: move toast })
+}
+
+priv fn drop_toast<S, M>(mut a: App<S, M>, id: u64) { a.toasts.retain({ t => t.id != id }) }
+
+priv fn open<S: dashboard.SpaceSet<M>, M: std.Clone + std.Storable>(mut a: App<S, M>, move next: Overlay<M>, mut cmds: ui.Cmds<Msg<M>>) {
+    let was_open = !(a.overlay is .None)
+    a.overlay = move next
+    if !was_open { tell(mut a, a.active, .Covered { on: true }, mut cmds) }
+}
+
+/// Closes the overlay and gives the keyboard focus to the active Space's tab.
+priv fn close<S: dashboard.SpaceSet<M>, M: std.Clone + std.Storable>(mut a: App<S, M>, mut cmds: ui.Cmds<Msg<M>>) {
+    if a.overlay is .None { return }
+    a.overlay = .None
+    tell(mut a, a.active, .Covered { on: false }, mut cmds)
+    cmds.focus(tab_id(a.active))
+}
+
+priv fn run_entry<S: dashboard.SpaceSet<M>, M: std.Clone + std.Storable>(mut a: App<S, M>, at: u64, mut cmds: ui.Cmds<Msg<M>>) {
+    let chosen: Option<(Msg<M>, Option<str>)> = if a.overlay is .Palette { palette } { palette.choose(at) } else { .None }
+    let .Some(entry) = move chosen else { return }
+    if entry.1 is .Some(label) { a.recent_commands = core.palette.push_recent(a.recent_commands, label.clone(), MAX_RECENT) }
+    close(mut a, mut cmds)
+    cmds.send(entry.0.clone())
+}
+
+/// Turns a Space on or off. The last Space that is on stays on.
+priv fn switch_space<S: dashboard.SpaceSet<M>, M: std.Clone + std.Storable>(mut a: App<S, M>, ix: u64, mut cmds: ui.Cmds<Msg<M>>) {
+    if ix >= a.on.len() { return }
+    if !a.on[ix] { a.on[ix] = true; return }
+    if a.on_count() == 1 { return }
+    a.on[ix] = false
+    if ix != a.active { return }
+    tell(mut a, ix, .Deactivate, mut cmds)
+    for i in 0..a.on.len() {
+        if a.on[i] { a.active = i; break }
+    }
+    tell(mut a, a.active, .Activate, mut cmds)
+}

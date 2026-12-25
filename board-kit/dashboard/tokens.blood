@@ -1,0 +1,120 @@
+/// Product themes and design tokens: semantic colours, sizes and type roles.
+///
+/// Ports the roles of `Tokens` from `board-kit/dashboard/src/tokens.rs`. The colour values are new:
+/// this project has its own two themes. A view reads a token, never a literal colour.
+namespace dashboard
+
+/// The product themes. `Serum` is dark and `Plasma` is light. Both use straw as the accent.
+@derive(Eq, Show, Copy)
+pub enum Theme { Serum, Plasma }
+
+pub const THEMES: [Theme; 2] = [.Serum, .Plasma]
+
+pub fn Theme.title(t: Theme) -> str { match t { .Serum => "Serum (dark)", .Plasma => "Plasma (light)" } }
+
+/// The key in stored settings and on the command line.
+pub fn Theme.id(t: Theme) -> str { match t { .Serum => "serum", .Plasma => "plasma" } }
+
+pub fn Theme.from_id(id: str) -> Option<Theme> {
+    for t in THEMES { if t.id() == id { return .Some(t) } }
+    .None
+}
+
+/// The `ui.kit` theme with the same mode. `ui.kit` has only its own dark and light palettes.
+pub fn Theme.kit(t: Theme) -> ui.tokens.Theme { match t { .Serum => .Dark, .Plasma => .Light } }
+
+/// Row spacing.
+@derive(Eq, Show, Copy)
+pub enum Density { Compact, Regular }
+
+/// A named colour. Spaces choose a tone; the theme decides the colour.
+@derive(Eq, Show, Copy)
+pub enum Tone { Fg, Strong, Muted, Accent, Red, Yellow, Green, Blue }
+
+pub struct Tokens {
+    pub theme: Theme
+    /// The page behind the content.
+    pub bg: ui.Color
+    /// The top bar, the status bar and navigation.
+    pub chrome: ui.Color
+    /// Raised surfaces: dialogs, the palette and toasts.
+    pub surface: ui.Color
+    /// Hairlines between regions.
+    pub line: ui.Color
+    /// The fill under the pointer.
+    pub hover: ui.Color
+    /// The fill of the selected row or tab.
+    pub select: ui.Color
+    pub fg: ui.Color
+    pub fg_strong: ui.Color
+    pub muted: ui.Color
+    pub accent: ui.Color
+    /// Text on an accent fill.
+    pub on_accent: ui.Color
+    pub red: ui.Color
+    pub yellow: ui.Color
+    pub green: ui.Color
+    pub blue: ui.Color
+    /// Behind a modal overlay.
+    pub scrim: ui.Color
+    pub row_h: f32
+    pub chrome_h: f32 = 44.0
+    pub status_h: f32 = 26.0
+    pub nav_w: f32 = 208.0
+    /// The horizontal inset of every panel: one text edge.
+    pub pad_x: f32 = 14.0
+    pub control_radius: f32 = 4.0
+    pub surface_radius: f32 = 8.0
+    pub body_pt: f32 = 13.0
+    pub caption_pt: f32 = 11.0
+    pub heading_pt: f32 = 17.0
+}
+
+pub fn Tokens.new(theme: Theme, density: Density) -> Tokens {
+    let row_h: f32 = match density { .Compact => 24.0, .Regular => 30.0 }
+    match theme {
+        .Serum => Tokens {
+            theme, row_h
+            bg: rgb(0x12181c), chrome: rgb(0x0c1114), surface: rgb(0x1a2228), line: rgb(0x2a353c)
+            hover: rgb(0x1e282e), select: rgb(0x26333a)
+            fg: rgb(0xc9d3d6), fg_strong: rgb(0xf1f5f4), muted: rgb(0x8a999e)
+            accent: rgb(0xe0bd5c), on_accent: rgb(0x1b1606)
+            red: rgb(0xef8a7a), yellow: rgb(0xe3b45a), green: rgb(0x7fc8a0), blue: rgb(0x86b6e0)
+            scrim: ui.Color.from_rgb(0x000000, 0.55)
+        }
+        .Plasma => Tokens {
+            theme, row_h
+            bg: rgb(0xfbfaf5), chrome: rgb(0xf1eee3), surface: rgb(0xffffff), line: rgb(0xd9d4c3)
+            hover: rgb(0xeeeadc), select: rgb(0xe4dec9)
+            fg: rgb(0x2f3a3d), fg_strong: rgb(0x11191b), muted: rgb(0x5c686b)
+            accent: rgb(0x7a5a08), on_accent: rgb(0xffffff)
+            red: rgb(0xa63324), yellow: rgb(0x7d5700), green: rgb(0x22683f), blue: rgb(0x23588f)
+            scrim: ui.Color.from_rgb(0x1b1606, 0.35)
+        }
+    }
+}
+
+priv fn rgb(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
+
+pub fn Tokens.tone(t: Tokens, tone: Tone) -> ui.Color {
+    match tone {
+        .Fg => t.fg
+        .Strong => t.fg_strong
+        .Muted => t.muted
+        .Accent => t.accent
+        .Red => t.red
+        .Yellow => t.yellow
+        .Green => t.green
+        .Blue => t.blue
+    }
+}
+
+/// The WCAG contrast ratio of two opaque colours, from 1 to 21.
+pub fn contrast(a: ui.Color, b: ui.Color) -> f32 {
+    let la = luminance(a)
+    let lb = luminance(b)
+    if la >= lb { (la + 0.05) / (lb + 0.05) } else { (lb + 0.05) / (la + 0.05) }
+}
+
+/// `ui.Color` holds linear channels, so no transfer function is needed.
+priv fn luminance(c: ui.Color) -> f32 { 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b }

@@ -1,0 +1,115 @@
+namespace demo
+
+struct Rig { app: shell.App<Spaces, SpaceMsg>, scene: ui.Scene<shell.Msg<SpaceMsg>>, shell: ui.FakeShell = ui.FakeShell {} }
+
+priv fn rig() -> Rig fails { Refused } {
+    let r = Rig { app: new_app()?, scene: ui.Scene.open<shell.Msg<SpaceMsg>>(512, 1080.0, 700.0) }
+    r.play([.Tick { now_ns: 1 }])
+    r
+}
+
+priv fn on_msg(mut a: shell.App<Spaces, SpaceMsg>, move msg: shell.Msg<SpaceMsg>, move cmds: ui.Cmds<shell.Msg<SpaceMsg>>) -> ui.Cmds<shell.Msg<SpaceMsg>> {
+    shell.update(mut a, move msg, mut cmds)
+    move cmds
+}
+
+priv fn Rig.play(mut r: Rig, move steps: Vec<ui.Input>) {
+    let tape = ui.Tape { steps: move steps }
+    let _ = tape.run_with(mut r.scene, mut r.app, mut r.shell, ui.OutlineText {}, shell.draw, on_msg)
+}
+
+priv fn key(k: ui.KeyIn) -> ui.Input { .Key { key: k } }
+priv fn assay(id: str) -> ui.Id { dashboard.space_root("assays").child("page").child("list").child("rows").child(id) }
+priv fn detail_id() -> ui.Id { dashboard.space_root("assays").child("page").child("detail") }
+
+test "both Spaces say that they show test data" {
+    let r = rig()?
+    for i in 0..r.app.infos.len() {
+        assert r.app.infos[i].description.contains("Test data")
+        assert r.app.spaces.facts(i).status.starts_with("Test data")
+    }
+}
+
+test "selecting an assay shows its detail, and Run again can be undone" {
+    let r = rig()?
+    r.play([.Activate { id: assay("T-104") }])
+    assert r.app.spaces.assays.selected == "T-104"
+    r.play([.Activate { id: detail_id().child("again") }])
+    assert r.app.spaces.assays.rows[3].state is .Queued
+    assert r.app.spaces.facts(0).badge == ""
+    r.play([.Activate { id: ui.key("app").child("toasts").child("toast-1").child("act") }])
+    assert r.app.spaces.assays.rows[3].state is .Failed
+    assert r.app.spaces.facts(0).badge == "1"
+}
+
+test "a filter hides other states and drops a hidden selection" {
+    let r = rig()?
+    r.play([.Activate { id: assay("T-101") }])
+    r.play([.Activate { id: dashboard.space_root("assays").child("page").child("nav").child("filter-4") }])
+    assert r.scene.rect_of(assay("T-104")) is .Some(_)
+    assert r.scene.rect_of(assay("T-101")) is .None
+    assert r.app.spaces.assays.selected == ""
+}
+
+test "the arrow keys move through the visible assays and stop at the ends" {
+    let r = rig()?
+    r.play([key(.Down), key(.Down)])
+    assert r.app.spaces.assays.selected == "T-102"
+    r.play([key(.Up), key(.Up), key(.Up)])
+    assert r.app.spaces.assays.selected == "T-101"
+}
+
+test "reload shows that it is busy until the test data is there" {
+    let r = rig()?
+    r.play([.Key { key: .Char { ch: 'r' }, mods: shell.chord_mods() }])
+    assert r.app.spaces.facts(0).busy
+    r.play([.Tick { now_ns: 1_000_000_000 }, .Tick { now_ns: 1_000_000_001 }])
+    assert !r.app.spaces.facts(0).busy
+}
+
+test "Notes takes the focus, adds a typed note on Enter and refuses an empty one" {
+    let r = rig()?
+    r.play([.Key { key: .Char { ch: '2' }, mods: ui.Mods { cmd: true } }])
+    r.play([.Commit { text: "Test note from a tape" }, key(.Enter)])
+    let n = r.app.spaces.notes.rows.len()
+    assert n == 4 && r.app.spaces.notes.rows[3].text == "Test note from a tape"
+    assert r.app.spaces.notes.draft == ""
+    r.play([key(.Enter)])
+    assert r.app.spaces.notes.rows.len() == 4
+    assert r.app.toasts[0].toast.text == "Type a note first."
+}
+
+test "a removed note goes back to its place" {
+    let r = rig()?
+    r.play([.Key { key: .Char { ch: '2' }, mods: ui.Mods { cmd: true } }])
+    let rows = dashboard.space_root("notes").child("page").child("rows")
+    r.play([.Activate { id: rows.child("note-2").child("remove") }])
+    assert r.app.spaces.notes.rows.len() == 2
+    r.play([.Activate { id: ui.key("app").child("toasts").child("toast-1").child("act") }])
+    assert r.app.spaces.notes.rows[1].id == 2
+}
+
+test "a Notes command opens an assay in the other Space" {
+    let r = rig()?
+    r.play([.Key { key: .Char { ch: '2' }, mods: ui.Mods { cmd: true } }])
+    r.play([.Key { key: .Char { ch: 'k' }, mods: shell.chord_mods() }, .Commit { text: "failed" }, key(.Enter), .Tick { now_ns: 5 }])
+    assert r.app.active == 0
+    assert r.app.spaces.assays.selected == "T-104"
+}
+
+test "a slash opens the item search, but not while a person types in a field" {
+    let r = rig()?
+    r.play([key(.Char { ch: '/' })])
+    assert r.app.overlay is .Palette { .. }
+    r.play([key(.Escape), .Key { key: .Char { ch: '2' }, mods: ui.Mods { cmd: true } }, key(.Char { ch: '/' })])
+    assert r.app.overlay is .None
+    assert r.app.spaces.notes.draft == "/"
+}
+
+test "the command line chooses the Space, the theme and an overlay, and refuses other input" {
+    let app = new_app()?
+    apply_args(mut app, ["--space", "notes", "--theme", "plasma", "--open", "palette", "--frames", "30"])?
+    assert app.theme is .Plasma && app.first.len() == 2
+    let refused: Vec<Vec<str>> = [["--space", "none"], ["--theme", "none"], ["--open", "none"], ["--other", "x"], ["--space"]]
+    for args in refused { assert (try apply_args(mut app, args)).is_err() }
+}

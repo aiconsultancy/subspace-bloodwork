@@ -1,0 +1,155 @@
+/// The Space contract: what every Space gives the shell, as data, a view and messages.
+///
+/// Ports `Dashboard` from `board-kit/dashboard/src/lib.rs`. The source gives each board an entity
+/// that emits events and holds callbacks. Here a Space is a plain value with its own message type.
+/// The shell calls it, and it answers through an [[Outbox]]. See `docs/space-contract.md`.
+namespace dashboard
+
+/// What the shell knows about a Space without calling it.
+@derive(Eq, Show)
+pub struct Info {
+    /// Stable identifier, such as `fleet`: lower case, no spaces. It names the Space's stored
+    /// choices and its place in the view tree.
+    pub id: str
+    /// The name in the switcher and the window title.
+    pub title: str
+    /// One line for navigation and Settings.
+    pub description: str = ""
+    pub icon: Icon = .Grid
+}
+
+/// What a live Space reports for the current frame. The shell reads it for every tab, so keep it
+/// cheap to build.
+@derive(Eq, Show)
+pub struct Facts {
+    /// A short mark on the switcher tab, such as a count. Empty shows none.
+    pub badge: str = ""
+    /// Account, connection, counts and sync time for the status bar.
+    pub status: str = ""
+    /// True while data loads. The reload button shows it.
+    pub busy: bool = false
+}
+
+/// What the shell tells a Space. Every signal except `Reload` is optional to handle.
+@derive(Eq, Show)
+pub enum Signal {
+    /// The Space became the visible one. Start view work here.
+    Activate
+    /// Another Space became the visible one. Stop timers and close menus.
+    Deactivate
+    /// A shell overlay started or stopped covering the Space.
+    Covered { on: bool }
+    /// Show the item with this [[core.search.Document]] id and select it.
+    Open { id: str }
+    /// Load the data again. [[tell]] sends it to `Space.reload`.
+    Reload
+}
+
+/// One view in the shell's switcher.
+///
+/// `info`, `view`, `on` and `reload` have no default, so a Space without them does not compile.
+pub trait Space<Msg> {
+    fn info() -> Info
+    fn view(s: Self, t: Tokens, mut v: ui.View<Msg>)
+    fn on(mut s: Self, move msg: Msg, mut out: Outbox<Msg>)
+    /// Load the Space's data again.
+    fn reload(mut s: Self, mut out: Outbox<Msg>)
+    fn signal(mut s: Self, sig: Signal, mut out: Outbox<Msg>) {}
+    fn facts(s: Self) -> Facts { Facts {} }
+    /// Commands and items for the palette. The shell asks when the palette opens.
+    fn offers(s: Self) -> Offers<Msg> { Offers {} }
+}
+
+/// The Spaces of one app, in switcher order. This is the registration point.
+///
+/// Blood has no trait objects, so an app lists its Spaces in a struct, wraps their messages in an
+/// enum and matches on the index. Use [[mount]], [[forward]], [[tell]] and [[offers]] for the arms.
+pub trait SpaceSet<Msg> {
+    fn infos() -> Vec<Info>
+    fn view(s: Self, ix: u64, t: Tokens, mut v: ui.View<Msg>)
+    fn on(mut s: Self, move msg: Msg, mut out: Outbox<Msg>)
+    fn tell(mut s: Self, ix: u64, sig: Signal, mut out: Outbox<Msg>)
+    fn facts(s: Self, ix: u64) -> Facts
+    fn offers(s: Self, ix: u64) -> Offers<Msg>
+}
+
+/// The view id of the Space `id` in the shell. A Space gives focus to one of its controls with
+/// `out.cmds.focus(dashboard.space_root("fleet").child("list"))`.
+pub fn space_root(id: str) -> ui.Id { ui.key("app").child("shell").child("body").child("space").child(id) }
+
+/// Draws `s` below its own id, with its messages wrapped by `wrap`.
+@inline
+pub fn mount<S: Space<Child>, Child, Msg>(s: S, t: Tokens, mut v: ui.View<Msg>, wrap: |move Child| -> Msg) {
+    let info = Space.info<S>()
+    v.scope(info.id, |move m: Child| -> Msg { wrap(move m) }, |mut v| { s.view(t, mut v) })
+}
+
+/// Gives `msg` to `s` and wraps what it answers.
+@inline
+pub fn forward<S: Space<Child>, Child, Msg>(mut s: S, move msg: Child, mut out: Outbox<Msg>, wrap: |move Child| -> Msg) {
+    let child = Outbox.new<Child>()
+    s.on(move msg, mut child)
+    out.absorb(move child) { move m => wrap(move m) }
+}
+
+/// Gives `sig` to `s` and wraps what it answers.
+@inline
+pub fn tell<S: Space<Child>, Child, Msg>(mut s: S, sig: Signal, mut out: Outbox<Msg>, wrap: |move Child| -> Msg) {
+    let child = Outbox.new<Child>()
+    if sig is .Reload { s.reload(mut child) } else { s.signal(sig, mut child) }
+    out.absorb(move child) { move m => wrap(move m) }
+}
+
+/// The palette offers of `s`, with its messages wrapped by `wrap`.
+@inline
+pub fn offers<S: Space<Child>, Child, Msg>(s: S, wrap: |move Child| -> Msg) -> Offers<Msg> {
+    let own: Offers<Child> = s.offers()
+    let out: Offers<Msg> = Offers { items: move own.items }
+    for c in move own.commands {
+        out.commands.push(Command { label: move c.label, keywords: move c.keywords, shortcut: move c.shortcut, msg: wrap(move c.msg) })
+    }
+    out
+}
+
+/// Why a set of Spaces cannot be shown.
+@derive(Eq)
+pub enum InfoError {
+    Empty
+    BadId { id: str }
+    NoTitle { id: str }
+    Duplicate { id: str }
+}
+
+impl std.Show for InfoError {
+    fn show(e: InfoError, mut out: str) {
+        match e {
+            .Empty => out.push("the app has no Space")
+            .BadId { id } => out.push("the Space id \"$id\" is not lower-case letters, digits and hyphens")
+            .NoTitle { id } => out.push("the Space $id has no title")
+            .Duplicate { id } => out.push("duplicate GUI provider for board $id")
+        }
+    }
+}
+
+/// Checks the registration of an app: at least one Space, and stable unique ids.
+pub fn check_infos(infos: [Info]) fails { InfoError } {
+    if infos.len == 0 { fail .Empty }
+    for i in 0..infos.len {
+        let id = infos[i].id
+        if !valid_id(id) { fail .BadId { id: id.clone() } }
+        if infos[i].title == "" { fail .NoTitle { id: id.clone() } }
+        for j in 0..i {
+            if infos[j].id == id { fail .Duplicate { id: id.clone() } }
+        }
+    }
+}
+
+priv fn valid_id(id: str) -> bool {
+    if id == "" { return false }
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-'
+        if !ok { return false }
+    }
+    true
+}

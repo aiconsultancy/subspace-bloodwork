@@ -1,0 +1,304 @@
+namespace shell
+
+/// Two Spaces that record what the shell tells them.
+@derive(Copy, Eq, Show) enum LogMsg { Hit, Undo, Jump, Lost, Search, Seen }
+
+struct Log { lines: Vec<str> = [], hits: u64 = 0 }
+
+priv fn Log.add(mut s: Log, line: str) { s.lines.push(line.clone()) }
+
+priv fn log_on(mut s: Log, msg: LogMsg, mut out: dashboard.Outbox<LogMsg>) {
+    match msg {
+        .Hit => { s.hits += 1; out.offer("Hit ${s.hits}", "Undo", .Undo) }
+        .Undo => s.hits -= 1
+        .Jump => out.events.push(.Navigate { space: "right", item: "r-9" })
+        .Lost => out.events.push(.Navigate { space: "nowhere", item: "" })
+        .Search => out.events.push(.OpenPalette { mode: .Items })
+        .Seen => out.events.push(.Opened { id: "item-2" })
+    }
+}
+
+priv fn log_signal(mut s: Log, sig: dashboard.Signal) {
+    match sig {
+        .Activate => s.add("activate")
+        .Deactivate => s.add("deactivate")
+        .Covered { on } => s.add(if on { "covered" } else { "uncovered" })
+        .Open { id } => s.add("open $id")
+        .Reload => s.add("reload as a signal")
+    }
+}
+
+struct Left { log: Log = Log {} }
+struct Right { log: Log = Log {} }
+
+impl dashboard.Space<LogMsg> for Left {
+    fn info() -> dashboard.Info { dashboard.Info { id: "left", title: "Left" } }
+    fn view(s: Self, t: dashboard.Tokens, mut v: ui.View<LogMsg>) { dashboard.button(mut v, "hit", "Hit", .Primary, t, .Hit) }
+    fn on(mut s: Self, move msg: LogMsg, mut out: dashboard.Outbox<LogMsg>) { log_on(mut s.log, msg, mut out) }
+    fn reload(mut s: Self, mut out: dashboard.Outbox<LogMsg>) { s.log.add("reload"); out.error("No network") }
+    fn signal(mut s: Self, sig: dashboard.Signal, mut out: dashboard.Outbox<LogMsg>) { log_signal(mut s.log, sig) }
+    fn offers(s: Self) -> dashboard.Offers<LogMsg> {
+        dashboard.Offers {
+            commands: [dashboard.Command { label: "Hit it", keywords: "strike", msg: .Hit }]
+            items: [core.search.Document { id: "item-1", title: "First thing" }, core.search.Document { id: "item-2", title: "Second thing" }]
+        }
+    }
+}
+impl dashboard.Space<LogMsg> for Right {
+    fn info() -> dashboard.Info { dashboard.Info { id: "right", title: "Right" } }
+    fn view(s: Self, t: dashboard.Tokens, mut v: ui.View<LogMsg>) { dashboard.heading(mut v, "title", "Right", t) }
+    fn on(mut s: Self, move msg: LogMsg, mut out: dashboard.Outbox<LogMsg>) { log_on(mut s.log, msg, mut out) }
+    fn reload(mut s: Self, mut out: dashboard.Outbox<LogMsg>) { s.log.add("reload") }
+    fn signal(mut s: Self, sig: dashboard.Signal, mut out: dashboard.Outbox<LogMsg>) { log_signal(mut s.log, sig) }
+}
+
+struct Pair { left: Left = Left {}, right: Right = Right {} }
+@derive(Copy, Eq, Show) enum PairMsg { Left(LogMsg), Right(LogMsg) }
+
+impl dashboard.SpaceSet<PairMsg> for Pair {
+    fn infos() -> Vec<dashboard.Info> { [dashboard.Space.info<Left>(), dashboard.Space.info<Right>()] }
+    fn view(s: Self, ix: u64, t: dashboard.Tokens, mut v: ui.View<PairMsg>) {
+        if ix == 0 { dashboard.mount(s.left, t, mut v) { move m => PairMsg.Left(move m) } }
+        else { dashboard.mount(s.right, t, mut v) { move m => PairMsg.Right(move m) } }
+    }
+    fn on(mut s: Self, move msg: PairMsg, mut out: dashboard.Outbox<PairMsg>) {
+        match msg {
+            .Left(m) => dashboard.forward(mut s.left, m, mut out) { move m => PairMsg.Left(move m) }
+            .Right(m) => dashboard.forward(mut s.right, m, mut out) { move m => PairMsg.Right(move m) }
+        }
+    }
+    fn tell(mut s: Self, ix: u64, sig: dashboard.Signal, mut out: dashboard.Outbox<PairMsg>) {
+        if ix == 0 { dashboard.tell(mut s.left, sig, mut out) { move m => PairMsg.Left(move m) } }
+        else { dashboard.tell(mut s.right, sig, mut out) { move m => PairMsg.Right(move m) } }
+    }
+    fn facts(s: Self, ix: u64) -> dashboard.Facts { if ix == 0 { s.left.facts() } else { s.right.facts() } }
+    fn offers(s: Self, ix: u64) -> dashboard.Offers<PairMsg> {
+        if ix == 0 { dashboard.offers(s.left) { move m => PairMsg.Left(move m) } }
+        else { dashboard.offers(s.right) { move m => PairMsg.Right(move m) } }
+    }
+}
+
+/// The app in a window with no GPU.
+struct Rig { app: App<Pair, PairMsg>, scene: ui.Scene<Msg<PairMsg>>, shell: ui.FakeShell = ui.FakeShell {} }
+
+priv fn test_product(move boards: Vec<product.BoardDescriptor>) -> product.Product fails { product.Error } {
+    product.Descriptor {
+        id: "example-app", binary_name: "example-app", display_name: "Test", bundle_id: "org.example.app"
+        release_repository: "example-org/example-app", boards: move boards
+    }.validate()?
+}
+
+priv fn board(id: str, default_enabled: bool) -> product.BoardDescriptor { product.BoardDescriptor { id: id.clone(), default_enabled } }
+
+priv fn rig() -> Rig fails { product.Error, RegistrationError } {
+    let r = Rig { app: App.new(test_product([board("left", true), board("right", true)])?, Pair {})?, scene: ui.Scene.open<Msg<PairMsg>>(256, 1000.0, 700.0) }
+    r.play([.Tick { now_ns: 1 }])
+    r
+}
+
+priv fn on_msg(mut a: App<Pair, PairMsg>, move msg: Msg<PairMsg>, move cmds: ui.Cmds<Msg<PairMsg>>) -> ui.Cmds<Msg<PairMsg>> {
+    update(mut a, move msg, mut cmds)
+    move cmds
+}
+
+/// Replays `steps`, one input for each frame.
+priv fn Rig.play(mut r: Rig, move steps: Vec<ui.Input>) {
+    let tape = ui.Tape { steps: move steps }
+    let _ = tape.run_with(mut r.scene, mut r.app, mut r.shell, ui.OutlineText {}, draw, on_msg)
+}
+
+/// Gives the shell a message the way the runner does.
+priv fn Rig.send(mut r: Rig, move msg: Msg<PairMsg>) {
+    ui.dispatch_with(mut r.scene, mut r.app, move msg, draw, on_msg)
+    r.play([.Tick { now_ns: 2 }])
+}
+
+priv fn Rig.shows(r: Rig, id: ui.Id) -> bool { r.scene.rect_of(id) is .Some(_) }
+priv fn chord(ch: u32) -> ui.Input { .Key { key: .Char { ch }, mods: chord_mods() } }
+priv fn plain(key: ui.KeyIn) -> ui.Input { .Key { key } }
+priv fn click(r: Rig, id: ui.Id) -> Vec<ui.Input> fails { std.NotFound } {
+    let .Some(b) = r.scene.rect_of(id) else { fail std.NotFound {} }
+    let (x, y) = (b.x + b.w * 0.5, b.y + b.h * 0.5)
+    [.Move { x, y }, .Down { x, y }, .Up { x, y }]
+}
+
+priv fn hit_button() -> ui.Id { dashboard.space_root("left").child("hit") }
+priv fn right_title() -> ui.Id { dashboard.space_root("right").child("title") }
+
+test "the product decides which Spaces start on, and both lists must agree" {
+    let a: App<Pair, PairMsg> = App.new(test_product([board("left", false), board("right", true)])?, Pair {})?
+    assert a.on == [false, true] && a.active == 1
+    let missing: Result<App<Pair, PairMsg>, RegistrationError> = try App.new(test_product([board("left", true), board("right", true), board("up", true)])?, Pair {})
+    assert missing is .Err(.NoSpace { id: "up" })
+    let extra: Result<App<Pair, PairMsg>, RegistrationError> = try App.new(test_product([board("left", true)])?, Pair {})
+    assert extra is .Err(.NotListed { id: "right" })
+    let off: Result<App<Pair, PairMsg>, RegistrationError> = try App.new(test_product([board("left", false), board("right", false)])?, Pair {})
+    assert off is .Err(.AllOff)
+}
+
+test "the shell draws the active Space at space_root and switches on a click" {
+    let r = rig()?
+    assert r.shows(hit_button()) && !r.shows(right_title())
+    let steps = click(r, tab_id(1))?
+    r.play(move steps)
+    assert r.app.active == 1
+    assert r.shows(right_title()) && !r.shows(hit_button())
+    assert r.app.spaces.left.log.lines == ["deactivate"]
+    assert r.app.spaces.right.log.lines == ["activate"]
+    assert r.app.window_title() == "Right · Test"
+}
+
+test "number keys and function keys switch Spaces, and a missing number does nothing" {
+    let r = rig()?
+    r.play([.Key { key: .Char { ch: '2' }, mods: ui.Mods { cmd: true } }])
+    assert r.app.active == 1
+    r.play([plain(.F { n: 1 })])
+    assert r.app.active == 0
+    r.play([.Key { key: .Char { ch: '9' }, mods: ui.Mods { cmd: true } }])
+    assert r.app.active == 0
+}
+
+test "Tab and Enter reach the switcher without a pointer" {
+    let r = rig()?
+    r.play([plain(.Tab), plain(.Tab)])
+    assert r.scene.focused() == tab_id(1)
+    r.play([plain(.Enter)])
+    assert r.app.active == 1
+}
+
+test "the palette opens with focus in its field, filters, and runs a Space command" {
+    let r = rig()?
+    r.play([chord('k')])
+    assert r.shows(palette_field())
+    assert r.scene.focused() == palette_field()
+    r.play([.Commit { text: "strike" }])
+    let .Palette { palette } = r.app.overlay else { fail std.NotFound {} }
+    assert palette.query == "strike" && palette.len() == 1
+    r.play([plain(.Enter)])
+    assert r.app.overlay is .None
+    assert r.app.spaces.left.log.hits == 1
+    assert r.app.recent_commands == ["Hit it"]
+    assert r.app.spaces.left.log.lines == ["covered", "uncovered"]
+    assert r.scene.focused() == tab_id(0)
+}
+
+test "arrows move the palette highlight and stop at the ends" {
+    let r = rig()?
+    r.play([chord('k'), plain(.Up)])
+    let .Palette { palette: top } = r.app.overlay else { fail std.NotFound {} }
+    assert top.at == 0
+    let n = top.len()
+    assert n > 2
+    let downs: Vec<ui.Input> = []
+    for _ in 0..n + 3 { downs.push(plain(.Down)) }
+    r.play(move downs)
+    let .Palette { palette: end } = r.app.overlay else { fail std.NotFound {} }
+    assert end.at == n - 1
+}
+
+test "a palette item opens in its Space, and Escape or the scrim closes the palette" {
+    let r = rig()?
+    r.play([chord('k'), .Commit { text: "second" }, plain(.Enter)])
+    assert r.app.spaces.left.log.lines == ["covered", "uncovered", "open item-2"]
+    r.play([chord('k'), plain(.Escape)])
+    assert r.app.overlay is .None
+    r.play([chord('k'), .Move { x: 20.0, y: 600.0 }, .Down { x: 20.0, y: 600.0 }, .Up { x: 20.0, y: 600.0 }])
+    assert r.app.overlay is .None
+}
+
+test "keys and clicks do not reach the Space below an overlay" {
+    let r = rig()?
+    r.send(.OpenSettings { page: .Appearance })
+    r.play([.Activate { id: hit_button() }, .Key { key: .Char { ch: '2' }, mods: ui.Mods { cmd: true } }])
+    assert r.app.spaces.left.log.hits == 0 && r.app.active == 0
+}
+
+test "the item palette shows recent items first and only items" {
+    let r = rig()?
+    r.send(.Space { msg: .Left(.Search) })
+    let .Palette { palette: before } = r.app.overlay else { fail std.NotFound {} }
+    assert before.mode is .Items && before.len() == 0
+    r.play([plain(.Escape)])
+    r.send(.Space { msg: .Left(.Seen) })
+    r.send(.OpenPalette { mode: .Items })
+    let .Palette { palette } = r.app.overlay else { fail std.NotFound {} }
+    assert labels(palette) == [("Recent", ["item item-2"])]
+}
+
+test "Settings changes the theme and turns Spaces off, but keeps one on" {
+    let r = rig()?
+    r.play([chord(',')])
+    assert r.app.overlay is .Settings { page: .Appearance }
+    assert r.scene.focused() == settings_page(.Appearance)
+    let panel = root_id().child("settings").child("place").child("panel")
+    r.send(.SetTheme { theme: .Plasma })
+    assert r.app.theme is .Plasma
+    r.send(.OpenSettings { page: .Spaces })
+    let toggles = panel.child("page").child("list")
+    r.play([.Activate { id: toggles.child("left") }])
+    assert r.app.on == [false, true] && r.app.active == 1
+    assert !r.shows(tab_id(0))
+    r.play([.Activate { id: toggles.child("right") }])
+    assert r.app.on == [false, true]
+    r.play([.Activate { id: toggles.child("left") }])
+    assert r.app.on == [true, true] && r.app.active == 1
+}
+
+test "reload reaches the active Space and its error shows in a toast" {
+    let r = rig()?
+    r.play([chord('r')])
+    assert r.app.spaces.left.log.lines == ["reload"]
+    assert r.app.toasts.len() == 1 && r.app.toasts[0].toast.tone is .Error
+}
+
+test "a toast action goes back to its Space, and a toast does not block the window" {
+    let r = rig()?
+    let steps = click(r, hit_button())?
+    r.play(move steps)
+    assert r.app.spaces.left.log.hits == 1
+    let id = r.app.toasts[0].id
+    let undo = click(r, root_id().child("toasts").child("toast-$id").child("act"))?
+    r.play(move undo)
+    assert r.app.spaces.left.log.hits == 0 && r.app.toasts.is_empty()
+    r.play([.Activate { id: hit_button() }])
+    assert r.app.toasts.len() == 1
+    let tab = click(r, tab_id(1))?
+    r.play(move tab)
+    assert r.app.active == 1
+}
+
+test "toasts close after their time and at most three show" {
+    let r = rig()?
+    for _ in 0..5u64 { r.send(.Space { msg: .Left(.Hit) }) }
+    assert r.app.toasts.len() == MAX_TOASTS && r.app.toasts[0].id == 3
+    r.play([.Tick { now_ns: 9_000_000_000 }, .Tick { now_ns: 9_000_000_001 }])
+    assert r.app.toasts.is_empty()
+}
+
+test "a Space can open an item in another Space, and an unknown Space gives an error" {
+    let r = rig()?
+    r.send(.Space { msg: .Left(.Jump) })
+    assert r.app.active == 1
+    assert r.app.spaces.right.log.lines == ["activate", "open r-9"]
+    r.send(.Space { msg: .Right(.Lost) })
+    assert r.app.active == 1
+    assert r.app.toasts[0].toast.text == "The Space nowhere is not available."
+}
+
+test "a narrow window keeps every control" {
+    let r = rig()?
+    r.play([.Resize { width: 420.0, height: 600.0 }])
+    for id in [tab_id(0), tab_id(1), root_id().child("shell").child("top").child("find"), root_id().child("shell").child("top").child("settings")] {
+        let .Some(b) = r.scene.rect_of(id) else { fail std.NotFound {} }
+        assert b.x >= 0.0 && b.x + b.w <= 420.0
+    }
+}
+
+test "the start activates the first Space and then sends the first messages" {
+    let r = rig()?
+    r.app.first = [.Show { ix: 1, item: "r-1" }]
+    r.send(.Start)
+    r.play([.Tick { now_ns: 1_000_000 }, .Tick { now_ns: 2_000_000 }])
+    assert r.app.spaces.left.log.lines == ["activate", "deactivate"]
+    assert r.app.spaces.right.log.lines == ["activate", "open r-1"]
+}

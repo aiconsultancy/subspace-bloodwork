@@ -1,0 +1,137 @@
+namespace dashboard
+
+@derive(Copy, Eq, Show) enum TallyMsg { Add, Undo }
+
+struct Tally { n: u64 = 0, reloads: u64 = 0, active: bool = false, opened: str = "" }
+
+impl Space<TallyMsg> for Tally {
+    fn info() -> Info { Info { id: "tally", title: "Tally" } }
+    fn view(s: Self, t: Tokens, mut v: ui.View<TallyMsg>) { button(mut v, "add", "Add to ${s.n}", .Primary, t, .Add) }
+    fn on(mut s: Self, move msg: TallyMsg, mut out: Outbox<TallyMsg>) {
+        match msg {
+            .Add => {
+                s.n += 1
+                out.offer("Added", "Undo", .Undo)
+                out.cmds.send(.Undo)
+                out.cmds.quit()
+            }
+            .Undo => { s.n -= 1; out.info("Removed") }
+        }
+    }
+    fn reload(mut s: Self, mut out: Outbox<TallyMsg>) { s.reloads += 1; out.error("No network") }
+    fn signal(mut s: Self, sig: Signal, mut out: Outbox<TallyMsg>) {
+        match sig {
+            .Activate => s.active = true
+            .Deactivate => s.active = false
+            .Open { id } => s.opened = id.clone()
+            _ => {}
+        }
+    }
+    fn offers(s: Self) -> Offers<TallyMsg> {
+        Offers { commands: [Command { label: "Add one", shortcut: "a", msg: .Add }], items: [core.search.Document { id: "x", title: "Item X" }] }
+    }
+}
+
+/// A Space with only the required methods.
+struct Plain {}
+impl Space<()> for Plain {
+    fn info() -> Info { Info { id: "plain", title: "Plain" } }
+    fn view(s: Self, t: Tokens, mut v: ui.View<()>) { heading(mut v, "h", "Plain", t) }
+    fn on(mut s: Self, move msg: (), mut out: Outbox<()>) {}
+    fn reload(mut s: Self, mut out: Outbox<()>) {}
+}
+
+@derive(Copy, Eq, Show) enum AppMsg { Tally(TallyMsg) }
+
+fn draw_tally(s: Tally, mut v: ui.View<AppMsg>) {
+    mount(s, Tokens.new(.Serum, .Regular), mut v) { move m => AppMsg.Tally(move m) }
+}
+
+fn on_tally(mut s: Tally, move msg: AppMsg, move cmds: ui.Cmds<AppMsg>) -> ui.Cmds<AppMsg> {
+    let out = Outbox.new<AppMsg>()
+    match move msg { .Tally(m) => forward(mut s, move m, mut out) { move m => AppMsg.Tally(move m) } }
+    move cmds
+}
+
+test "a mounted Space draws below its id and its messages arrive wrapped" {
+    let s = Tally {}
+    let w = ui.Scene.open<AppMsg>(64, 320.0, 160.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_tally)
+    let add = ui.key("tally").child("add")
+    assert w.rect_of(add) is .Some(_)
+    w.input_with(mut s, .Activate { id: add }, draw_tally, on_tally)
+    assert s.n == 1
+}
+
+test "an update's effects and events are wrapped, and a Space cannot quit the app" {
+    let s = Tally {}
+    let out = Outbox.new<AppMsg>()
+    forward(mut s, TallyMsg.Add, mut out) { move m => AppMsg.Tally(move m) }
+    assert s.n == 1
+    assert out.cmds.len() == 1
+    let .Some(e) = out.cmds.pop() else { fail std.NotFound {} }
+    assert e is .Send { msg: .Tally(.Undo) }
+    assert out.events.len() == 1
+    let .Toast { toast } = out.events[0] else { fail std.NotFound {} }
+    assert toast.text == "Added" && toast.seconds() == 8
+    let .Some(a) = toast.action else { fail std.NotFound {} }
+    assert a.label == "Undo" && a.msg == .Tally(.Undo)
+}
+
+test "reload goes to the required method and other signals to signal" {
+    let s = Tally {}
+    let out = Outbox.new<AppMsg>()
+    tell(mut s, .Reload, mut out) { move m => AppMsg.Tally(move m) }
+    assert s.reloads == 1 && !s.active
+    let .Toast { toast } = out.events[0] else { fail std.NotFound {} }
+    assert toast.tone is .Error && toast.seconds() == 8
+    tell(mut s, .Activate, mut out) { move m => AppMsg.Tally(move m) }
+    tell(mut s, .Open { id: "x" }, mut out) { move m => AppMsg.Tally(move m) }
+    assert s.reloads == 1 && s.active && s.opened == "x"
+}
+
+test "offers keep their text and wrap their messages" {
+    let o = offers(Tally {}) { move m => AppMsg.Tally(move m) }
+    assert o.commands.len() == 1 && o.commands[0].label == "Add one" && o.commands[0].shortcut == "a"
+    assert o.commands[0].msg == .Tally(.Add)
+    assert o.items == [core.search.Document { id: "x", title: "Item X" }]
+}
+
+test "a Space needs only the four required methods" {
+    let s = Plain {}
+    assert s.facts() == Facts {}
+    assert s.offers().commands.is_empty()
+}
+
+test "registration refuses an empty set, bad ids, missing titles and duplicates" {
+    let ok = Info { id: "a-1", title: "A" }
+    assert (try check_infos([ok.clone()])).is_ok()
+    assert (try check_infos([])) == .Err(.Empty)
+    assert (try check_infos([Info { id: "A b", title: "A" }])) == .Err(.BadId { id: "A b" })
+    assert (try check_infos([Info { id: "a", title: "" }])) == .Err(.NoTitle { id: "a" })
+    assert (try check_infos([ok.clone(), ok.clone()])) == .Err(.Duplicate { id: "a-1" })
+}
+
+test "theme text meets WCAG AA on every surface it is used on" {
+    for theme in THEMES {
+        let t = Tokens.new(theme, .Regular)
+        for bg in [t.bg, t.chrome, t.surface, t.hover, t.select] {
+            for ink in [t.fg, t.fg_strong] { assert contrast(ink, bg) >= 4.5 }
+        }
+        for bg in [t.bg, t.chrome, t.surface] {
+            for ink in [t.muted, t.accent, t.red, t.yellow, t.green, t.blue] { assert contrast(ink, bg) >= 4.5 }
+        }
+        assert contrast(t.on_accent, t.accent) >= 4.5
+        assert Theme.from_id(theme.id()) == .Some(theme)
+    }
+    assert Theme.from_id("none") == .None
+}
+
+test "every icon stays inside the canvas stroke limit" {
+    for icon in [Icon.Grid, .List, .Flask, .Swatch, .Search, .Reload, .Sliders, .Check, .Cross, .Dot] {
+        let c = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, 16.0, 16.0), 0)
+        paint_icon(icon, 1.0, ui.Color.srgb(255, 255, 255, 1.0), mut c)
+        assert c.len() > 0 && c.dropped() == 0
+    }
+}

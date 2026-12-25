@@ -1,0 +1,14 @@
+/// `demo`: a small app that shows the shell with two Spaces of test data.
+Package {
+    name: "demo"
+    entry: "demo.main"
+    caps: [.Env, .Stdio]
+    deps: [
+        Dep { name: "core" }
+        Dep { name: "dashboard", caps: [] }
+        Dep { name: "product", caps: [] }
+        Dep { name: "shell", caps: [] }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+    ]
+}

@@ -1,0 +1,30 @@
+/// Runs an app in a desktop window.
+namespace shell
+
+@derive(Copy, Eq, Show)
+priv enum Win { Main }
+
+/// Opens the window and runs until it closes. Sends [[Msg.Start]] first.
+///
+/// Returns 0 on a clean exit and 2 when the window could not open.
+pub fn run<S: dashboard.SpaceSet<M> + std.Storable, M: std.Clone + std.Storable>(move app: App<S, M>) -> u8 needs { ui.WindowHost } {
+    let r = ui.app.Runner.open<Win, Msg<M>>()
+    defer r.close()
+    let a = move app
+    let start: Option<Msg<M>> = .Some(.Start)
+    loop {
+        let more = r.next(
+            mut a,
+            { a, mut sh =>
+                sh.window_with(.Main, a.window_title(), ui.app.WindowSpec { theme: a.theme.kit(), ..ui.app.WindowSpec.standard(1080.0, 700.0) })
+            },
+            { _, a, mut v => draw(a, mut v) },
+            { mut a, move m, mut cmds => update(mut a, move m, mut cmds) },
+        )
+        if r.has_open_error(.Main) { return 2 }
+        if !more { return 0 }
+        if std.mem.replace(mut start, .None) is .Some(m) {
+            let _ = r.send(mut a, .Main, move m, { mut a, move m, mut cmds => update(mut a, move m, mut cmds) })
+        }
+    }
+}
