@@ -42,6 +42,8 @@ priv fn ask_for(word: str) -> Option<Ask> {
             options: [("always", "Yes, and do not ask again in this folder", .AllowAlways), ("reject", "No", .RejectOnce)]
         })
         "hidden" => .Some(Ask { title: "Run a command", input: "{\"command\":${std.json.encode("ls \u{202e}gnp.x\nrm -r build")}}", options: usual_options() })
+        // One word that is longer than a line.
+        "wide" => .Some(Ask { title: "Send data", input: "{\"data\":\"${"Qmxvb2Q".repeat(700)}END\"}", options: usual_options() })
         // More than the engine takes for one request.
         "huge" => .Some(Ask { title: "Write data.txt", input: "{\"path\":\"data.txt\",\"text\":${std.json.encode("0123456789abcde\n".repeat(20_000))}}", options: usual_options() })
         _ => .None

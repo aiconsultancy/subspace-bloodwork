@@ -152,70 +152,99 @@ priv struct Camera<S, M> {
     film: Film
     now_ns: u64 = 0
     filming: bool = false
-    /// Frames written in the animation.
+    /// Frames written in the animation, and single shots.
     written: u64 = 0
+    shots: u64 = 0
 }
 
-/// Runs `app` through `steps` and gives the number of images written. `attend` runs after each
-/// frame and gives messages for the Spaces.
-pub fn capture<S: dashboard.SpaceSet<M>, M: std.Clone + std.Storable>(move app: App<S, M>, steps: Vec<Step>, film: Film, attend: |mut S| -> Vec<M> from {}) -> u64
+/// What the camera does before one frame, or between two of them.
+priv enum Beat {
+    Start
+    Input { ev: ui.Input }
+    Resize { width: f32, height: f32 }
+    /// Only time passes.
+    Tick
+    Film { on: bool }
+    Shot { name: str }
+}
+
+priv fn beats(steps: Vec<Step>) -> Vec<Beat> {
+    let out: Vec<Beat> = [.Tick, .Start]
+    for step in steps {
+        match step {
+            .Wait { ms } => for _ in 0..(ms * FRAMES_PER_SECOND + 999) / 1000 { out.push(.Tick) }
+            .Key { key, mods } => out.push(.Input { ev: .Key { key, mods } })
+            .Type { text } => for ch in text.chars() {
+                out.push(.Input { ev: .Commit { text: std.text.from_scalar(ch) } })
+                for _ in 1..TYPING_FRAMES { out.push(.Tick) }
+            }
+            .Move { x, y } => out.push(.Input { ev: .Move { x, y } })
+            .Click { x, y } => {
+                out.push(.Input { ev: .Move { x, y } })
+                out.push(.Input { ev: .Down { x, y } })
+                out.push(.Input { ev: .Up { x, y } })
+            }
+            .Scroll { x, y, dy } => {
+                out.push(.Input { ev: .Move { x, y } })
+                out.push(.Input { ev: .Wheel { x, y, dy } })
+            }
+            .Resize { width, height } => out.push(.Resize { width, height })
+            .Film { on } => out.push(.Film { on })
+            .Shot { name } => out.push(.Shot { name: name.clone() })
+        }
+    }
+    out
+}
+
+/// Runs `app` through `steps` and gives the number of images written. `attend` runs after each frame, as in
+/// [[run_attended]].
+@inline
+pub fn capture<S: dashboard.SpaceSet<M> + std.Storable, M: std.Clone + std.Storable>(move app: App<S, M>, steps: Vec<Step>, film: Film, attend: |mut S, ui.Scene<Msg<M>>| -> Vec<M>) -> u64
     needs { ui.WindowHost, std.sys.Fs } fails { CaptureError } {
     let window = ui.Window.open(film.width, film.height, app.product, app.theme.kit(), .Headless { scale: film.scale })
     if !window.is_open() { fail .NoSurface }
     let c = Camera { app: move app, scene: ui.Scene.new<Msg<M>>(film.width, film.height), window: move window, film: film.clone() }
     defer c.window.close()
-    c.frame(attend)?
-    c.send(.Start)
-    c.frame(attend)?
-    let shots: u64 = 0
-    for step in steps {
-        match step {
-            .Wait { ms } => c.frames(attend, (ms * FRAMES_PER_SECOND + 999) / 1000)?
-            .Key { key, mods } => c.input(attend, .Key { key, mods })?
-            .Type { text } => for ch in text.chars() {
-                c.input(attend, .Commit { text: std.text.from_scalar(ch) })?
-                c.frames(attend, TYPING_FRAMES - 1)?
-            }
-            .Move { x, y } => c.input(attend, .Move { x, y })?
-            .Click { x, y } => {
-                c.input(attend, .Move { x, y })?
-                c.input(attend, .Down { x, y })?
-                c.input(attend, .Up { x, y })?
-            }
-            .Scroll { x, y, dy } => {
-                c.input(attend, .Move { x, y })?
-                c.input(attend, .Wheel { x, y, dy })?
-            }
-            .Resize { width, height } => {
-                c.window.set_logical_size(width.to_u32(), height.to_u32())
-                c.input(attend, .Resize { width, height })?
-            }
-            .Film { on } => c.filming = on
-            .Shot { name } => {
-                let file = if name == "" { "${film.scene}.png" } else { "${film.scene}-$name.png" }
-                c.write(std.path.join(film.dir, file))?
-                shots += 1
-            }
-        }
+    for beat in beats(steps) {
+        if !c.play(beat)? { continue }
+        c.draw_frame()
+        let msgs = attend(mut c.app.spaces, c.scene)
+        for msg in move msgs { c.send(.Space { msg: move msg }) }
+        c.write_frame()?
     }
-    shots + c.written
+    c.shots + c.written
 }
 
-priv fn Camera.input<S: dashboard.SpaceSet<M>, M: std.Clone + std.Storable>(mut c: Camera<S, M>, attend: |mut S| -> Vec<M> from {}, ev: ui.Input) needs { ui.WindowHost, std.sys.Fs } fails { CaptureError } {
-    c.scene.input_with(mut c.app, ev, draw, on_message)
-    c.frame(attend)?
+/// Whether a frame follows.
+priv fn Camera.play<S: dashboard.SpaceSet<M>, M: std.Clone + std.Storable>(mut c: Camera<S, M>, beat: Beat) -> bool needs { ui.WindowHost, std.sys.Fs } fails { CaptureError } {
+    match beat {
+        .Start => c.send(.Start)
+        .Input { ev } => c.scene.input_with(mut c.app, ev, draw, on_message)
+        .Resize { width, height } => {
+            c.window.set_logical_size(width.to_u32(), height.to_u32())
+            c.scene.input_with(mut c.app, .Resize { width, height }, draw, on_message)
+        }
+        .Tick => {}
+        .Film { on } => {
+            c.filming = on
+            return false
+        }
+        .Shot { name } => {
+            let file = if name == "" { "${c.film.scene}.png" } else { "${c.film.scene}-$name.png" }
+            c.write(std.path.join(c.film.dir, file))?
+            c.shots += 1
+            return false
+        }
+    }
+    true
 }
 
 priv fn Camera.send<S: dashboard.SpaceSet<M>, M: std.Clone + std.Storable>(mut c: Camera<S, M>, move msg: Msg<M>) {
     ui.dispatch_with(mut c.scene, mut c.app, move msg, draw, on_message)
 }
 
-priv fn Camera.frames<S: dashboard.SpaceSet<M>, M: std.Clone + std.Storable>(mut c: Camera<S, M>, attend: |mut S| -> Vec<M> from {}, count: u64) needs { ui.WindowHost, std.sys.Fs } fails { CaptureError } {
-    for _ in 0..count { c.frame(attend)? }
-}
-
 /// Moves the clock by one frame and draws.
-priv fn Camera.frame<S: dashboard.SpaceSet<M>, M: std.Clone + std.Storable>(mut c: Camera<S, M>, attend: |mut S| -> Vec<M> from {}) needs { ui.WindowHost, std.sys.Fs } fails { CaptureError } {
+priv fn Camera.draw_frame<S: dashboard.SpaceSet<M>, M: std.Clone + std.Storable>(mut c: Camera<S, M>) needs { ui.WindowHost } {
     c.now_ns += 1_000_000_000 / FRAMES_PER_SECOND
     c.scene.input_with(mut c.app, .Tick { now_ns: c.now_ns }, draw, on_message)
     let kind = c.scene.step_host_with(c.app, mut c.window, draw)
@@ -227,13 +256,14 @@ priv fn Camera.frame<S: dashboard.SpaceSet<M>, M: std.Clone + std.Storable>(mut 
     for request in std.mem.take(mut c.app.requests) {
         if unsaved_reply(request) is .Some(reply) { c.send(.Stored { reply: reply.clone() }) }
     }
-    for msg in move attend(mut c.app.spaces) { c.send(.Space { msg: move msg }) }
-    if c.filming {
-        c.written += 1
-        let name = ""
-        std.text.push_u64_pad_start(mut name, c.written, 4, std.text.Char('0'))
-        c.write(std.path.join(std.path.join(c.film.dir, c.film.scene), "$name.png"))?
-    }
+}
+
+priv fn Camera.write_frame<S, M>(mut c: Camera<S, M>) needs { ui.WindowHost, std.sys.Fs } fails { CaptureError } {
+    if !c.filming { return }
+    c.written += 1
+    let name = ""
+    std.text.push_u64_pad_start(mut name, c.written, 4, std.text.Char('0'))
+    c.write(std.path.join(std.path.join(c.film.dir, c.film.scene), "$name.png"))?
 }
 
 priv fn Camera.write<S, M>(c: Camera<S, M>, path: str) needs { ui.WindowHost, std.sys.Fs } fails { CaptureError } {

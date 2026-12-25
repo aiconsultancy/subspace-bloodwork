@@ -12,7 +12,7 @@ pub struct Scene {
 }
 
 /// Every scene, by name. scripts/capture.sh draws all of them.
-pub const SCENES: [Scene; 18] = [
+pub const SCENES: [Scene; 19] = [
     Scene { name: "assays", steps: "key:down down;wait:300;shot" }
     Scene { name: "assays-light", theme: .Plasma, steps: "key:down down;wait:300;shot" }
     Scene { name: "palette", steps: "key:app-k;type:note;wait:300;shot" }
@@ -28,9 +28,10 @@ pub const SCENES: [Scene; 18] = [
     Scene { name: "chat-nested", agent: true, steps: "key:f4;wait:300;type:Try nested;key:enter;wait:2500;shot;scroll:540,300,400;wait:300;shot:end" }
     Scene { name: "chat-masked", agent: true, steps: "key:f4;wait:300;type:Try masked;key:enter;wait:2500;shot" }
     Scene { name: "chat-title", theme: .Plasma, agent: true, steps: "key:f4;wait:300;type:Try title;key:enter;wait:2500;shot" }
+    Scene { name: "chat-wide", agent: true, steps: "key:f4;wait:300;type:Try wide;key:enter;wait:2500;scroll:540,300,9000;wait:300;shot" }
     Scene { name: "chat-always", agent: true, steps: "key:f4;wait:300;type:Try title;key:enter;wait:2500;key:shift-tab;wait:100;key:enter;wait:1200;shot" }
     // A question, the streamed answer, and an action that the person allows.
-    Scene { name: "chat", agent: true, steps: "key:f4;wait:300;film:on;wait:500;type:Which assay failed?;wait:300;key:enter;wait:5200;type:Write my notes;wait:300;key:enter;wait:2600;click:274,562;wait:1800" }
+    Scene { name: "chat", agent: true, steps: "key:f4;wait:300;film:on;wait:500;type:Which assay failed?;wait:300;key:enter;wait:5200;type:Write my notes;wait:300;key:enter;wait:2600;click:233,523;wait:1800" }
     // From the start to an item in another Space, with the keyboard only.
     Scene { name: "tour", steps: "film:on;wait:600;key:down;wait:250;key:down;wait:500;key:app-k;wait:400;type:gallery;wait:500;key:enter;wait:700;key:/;wait:300;type:secret;wait:500;key:enter;wait:600;key:enter;wait:1200" }
 ]
@@ -83,8 +84,8 @@ priv fn run_capture(args: Vec<str>) needs { ui.WindowHost, std.sys.Fs, std.sys.S
         app.theme = s.theme
         let steps = try { shell.parse_steps(s.steps)? } catch { e => fail Refused { text: "${s.name}: ${e.text}" } }
         let staged = StagedAgent {}
-        let count = try { shell.capture(move app, steps, shell.Film { dir: out.clone(), scene: s.name.clone(), scale }) { mut spaces =>
-            let msgs = attend_staged(mut staged, mut spaces.chat)
+        let count = try { shell.capture(move app, steps, shell.Film { dir: out.clone(), scene: s.name.clone(), scale }) { mut spaces, scene =>
+            let msgs = attend_staged(mut staged, mut spaces.chat, scene)
             [SpaceMsg.Chat(m.clone()) for m in msgs]
         }? } catch {
             shell.CaptureError.NoSurface => fail Refused { text: "no Vulkan driver can draw. See docs/capture.md" }

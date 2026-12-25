@@ -1,8 +1,12 @@
 /// The card of one request: its text, what the person must know about it, and the answers.
 namespace chat
 
+/// The space above and below the text of a request.
+priv const REQUEST_PAD: f32 = 8.0
 /// The room for the names of arguments.
-priv const NAME_W: f32 = 150.0
+priv const NAME_W: f32 = 190.0
+/// How far each level moves its names to the right. The values stay in one column.
+priv const INDENT: f32 = 12.0
 /// The room for the buttons, so that their words start at one line.
 priv const ANSWER_W: f32 = 120.0
 /// A value that is deeper than this says its level, and does not move further to the right.
@@ -34,7 +38,7 @@ priv fn request_view(p: Panel, card: Card, t: dashboard.Tokens, mut v: ui.View<M
     let height = std.num.min<f32>(std.num.max<f32>(p.window_h - REQUEST_REST_H, REQUEST_MIN_H), REQUEST_MAX_H)
     let look = v.style(ui.Style { bg: .Some(t.bg), radius: t.control_radius, border_w: 1.0, border: .Some(t.line), clip_children: true })
     v.scroll(area_key(card), ui.Box { max_h: height, style: look }) { mut v =>
-        v.col("list", ui.Box { gap: 4.0, pad: ui.Insets.xy(10.0, 8.0) }) { mut v =>
+        v.col("list", ui.Box { gap: 4.0, pad: ui.Insets.xy(10.0, REQUEST_PAD) }) { mut v =>
             for g in 0..card_parts(card) {
                 part(p.card_sight, part_key(g), 4.0, mut v) { mut v =>
                     for i in g * CARD_PART..std.num.min((g + 1) * CARD_PART, card.pieces.len()) {
@@ -77,9 +81,9 @@ priv fn piece_view(p: Panel, card: Card, piece: Piece, t: dashboard.Tokens, mut 
             }
             if about != "" { mono(mut v, "about", about, t.fg_strong, t) }
         }
-        .Value { depth, name, note, text } => v.row("value", ui.Box { gap: 8.0, pad: ui.Insets { left: std.num.min(depth, DEEP).to_f32() * 14.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        .Value { depth, name, note, text } => v.row("value", ui.Box { gap: 8.0 }) { mut v =>
             if name != "" || depth > 0 {
-                v.col("name", ui.Box { w: .Fixed { pt: NAME_W } }) { mut v => if name != "" { mono(mut v, "text", name, t.muted, t) } }
+                v.col("name", ui.Box { w: .Fixed { pt: NAME_W }, pad: ui.Insets { left: std.num.min(depth, DEEP).to_f32() * INDENT, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v => if name != "" { mono(mut v, "text", name, t.muted, t) } }
             }
             v.col("said", ui.Box { gap: 2.0 }) { mut v =>
                 let said = if depth > DEEP { "level $depth${if note == "" { "" } else { ", $note" }}" } else { note.clone() }
@@ -179,7 +183,7 @@ priv fn standing_view(card: Card, i: u64, words: str, t: dashboard.Tokens, mut v
         }
         v.col("sure", ui.Box { gap: 6.0 }) { mut v =>
             dashboard.body_text(mut v, "title", "Always allow this, and all that the agent counts as the same?", t.red, t)
-            dashboard.caption(mut v, "about", "The agent does not ask again for it, also after a restart. This app cannot take it back: that is in the settings of the agent. $words", t.fg, t)
+            dashboard.caption(mut v, "about", "The agent decides what counts as the same and how long it remembers this. This app cannot take it back. $words", t.fg, t)
             v.row("line", ui.Box { gap: 8.0 }) { mut v => sure_buttons(card, i, t, mut v) }
         }
     }

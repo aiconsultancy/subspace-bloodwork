@@ -20,9 +20,10 @@ priv fn StagedAgent.say(mut s: StagedAgent, after: u64, move event: agent.ChatEv
 }
 
 /// Does what `chat.Line.attend` does for the real engine.
-priv fn attend_staged(mut s: StagedAgent, mut p: chat.Panel) -> Vec<chat.Msg> {
+priv fn attend_staged<M>(mut s: StagedAgent, mut p: chat.Panel, scene: ui.Scene<M>) -> Vec<chat.Msg> {
     s.frame += 1
     let out: Vec<chat.Msg> = []
+    if p.look(scene) { out.push(.Looked) }
     for request in std.mem.take(mut p.requests) {
         match request {
             .Connect => s.say(1, .Ready { session_id: "staged-1" })

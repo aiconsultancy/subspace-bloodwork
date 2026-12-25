@@ -210,6 +210,25 @@ test "a line says that there is more of a request until its end is in view" {
     assert d.app.to_page == .Some((request_area(d.app.spaces.chat.cards[0]), true))
 }
 
+test "the line about the rest changes when one line is out of view" {
+    let d = ready_desk()?
+    let at_end = "This is all of the request."
+    let seen_all: Vec<bool> = []
+    for lines in 1..30u64 {
+        d.ask(long_request(lines))
+        let card = d.app.spaces.chat.cards[0].clone()
+        let .Some(area) = d.scene.rect_of(request_area(card)) else { fail std.NotFound {} }
+        let .Some(text) = d.scene.rect_of(request_area(card).child("list")) else { fail std.NotFound {} }
+        let fits = text.y + text.h - REQUEST_PAD <= area.y + area.h + 1.0
+        assert d.speaks(reach_line()).contains(at_end) == fits
+        seen_all.push(fits)
+        d.send(choose("run:1", 2))
+        d.app.spaces.chat.requests = []
+        d.send(.Delivered { command: .Choose { request_id: "run:1", option: 2 }, error: .None })
+    }
+    assert seen_all[0] && !seen_all[seen_all.len() - 1]
+}
+
 test "the answers stay in the window, and only the text near the window is drawn" {
     for height in [480.0f32, 700.0, 1200.0] {
         let d = ready_desk()?
