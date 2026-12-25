@@ -110,3 +110,22 @@ test "a full queue holds a final event until the panel takes events" {
     let _ = queue.take()
     queue.close()
 }
+
+test "pieces that wait join in order, up to the limit of one event" {
+    let queue = EventQueue.new()
+    let sent = ""
+    for n in 0..4_000u64 {
+        let piece = "piece number $n of a long answer "
+        sent.push(piece)
+        queue.push_delta(tab(1), .Assistant, piece)
+    }
+    let events = queue.take()
+    let joined = ""
+    for (_, text) in deltas(events.view_of()) {
+        assert text.len() <= DELTA_LIMIT
+        joined.push(text)
+    }
+    assert joined == sent
+    assert events.len() == 1 + sent.len() / DELTA_LIMIT
+    queue.close()
+}

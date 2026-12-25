@@ -1,0 +1,35 @@
+namespace agent
+
+priv fn long_chunk(text: str) -> std.json.Value {
+    fake_json("{\"sessionUpdate\":\"agent_message_chunk\",\"messageId\":\"m\",\"content\":{\"type\":\"text\",\"text\":\"$text\"}}")
+}
+
+/// The shortest time of three for 500 small pieces that follow `start`; 0 when a piece is lost.
+priv fn time_of_pieces(start: str) -> u64 {
+    let piece = long_chunk("twenty four characters..")
+    let best: u64 = 0
+    for round in 0..3 {
+        let t = Transcript {}
+        let _ = t.apply(long_chunk(start), false)
+        let begin = std.sync.wait_clock_ns()
+        for _ in 0..500 { let _ = t.apply(piece, false) }
+        let spent = std.sync.wait_clock_ns() - begin
+        if round == 0 || spent < best { best = spent }
+        let rows = t.finish(false)
+        if rows.len() != 1 || !(rows[0] is .Row { row } && row.entry.text().len() == start.len() + 500 * 24) { return 0 }
+    }
+    best
+}
+
+test "a piece of a long answer does not copy the text before it" {
+    // On a task, because `blood test` then runs it as native code, where the times mean something.
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (short, long) = scope {
+            let timed = fork { (time_of_pieces("x"), time_of_pieces("x".repeat(4_194_304))) }
+            timed.join_ok()
+        }
+        assert short > 0 && long > 0
+        // A copy of the 4 MiB for each piece takes about 100 times as long.
+        if long >= short * 15 { std.test.assert_eq("500 pieces: ns after a long text, and after a short one", long, short) }
+    }
+}
