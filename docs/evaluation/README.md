@@ -20,4 +20,8 @@ a file that does not exist. A person must still judge whether the evidence is go
 - `answer`: `yes`, `with-limits`, `no` or `not-tested`. It answers "can you use it for
   this today?".
 - `basis`: `used`, or `documents` for a product that we only read about.
+- `usage`, optional in each tool: how much agents used an ability, as
+  `{ "ability": "blood-gate", "finding": "..", "evidence": [..] }`. The name is a folder
+  in `abilities/`. Give measured numbers only. An ability without an entry shows as not
+  tested yet.
 - `url`: an `https` address, or a path from the root of this repository.

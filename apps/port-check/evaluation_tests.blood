@@ -80,6 +80,48 @@ test "a link leads to a file of the repository or to https" {
     }
 }
 
+priv fn measured() -> Usage { Usage { ability: "gate", finding: "9 runs", evidence: proof() } }
+
+test "measured use needs a finding, evidence and one entry for each ability" {
+    let good = evaluation([])
+    good.tools[0].usage.push(measured())
+    assert good.problems() == []
+    let bad = evaluation([])
+    bad.tools[0].usage.push(Usage { finding: " ", evidence: [], ..measured() })
+    bad.tools[0].usage.push(measured())
+    assert bad.problems() == [
+        "tool: use of gate: needs evidence",
+        "tool: use of gate: needs a finding",
+        "tool: use of gate: listed twice",
+    ]
+}
+
+test "measured use names an ability of the repository" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("repo/docs")?
+        std.sys.Fs.make_dir_all("repo/abilities/gate")?
+        std.sys.write_text("repo/docs/tool.md", "")?
+        std.sys.write_text("repo/docs/log.md", "")?
+        std.sys.write_text("repo/abilities/gate/contract.ts", "")?
+        let used = evaluation([])
+        used.tools[0].usage.push(measured())
+        assert used.link_problems("repo")? == []
+        used.tools[0].usage[0].ability = "gates"
+        assert used.link_problems("repo")? == ["abilities/gates/contract.ts: no such file in this repository"]
+    }
+}
+
+test "the use of a tool is optional in the file and unknown fields are refused" {
+    let text = std.json.encode(evaluation([]))
+    assert !text.contains("\"usage\"")
+    assert std.json.decode<Evaluation>(text)? == evaluation([])
+    let entry = r#""usage":[{"ability":"gate","finding":"9 runs","evidence":[{"label":"log","url":"docs/log.md#runs"}]}],"id":"tool""#
+    let with_use = text.replace("\"id\":\"tool\"", entry)
+    assert std.json.decode<Evaluation>(with_use)?.tools[0].usage == [measured()]
+    let wrong = with_use.replace("\"finding\":\"9 runs\"", "\"runs\":9")
+    assert (try std.json.decode<Evaluation>(wrong)) is .Err(_)
+}
+
 test "the verdict names are those that the site reads" {
     let names: Vec<Verdict> = [.Held, .Partly, .Failed, .NotTested]
     assert std.json.encode(names) == "[\"held\",\"partly\",\"failed\",\"not-tested\"]"
