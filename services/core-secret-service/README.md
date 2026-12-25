@@ -43,7 +43,7 @@ provide { std.sys.Host, core_secret_service.LibSecret, core_secret_service.Live 
 
 | | A C binding to libsecret (chosen) | The Secret Service over D-Bus, in Blood |
 | --- | --- | --- |
-| Security-sensitive code of our own | About 230 lines of C that call libsecret, and a list of its functions | The D-Bus login and message format, the prompts, and the encrypted session: Diffie-Hellman with 1024 bits, HKDF and AES-CBC |
+| Security-sensitive code of our own | About 260 lines of C that call libsecret, and a list of its functions | The D-Bus login and message format, the prompts, and the encrypted session: Diffie-Hellman with 1024 bits, HKDF and AES-CBC |
 | Cryptography | In libsecret | Blood 0.0.23 has no public AES-CBC or modular power. We would write them, or send secrets without encryption, which the Rust version does not do |
 | Memory safety | C is not safe. One file, and Blood sees no pointer | All of it is safe |
 | Secret in memory | libsecret locks and clears its copy | We can clear a `Vec`. We cannot lock it |
